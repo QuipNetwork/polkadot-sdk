@@ -121,13 +121,12 @@ impl<C: Config> SecretKey<C> {
 			});
 		}
 
-		let mut out = [0u8; HYBRID_SK_LEN];
-		out.copy_from_slice(bytes);
-		if public_from_secret::<C>(&out).is_none() {
-			out.zeroize();
+		let mut out = Self::from_array([0u8; HYBRID_SK_LEN]);
+		out.bytes.copy_from_slice(bytes);
+		if public_from_secret::<C>(&out.bytes).is_none() {
 			return Err(HybridSignatureError::InvalidSecretKey);
 		}
-		Ok(Self::from_array(out))
+		Ok(out)
 	}
 }
 
@@ -193,11 +192,10 @@ fn signature_real_len(bytes: &[u8]) -> usize {
 
 /// Generates a keypair through the library's deterministic seed pipeline.
 pub fn generate<C: Config>(rng: &mut impl CryptoRngCore) -> (SecretKey<C>, PublicKey<C>) {
-	let mut seed = [0u8; 32];
-	rng.fill_bytes(&mut seed);
-	let pair = from_seed_slice::<C>(&seed)
+	let mut seed = Zeroizing::new([0u8; 32]);
+	rng.fill_bytes(&mut *seed);
+	let pair = from_seed_slice::<C>(&seed[..])
 		.expect("32-byte seed and exact H2/H4 output buffers cannot fail");
-	seed.zeroize();
 	pair
 }
 
@@ -207,11 +205,11 @@ pub fn from_seed_slice<C: Config>(seed: &[u8]) -> Result<(SecretKey<C>, PublicKe
 		expected: 32,
 		actual: seed.len(),
 	})?;
-	let mut secret = [0u8; HYBRID_SK_LEN];
+	let mut secret = SecretKey::from_array([0u8; HYBRID_SK_LEN]);
 	let mut public = [0u8; HYBRID_PK_LEN];
-	composite_delta::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret, &mut public)
+	composite_delta::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret.bytes, &mut public)
 		.map_err(|_| HybridSignatureError::InvalidSecretKey)?;
-	Ok((SecretKey::from_array(secret), PublicKey::from_array(public)))
+	Ok((secret, PublicKey::from_array(public)))
 }
 
 /// Derives the composite public key from a validated secret key.

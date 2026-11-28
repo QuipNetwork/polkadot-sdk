@@ -15,7 +15,9 @@ use alloc::vec::Vec;
 use core::{fmt, marker::PhantomData};
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use hkdf::Hkdf;
 use scale_info::{build::Fields, Path, Type, TypeInfo};
+use sha2::Sha256;
 use sp_application_crypto::RuntimePublic;
 use sp_core::crypto::{
     ByteArray, CryptoType, CryptoTypeId, Derive, DeriveError, DeriveJunction, PublicBytes,
@@ -69,30 +71,43 @@ fn quip_hd_leaf<W: SubstrateSignatureScheme>(
     .map_err(|_| SecretStringError::InvalidPhrase)
 }
 
-/// Applies hard junctions to a 32-byte master seed with pqhybridsign's HKDF
-/// junction (`derive::derive_hard_junction`, design note v2 §4), for every
-/// suite alike.
+/// Applies pqhybridsign's HKDF hard junction (design note v2 §4) to a
+/// 32-byte master seed, for every suite alike.
 ///
 /// This replaced sr25519 and ed25519 hard derivation (HDKD), which ran the
 /// classical scheme's own derivation over the master seed (GregoAI wp-2
 /// G-003). The chain code is upstream's `DeriveJunction` chain code. A soft
 /// junction is refused: a hybrid key has no public derivation.
 pub(crate) fn derive_master_seed<Iter: Iterator<Item = DeriveJunction>>(
-    seed: [u8; MASTER_SEED_LEN],
+    seed: &[u8; MASTER_SEED_LEN],
     path: Iter,
-) -> Result<[u8; MASTER_SEED_LEN], DeriveError> {
-    let mut seed = seed;
+    out: &mut [u8; MASTER_SEED_LEN],
+) -> Result<(), DeriveError> {
+    out.copy_from_slice(seed);
+    let mut child = Zeroizing::new([0u8; MASTER_SEED_LEN]);
     for junction in path {
         let DeriveJunction::Hard(chain_code) = junction else {
-            seed.zeroize();
+            out.zeroize();
             return Err(DeriveError::SoftKeyInPath);
         };
-        let child = pqhybridsign::derive::derive_hard_junction(&seed, &chain_code)
-            .map_err(|_| DeriveError::SoftKeyInPath);
-        seed.zeroize();
-        seed = child?;
+        // The pinned library only offers an array-returning API. Keep this
+        // output-buffer implementation in sync with its hard junction until
+        // a combined QUIP HD / QPA-03 revision exposes the library API.
+        let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(b"hybrid-sig"), &*out);
+        prk.as_mut_slice().zeroize();
+        const PREFIX: &[u8] = b"junction/hard/";
+        let mut info = [0u8; PREFIX.len() + 32];
+        info[..PREFIX.len()].copy_from_slice(PREFIX);
+        info[PREFIX.len()..].copy_from_slice(&chain_code);
+        if hk.expand(&info, &mut *child).is_err() {
+            out.zeroize();
+            return Err(DeriveError::SoftKeyInPath);
+        }
+        out.zeroize();
+        out.copy_from_slice(&child[..]);
+        child.zeroize();
     }
-    Ok(seed)
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -569,12 +584,12 @@ where
     W: SubstrateSignatureScheme,
 {
     /// Constructs the pair from a validated master seed.
-    pub(crate) fn from_master_seed(seed: [u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
+    pub(crate) fn from_master_seed(seed: &[u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
         let (secret, public) =
-            W::Suite::from_seed_slice(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
+            W::Suite::from_seed_slice(seed).map_err(|_| SecretStringError::InvalidSeed)?;
 
         Ok(Self {
-            seed,
+            seed: *seed,
             secret,
             public: Public::from_suite_public(public),
         })
@@ -602,12 +617,14 @@ where
         path: Iter,
         seed: Option<Self::Seed>,
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
-        // The parent and child copies held here are wiped on return; the
-        // returned `Seed` is the API's own copy.
-        let base_seed = Zeroizing::new(seed.unwrap_or(self.seed));
-        let derived_seed = Zeroizing::new(derive_master_seed(*base_seed, path)?);
+        // An optional caller-supplied seed is wiped on return; the returned
+        // `Seed` is the API's own copy.
+        let seed = Zeroizing::new(seed);
+        let base_seed = seed.as_ref().unwrap_or(&self.seed);
+        let mut derived_seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
+        derive_master_seed(base_seed, path, &mut derived_seed)?;
         let pair =
-            Self::from_master_seed(*derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
+            Self::from_master_seed(&derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
         Ok((pair, Some(*derived_seed)))
     }
 
@@ -623,7 +640,7 @@ where
         password: Option<&str>,
     ) -> Result<(Self, Self::Seed), SecretStringError> {
         let leaf = quip_hd_leaf::<W>(phrase, password, 0, 0)?;
-        Ok((Self::from_master_seed(*leaf)?, *leaf))
+        Ok((Self::from_master_seed(&leaf)?, *leaf))
     }
 
     /// The key a secret URI selects under the Quip Substrate profile
@@ -652,26 +669,21 @@ where
                     account,
                     index,
                 )?;
-                Ok((Self::from_master_seed(*leaf)?, Some(*leaf)))
+                Ok((Self::from_master_seed(&leaf)?, Some(*leaf)))
             }
             super::suri::Suri::Raw { seed, chain_codes } => {
-                let seed = Zeroizing::new(
-                    derive_master_seed(*seed, chain_codes.into_iter().map(DeriveJunction::Hard))
-                        .map_err(|_| SecretStringError::InvalidPath)?,
-                );
-                Ok((Self::from_master_seed(*seed)?, Some(*seed)))
+                let path = chain_codes.into_iter().map(DeriveJunction::Hard);
+                let mut derived_seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
+                derive_master_seed(&seed, path, &mut derived_seed)
+                    .map_err(|_| SecretStringError::InvalidPath)?;
+                Ok((Self::from_master_seed(&derived_seed)?, Some(*derived_seed)))
             }
         }
     }
 
     fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
-        if seed.len() != MASTER_SEED_LEN {
-            return Err(SecretStringError::InvalidSeedLength);
-        }
-
-        let mut owned_seed = [0u8; MASTER_SEED_LEN];
-        owned_seed.copy_from_slice(seed);
-        Self::from_master_seed(owned_seed)
+        let seed = seed.try_into().map_err(|_| SecretStringError::InvalidSeedLength)?;
+        Self::from_master_seed(seed)
     }
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]
