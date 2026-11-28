@@ -136,13 +136,12 @@ impl<C: Config> SecretKey<C> {
 			});
 		}
 
-		let mut out = [0u8; HYBRID_SK_LEN];
-		out.copy_from_slice(bytes);
-		if public_from_secret::<C>(&out).is_none() {
-			out.zeroize();
+		let mut out = Self::from_array([0u8; HYBRID_SK_LEN]);
+		out.bytes.copy_from_slice(bytes);
+		if public_from_secret::<C>(&out.bytes).is_none() {
 			return Err(HybridSignatureError::InvalidSecretKey);
 		}
-		Ok(Self::from_array(out))
+		Ok(out)
 	}
 }
 
@@ -191,11 +190,10 @@ impl<C> AsRef<[u8]> for Signature<C> {
 
 /// Generates a keypair through the library's suite-separated seed pipeline.
 pub fn generate<C: Config>(rng: &mut impl CryptoRngCore) -> (SecretKey<C>, PublicKey<C>) {
-	let mut seed = [0u8; crate::MASTER_SEED_LEN];
-	rng.fill_bytes(&mut seed);
-	let pair = from_seed_slice::<C>(&seed)
+	let mut seed = Zeroizing::new([0u8; crate::MASTER_SEED_LEN]);
+	rng.fill_bytes(&mut *seed);
+	let pair = from_seed_slice::<C>(&seed[..])
 		.expect("32-byte seed and exact H1/H3 output buffers cannot fail");
-	seed.zeroize();
 	pair
 }
 
@@ -206,11 +204,11 @@ pub fn from_seed_slice<C: Config>(seed: &[u8]) -> Result<(SecretKey<C>, PublicKe
 			expected: crate::MASTER_SEED_LEN,
 			actual: seed.len(),
 		})?;
-	let mut secret = [0u8; HYBRID_SK_LEN];
+	let mut secret = SecretKey::from_array([0u8; HYBRID_SK_LEN]);
 	let mut public = [0u8; HYBRID_PK_LEN];
-	composite::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret, &mut public)
+	composite::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret.bytes, &mut public)
 		.map_err(|_| HybridSignatureError::InvalidSecretKey)?;
-	Ok((SecretKey::from_array(secret), PublicKey::from_array(public)))
+	Ok((secret, PublicKey::from_array(public)))
 }
 
 /// Derives the composite public key from a validated secret key.
@@ -222,8 +220,8 @@ pub fn public<C: Config>(secret: &SecretKey<C>) -> PublicKey<C> {
 
 fn public_from_secret<C: Config>(secret: &[u8; HYBRID_SK_LEN]) -> Option<[u8; HYBRID_PK_LEN]> {
 	let classical = C::classical_public_from_secret(&secret[..CLASSICAL_SK_LEN])?;
-	let pq_secret: [u8; ML_DSA_SK_LEN] = secret[CLASSICAL_SK_LEN..].try_into().ok()?;
-	let pq_public = ml_dsa_44::PrivateKey::try_from_bytes(pq_secret)
+	let pq_secret = Zeroizing::new(<[u8; ML_DSA_SK_LEN]>::try_from(&secret[CLASSICAL_SK_LEN..]).ok()?);
+	let pq_public = ml_dsa_44::PrivateKey::try_from_bytes(*pq_secret)
 		.ok()?
 		.get_public_key()
 		.into_bytes();

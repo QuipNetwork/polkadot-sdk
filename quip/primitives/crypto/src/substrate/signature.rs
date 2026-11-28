@@ -525,12 +525,12 @@ where
     W: SubstrateSignatureScheme,
 {
     /// Constructs the pair from a validated master seed.
-    pub(crate) fn from_master_seed(seed: [u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
+    pub(crate) fn from_master_seed(seed: &[u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
         let (secret, public) =
-            W::Suite::from_seed_slice(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
+            W::Suite::from_seed_slice(seed).map_err(|_| SecretStringError::InvalidSeed)?;
 
         Ok(Self {
-            seed,
+            seed: *seed,
             secret,
             public: Public::from_suite_public(public),
         })
@@ -560,18 +560,13 @@ where
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
         let base_seed = seed.unwrap_or(self.seed);
         let derived_seed = W::derive_seed(base_seed, path)?;
-        let pair = Self::from_master_seed(derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
+        let pair = Self::from_master_seed(&derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
         Ok((pair, Some(derived_seed)))
     }
 
     fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
-        if seed.len() != MASTER_SEED_LEN {
-            return Err(SecretStringError::InvalidSeedLength);
-        }
-
-        let mut owned_seed = [0u8; MASTER_SEED_LEN];
-        owned_seed.copy_from_slice(seed);
-        Self::from_master_seed(owned_seed)
+        let seed = seed.try_into().map_err(|_| SecretStringError::InvalidSeedLength)?;
+        Self::from_master_seed(seed)
     }
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]
