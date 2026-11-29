@@ -21,8 +21,8 @@ pub(crate) fn sr25519_public_is_valid(bytes: &[u8]) -> bool {
 		.is_ok_and(|public| *public.as_point() != RistrettoPoint::identity())
 }
 
-/// An ed25519 public key is valid when zebra accepts it and it is not a
-/// small-order point, in any of its encodings.
+/// An ed25519 public key is valid when zebra accepts it, it is not a
+/// small-order point in any of its encodings, and its encoding is canonical.
 ///
 /// zebra follows ZIP-215: it decodes non-canonical `y` (`y + p` for
 /// `y < 19`) and the sign bit on `x = 0`, and it checks the cofactored
@@ -30,14 +30,20 @@ pub(crate) fn sr25519_public_is_valid(bytes: &[u8]) -> bool {
 /// `[8]·k·A` vanishes, so `R = identity, s = 0` verifies for any message.
 /// `decompress` reduces `y` the same way zebra does, so `is_small_order` sees
 /// every encoding zebra accepts.
+///
+/// The canonical-encoding rule (`compress(decompress(b)) == b`) also refuses
+/// a non-canonical encoding of a point that is not small-order: `y ≥ p`, or
+/// `x = 0` with the sign bit set. Such a key verifies the same signatures as
+/// its canonical twin, so accepting it would give two byte strings for one
+/// key (Hacken WP2 F-2026-20494, item 2).
 pub(crate) fn ed25519_public_is_valid(bytes: &[u8]) -> bool {
 	let Ok(bytes): core::result::Result<[u8; 32], _> = bytes.try_into() else {
 		return false;
 	};
 	ed25519_zebra::VerificationKey::try_from(bytes).is_ok() &&
-		CompressedEdwardsY(bytes)
-			.decompress()
-			.is_some_and(|point| !point.is_small_order())
+		CompressedEdwardsY(bytes).decompress().is_some_and(|point| {
+			!point.is_small_order() && point.compress().to_bytes() == bytes
+		})
 }
 
 #[cfg(test)]
@@ -125,6 +131,33 @@ mod tests {
 			.expect("some small y is off the curve");
 		assert!(!ed25519_public_is_valid(&off_curve));
 		assert!(!ed25519_public_is_valid(&[0u8; 31]));
+	}
+
+	#[test]
+	fn ed25519_refuses_a_non_canonical_encoding_of_a_non_small_order_point() {
+		// The only non-canonical `y` are `y + p` with `y < 19`. zebra accepts those
+		// that decode to a curve point; those that are not small-order are the
+		// cases only the canonical-encoding rule can refuse.
+		let mut non_canonical = std::vec::Vec::new();
+		for y in 2u8..19 {
+			for sign in [0u8, 0x80] {
+				let mut enc = [0xffu8; 32];
+				enc[0] = 0xed + y; // low byte of p + y, no carry for y < 19
+				enc[31] = 0x7f | sign;
+				let zebra_accepts = ed25519_zebra::VerificationKey::try_from(enc).is_ok();
+				let small = CompressedEdwardsY(enc).decompress().is_some_and(|p| p.is_small_order());
+				if zebra_accepts && !small {
+					non_canonical.push(enc);
+				}
+			}
+		}
+		assert!(!non_canonical.is_empty(), "a non-canonical, non-small-order encoding must exist");
+		for enc in non_canonical {
+			let point = CompressedEdwardsY(enc).decompress().expect("zebra accepted it");
+			assert_ne!(point.compress().to_bytes(), enc, "the encoding is not canonical");
+			assert!(!point.is_small_order(), "the point is not small-order");
+			assert!(!ed25519_public_is_valid(&enc), "{} must be refused", hex::encode(enc));
+		}
 	}
 
 	#[test]
