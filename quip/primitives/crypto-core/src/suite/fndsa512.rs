@@ -121,13 +121,12 @@ impl<C: Config> SecretKey<C> {
 			});
 		}
 
-		let mut out = [0u8; HYBRID_SK_LEN];
+		let mut out = Zeroizing::new([0u8; HYBRID_SK_LEN]);
 		out.copy_from_slice(bytes);
 		if public_from_secret::<C>(&out).is_none() {
-			out.zeroize();
 			return Err(HybridSignatureError::InvalidSecretKey);
 		}
-		Ok(Self::from_array(out))
+		Ok(Self::from_array(*out))
 	}
 }
 
@@ -207,11 +206,11 @@ pub fn from_seed_slice<C: Config>(seed: &[u8]) -> Result<(SecretKey<C>, PublicKe
 		expected: 32,
 		actual: seed.len(),
 	})?;
-	let mut secret = [0u8; HYBRID_SK_LEN];
+	let mut secret = Zeroizing::new([0u8; HYBRID_SK_LEN]);
 	let mut public = [0u8; HYBRID_PK_LEN];
-	composite_delta::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret, &mut public)
+	composite_delta::keypair_from_seed::<C::LibrarySuite>(seed, &mut secret[..], &mut public)
 		.map_err(|_| HybridSignatureError::InvalidSecretKey)?;
-	Ok((SecretKey::from_array(secret), PublicKey::from_array(public)))
+	Ok((SecretKey::from_array(*secret), PublicKey::from_array(public)))
 }
 
 /// Derives the composite public key from a validated secret key.

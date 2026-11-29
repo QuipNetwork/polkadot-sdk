@@ -23,7 +23,7 @@ use sp_core::crypto::{
 };
 use sp_core::proof_of_possession::{NonAggregatable, ProofOfPossessionVerifier};
 use sp_core::Pair as _;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::MASTER_SEED_LEN;
 use crate::HybridSignatureScheme;
@@ -578,8 +578,8 @@ where
         path: Iter,
         seed: Option<Self::Seed>,
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
-        let base_seed = seed.unwrap_or(self.seed);
-        let derived_seed = derive_master_seed(base_seed, path)?;
+        let base_seed = Zeroizing::new(seed.unwrap_or(self.seed));
+        let derived_seed = derive_master_seed(*base_seed, path)?;
         let pair = Self::from_master_seed(derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
         Ok((pair, Some(derived_seed)))
     }
@@ -589,9 +589,9 @@ where
             return Err(SecretStringError::InvalidSeedLength);
         }
 
-        let mut owned_seed = [0u8; MASTER_SEED_LEN];
+        let mut owned_seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
         owned_seed.copy_from_slice(seed);
-        Self::from_master_seed(owned_seed)
+        Self::from_master_seed(*owned_seed)
     }
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]
