@@ -292,8 +292,12 @@ pub fn make_vrf_signature_and_randomness(
 	let transcript =
 		sp_consensus_babe::make_vrf_transcript(&pallet_babe::Randomness::<Test>::get(), slot, 0);
 
-	let randomness =
-		pair.as_ref().make_bytes(sp_consensus_babe::RANDOMNESS_VRF_CONTEXT, &transcript);
+	// Fully qualified: `HybridVrf` is not in scope, so `vrf_sign` below stays unambiguous.
+	let randomness = quip_crypto_primitives::HybridVrf::make_bytes(
+		pair.as_ref(),
+		sp_consensus_babe::RANDOMNESS_VRF_CONTEXT,
+		&transcript,
+	);
 
 	let signature = pair.as_ref().vrf_sign(&transcript.into());
 
@@ -419,14 +423,18 @@ pub fn generate_equivocation_proof(
 	let seal_header = |header: &mut Header| {
 		let prehash = header.hash();
 		let seal = <DigestItem as CompatibleDigestItem>::babe_seal(
-			offender_authority_pair.sign(prehash.as_ref()),
+			offender_authority_pair.sign(&sp_consensus_babe::seal_payload(prehash.as_ref())),
 		);
 		header.digest_mut().push(seal);
 	};
 
-	// Generate two headers at the current block
+	// Generate two headers at the current block. Both are built from the same inputs, and
+	// signing is deterministic, so without a difference in content the two seals would be
+	// identical and the proof would not be an equivocation. The second header carries an
+	// extra digest item, making it a different block.
 	let mut h1 = make_header();
 	let mut h2 = make_header();
+	h2.digest_mut().push(sp_runtime::DigestItem::Other(b"equivocating block".to_vec()));
 
 	seal_header(&mut h1);
 	seal_header(&mut h2);

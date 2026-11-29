@@ -646,7 +646,7 @@ async fn propose_and_import_block(
 		// add it to a digest item.
 		let pair = AuthorityPair::from_seed(&[1; 32]);
 		let pre_hash = block.header.hash();
-		let signature = pair.sign(pre_hash.as_ref());
+		let signature = pair.sign(&sp_consensus_babe::seal_payload(pre_hash.as_ref()));
 		Item::babe_seal(signature)
 	};
 

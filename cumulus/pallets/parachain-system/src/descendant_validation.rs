@@ -148,7 +148,8 @@ pub(crate) fn verify_relay_parent_descendants<H: Header>(
 			return Err(RelayParentVerificationError::InvalidSeal { hash: sealed_header_hash });
 		};
 
-		if !authority_id.0.verify(&current_header.hash(), &signature) {
+		let seal_payload = sp_consensus_babe::seal_payload(current_header.hash().as_ref());
+		if !authority_id.0.verify(&seal_payload, &signature) {
 			return Err(RelayParentVerificationError::InvalidSignature {
 				number: relay_number,
 				hash: sealed_header_hash,
@@ -553,7 +554,8 @@ mod tests {
 
 			// Sign and seal header
 			let signature =
-				current_authorities[authority_index as usize].sign(header.hash().as_bytes());
+				current_authorities[authority_index as usize]
+					.sign(&sp_consensus_babe::seal_payload(header.hash().as_bytes()));
 			header.digest_mut().push(DigestItem::babe_seal(signature.into()));
 
 			previous_hash = Some(header.hash());

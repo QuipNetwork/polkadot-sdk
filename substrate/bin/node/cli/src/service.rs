@@ -1059,7 +1059,7 @@ mod tests {
 				let pre_hash = new_header.hash();
 				// sign the pre-sealed hash of the block and then
 				// add it to a digest item.
-				let to_sign = pre_hash.encode();
+				let to_sign = sp_consensus_babe::seal_payload(pre_hash.as_ref());
 				let signature = keystore
 					.sr25519_sign(sp_consensus_babe::AuthorityId::ID, alice.as_ref(), &to_sign)
 					.unwrap()

@@ -34,6 +34,7 @@ sp-session = { workspace = true }
 sp-staking = { features = ["serde"], workspace = true }
 
 [dev-dependencies]
+quip-crypto-primitives = { workspace = true, default-features = false }
 frame-election-provider-support = { default-features = true, workspace = true }
 pallet-balances = { default-features = true, workspace = true }
 pallet-offences = { default-features = true, workspace = true }
