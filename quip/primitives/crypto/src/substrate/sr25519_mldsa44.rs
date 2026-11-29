@@ -119,7 +119,7 @@ pub struct VrfInput {
 impl VrfInput {
     /// Builds a hybrid VRF input from an sr25519 transcript plus a canonical
     /// byte encoding of the same logical input.
-    pub fn new(sr25519: sr25519::vrf::VrfInput, binding_input: Vec<u8>) -> Self {
+    pub(crate) fn new(sr25519: sr25519::vrf::VrfInput, binding_input: Vec<u8>) -> Self {
         Self {
             sr25519,
             binding_input,
