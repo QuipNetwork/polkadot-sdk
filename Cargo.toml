@@ -1581,3 +1581,9 @@ wasmi = { opt-level = 3 }
 x25519-dalek = { opt-level = 3 }
 yamux = { opt-level = 3 }
 zeroize = { opt-level = 3 }
+
+# Until the next pqhybridsign release is published, use the combined QUIP HD
+# and QPA-02 through QPA-04 audit revision. It reports version 0.1.0, matching
+# the quip crates' exact requirements.
+[patch.crates-io]
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "86a08bef278b21d96154db1d0c819d0ba154b7bd" }
