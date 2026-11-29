@@ -6,7 +6,7 @@ use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
 use super::fndsa512::{self, Config};
-use crate::{HybridSignatureScheme, Result};
+use crate::{HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError};
 
 /// Length in bytes of an H4 public key.
 pub const HYBRID_PK_LEN: usize = fndsa512::HYBRID_PK_LEN;
@@ -112,6 +112,30 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		signature: &Self::Signature,
 	) -> bool {
 		fndsa512::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl HybridSignatureSchemeV2 for Sr25519FnDsa512 {
+	fn sign_v2(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		rng: &mut impl CryptoRngCore,
+	) -> core::result::Result<Signature, SigningError> {
+		fndsa512::sign_v2(secret, msg, ctx, rng)
+	}
+
+	fn sign_deterministic_v2(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		nonce: &[u8],
+	) -> core::result::Result<Signature, SigningError> {
+		fndsa512::sign_deterministic_v2(secret, msg, ctx, nonce)
+	}
+
+	fn verify_v2(public: &PublicKey, msg: &[u8], ctx: &[u8], signature: &Signature) -> bool {
+		fndsa512::verify_v2(public, msg, ctx, signature)
 	}
 }
 

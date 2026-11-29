@@ -6,11 +6,11 @@ use fips204::{
 	ml_dsa_44,
 	traits::{SerDes, Signer},
 };
-use pqhybridsign::{composite, suite::Suite};
+use pqhybridsign::{component::PublicKeyFromSecret, composite, composite_v2, suite::Suite};
 use rand_core::CryptoRngCore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{HybridSignatureError, Result};
+use crate::{HybridSignatureError, Result, SigningError};
 
 /// Classical public-key length shared by H1 and H3.
 const CLASSICAL_PK_LEN: usize = 32;
@@ -30,7 +30,7 @@ pub const HYBRID_SIG_LEN: usize = 64 + 2420;
 /// Suite-specific operations needed by the common H1/H3 adapter.
 pub trait Config {
 	/// Matching suite from pqhybridsign.
-	type LibrarySuite: Suite;
+	type LibrarySuite: Suite<Classical: PublicKeyFromSecret, Pq: PublicKeyFromSecret>;
 
 	/// Validates the classical public-key half.
 	fn classical_public_is_valid(bytes: &[u8]) -> bool;
@@ -266,4 +266,46 @@ pub fn verify<C: Config>(
 	signature: &Signature<C>,
 ) -> bool {
 	composite::verify::<C::LibrarySuite>(&public.bytes, msg, ctx, &signature.bytes)
+}
+
+fn signing_key_v2<C: Config>(
+	secret: &SecretKey<C>,
+) -> core::result::Result<composite_v2::SigningKey<'_, C::LibrarySuite>, SigningError> {
+	composite_v2::fixed_signing_key_from_secret::<C::LibrarySuite>(
+		&secret.bytes,
+		&mut [0; HYBRID_PK_LEN],
+	)
+}
+
+pub(super) fn sign_v2<C: Config>(
+	secret: &SecretKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	rng: &mut impl CryptoRngCore,
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key_v2(secret)?;
+	let mut bytes = [0; HYBRID_SIG_LEN];
+	composite_v2::sign_fixed_hedged(&key, msg, ctx, rng, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
+}
+
+pub(super) fn sign_deterministic_v2<C: Config>(
+	secret: &SecretKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	nonce: &[u8],
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key_v2(secret)?;
+	let mut bytes = [0; HYBRID_SIG_LEN];
+	composite_v2::sign_fixed(&key, msg, ctx, nonce, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
+}
+
+pub(super) fn verify_v2<C: Config>(
+	public: &PublicKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	signature: &Signature<C>,
+) -> bool {
+	composite_v2::verify_fixed::<C::LibrarySuite>(&public.bytes, msg, ctx, &signature.bytes)
 }

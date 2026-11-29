@@ -11,7 +11,7 @@ use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 
 use super::mldsa44::{self, Config};
-use crate::{HybridSignatureScheme, Result};
+use crate::{HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError};
 
 /// Length in bytes of an H1 public key.
 pub const HYBRID_PK_LEN: usize = mldsa44::HYBRID_PK_LEN;
@@ -121,6 +121,30 @@ impl HybridSignatureScheme for Ed25519MlDsa44 {
 		signature: &Self::Signature,
 	) -> bool {
 		mldsa44::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl HybridSignatureSchemeV2 for Ed25519MlDsa44 {
+	fn sign_v2(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		rng: &mut impl CryptoRngCore,
+	) -> core::result::Result<Signature, SigningError> {
+		mldsa44::sign_v2(secret, msg, ctx, rng)
+	}
+
+	fn sign_deterministic_v2(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		nonce: &[u8],
+	) -> core::result::Result<Signature, SigningError> {
+		mldsa44::sign_deterministic_v2(secret, msg, ctx, nonce)
+	}
+
+	fn verify_v2(public: &PublicKey, msg: &[u8], ctx: &[u8], signature: &Signature) -> bool {
+		mldsa44::verify_v2(public, msg, ctx, signature)
 	}
 }
 

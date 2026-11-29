@@ -3,11 +3,13 @@
 use core::marker::PhantomData;
 
 use fn_dsa::{SigningKey, SigningKey512, VerifyingKey, VerifyingKey512};
-use pqhybridsign::{composite_delta, suite::DeltaSuite};
+use pqhybridsign::{
+	component::PublicKeyFromSecret, composite_delta, composite_v2, suite::DeltaSuite,
+};
 use rand_core::CryptoRngCore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{HybridSignatureError, Result};
+use crate::{HybridSignatureError, Result, SigningError};
 
 /// Classical public-key length shared by H2 and H4.
 const CLASSICAL_PK_LEN: usize = 32;
@@ -27,7 +29,7 @@ const MIN_HYBRID_SIG_LEN: usize = 64 + 1 + pqhybridsign::MIN_FALCON512_SIG_LEN;
 /// Suite-specific operations needed by the common H2/H4 adapter.
 pub trait Config {
 	/// Matching suite from pqhybridsign.
-	type LibrarySuite: DeltaSuite;
+	type LibrarySuite: DeltaSuite<Classical: PublicKeyFromSecret, Pq: PublicKeyFromSecret>;
 
 	/// Validates the classical public-key half.
 	fn classical_public_is_valid(bytes: &[u8]) -> bool;
@@ -271,4 +273,46 @@ pub fn verify<C: Config>(
 	signature: &Signature<C>,
 ) -> bool {
 	composite_delta::verify::<C::LibrarySuite>(&public.bytes, msg, ctx, signature.wire_bytes())
+}
+
+fn signing_key_v2<C: Config>(
+	secret: &SecretKey<C>,
+) -> core::result::Result<composite_v2::SigningKey<'_, C::LibrarySuite>, SigningError> {
+	composite_v2::delta_signing_key_from_secret::<C::LibrarySuite>(
+		&secret.bytes,
+		&mut [0; HYBRID_PK_LEN],
+	)
+}
+
+pub(super) fn sign_v2<C: Config>(
+	secret: &SecretKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	rng: &mut impl CryptoRngCore,
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key_v2(secret)?;
+	let mut bytes = [0; HYBRID_SIG_LEN];
+	composite_v2::sign_delta_hedged(&key, msg, ctx, rng, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
+}
+
+pub(super) fn sign_deterministic_v2<C: Config>(
+	secret: &SecretKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	nonce: &[u8],
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key_v2(secret)?;
+	let mut bytes = [0; HYBRID_SIG_LEN];
+	composite_v2::sign_delta(&key, msg, ctx, nonce, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
+}
+
+pub(super) fn verify_v2<C: Config>(
+	public: &PublicKey<C>,
+	msg: &[u8],
+	ctx: &[u8],
+	signature: &Signature<C>,
+) -> bool {
+	composite_v2::verify_delta::<C::LibrarySuite>(&public.bytes, msg, ctx, signature.wire_bytes())
 }

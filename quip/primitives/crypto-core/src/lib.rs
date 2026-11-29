@@ -12,7 +12,8 @@
 //! `no_std`/wasm signers that cannot link Substrate host functions.
 //!
 //! H1/H3 use `pqhybridsign::composite`; H2/H4 use
-//! `pqhybridsign::composite_delta`. The local code only adapts their wire
+//! `pqhybridsign::composite_delta` for v1. [`HybridSignatureSchemeV2`] uses
+//! `pqhybridsign::composite_v2` for all four suites. The local code adapts their wire
 //! encodings to fixed-size Rust types and performs semantic key parsing needed
 //! by the Substrate-facing API. The former in-tree component, seed-expansion,
 //! message-binding, and composition engine has been removed.
@@ -32,6 +33,8 @@ mod error;
 pub mod suite;
 
 pub use error::{HybridSignatureError, Result};
+/// Errors from v2 composite key derivation and signing.
+pub use pqhybridsign::error::Error as SigningError;
 pub use suite::ed25519_fndsa512::Ed25519FnDsa512;
 pub use suite::ed25519_fndsa512::{
     PublicKey as Ed25519FnDsa512PublicKey, SecretKey as Ed25519FnDsa512SecretKey,
@@ -150,6 +153,32 @@ pub trait HybridSignatureScheme {
     ) -> bool {
         Self::verify(pk, msg, ctx, sig)
     }
+}
+
+/// Opt-in identity-bound signatures for the four lattice suites.
+///
+/// V2 binds both components to the complete public key derived from the signing secret.
+/// It uses the same key and signature encodings as v1. Select the verifier from trusted
+/// protocol state. Existing [`HybridSignatureScheme`] operations select v1.
+pub trait HybridSignatureSchemeV2: HybridSignatureScheme {
+    /// Sign the v2 transcript with fresh randomness. Contexts may contain up to 255 bytes.
+    fn sign_v2(
+        sk: &Self::SecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> core::result::Result<Self::Signature, SigningError>;
+
+    /// Sign the v2 transcript deterministically with the supplied nonce.
+    fn sign_deterministic_v2(
+        sk: &Self::SecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+        nonce: &[u8],
+    ) -> core::result::Result<Self::Signature, SigningError>;
+
+    /// Verify a hedged or deterministic v2 signature under the complete public key.
+    fn verify_v2(pk: &Self::PublicKey, msg: &[u8], ctx: &[u8], sig: &Self::Signature) -> bool;
 }
 
 /// Common interface for hybrid VRF constructions.
