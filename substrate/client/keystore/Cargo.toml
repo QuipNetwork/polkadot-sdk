@@ -22,6 +22,7 @@ codec = { workspace = true, default-features = true }
 parking_lot = { workspace = true, default-features = true }
 quip-crypto-primitives = { workspace = true, default-features = true }
 serde_json = { workspace = true, default-features = true }
+serde = { workspace = true, features = ["derive"] }
 sp-application-crypto = { default-features = true, workspace = true }
 sp-core = { default-features = true, workspace = true }
 sp-keystore = { default-features = true, workspace = true }
