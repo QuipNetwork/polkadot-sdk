@@ -15,9 +15,7 @@ use alloc::vec::Vec;
 use core::{fmt, marker::PhantomData};
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use hkdf::Hkdf;
 use scale_info::{build::Fields, Path, Type, TypeInfo};
-use sha2::Sha256;
 use sp_application_crypto::RuntimePublic;
 use sp_core::crypto::{
     ByteArray, CryptoType, CryptoTypeId, Derive, DeriveError, DeriveJunction, PublicBytes,
@@ -90,16 +88,7 @@ pub(crate) fn derive_master_seed<Iter: Iterator<Item = DeriveJunction>>(
             out.zeroize();
             return Err(DeriveError::SoftKeyInPath);
         };
-        // The pinned library only offers an array-returning API. Keep this
-        // output-buffer implementation in sync with its hard junction until
-        // a combined QUIP HD / QPA-03 revision exposes the library API.
-        let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(b"hybrid-sig"), &*out);
-        prk.as_mut_slice().zeroize();
-        const PREFIX: &[u8] = b"junction/hard/";
-        let mut info = [0u8; PREFIX.len() + 32];
-        info[..PREFIX.len()].copy_from_slice(PREFIX);
-        info[PREFIX.len()..].copy_from_slice(&chain_code);
-        if hk.expand(&info, &mut *child).is_err() {
+        if pqhybridsign::derive::derive_hard_junction_into(out, &chain_code, &mut child).is_err() {
             out.zeroize();
             return Err(DeriveError::SoftKeyInPath);
         }
