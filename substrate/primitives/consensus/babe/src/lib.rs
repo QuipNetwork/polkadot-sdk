@@ -290,6 +290,19 @@ impl Default for BabeEpochConfiguration {
 	}
 }
 
+/// Domain prefix of a BABE seal. A seal signs `SEAL_DOMAIN ‖ pre_hash`, not the bare pre-hash,
+/// so a plain `Pair::sign(pre_hash)` is not a seal and cannot be used to forge an equivocation
+/// (Hacken WP2 F-2026-20525). Consensus-breaking: a fresh genesis is required.
+pub const SEAL_DOMAIN: &[u8] = b"quip/babe-seal/v1";
+
+/// The bytes a BABE seal signs for `pre_hash`: `SEAL_DOMAIN ‖ pre_hash`.
+pub fn seal_payload(pre_hash: &[u8]) -> Vec<u8> {
+	let mut payload = Vec::with_capacity(SEAL_DOMAIN.len() + pre_hash.len());
+	payload.extend_from_slice(SEAL_DOMAIN);
+	payload.extend_from_slice(pre_hash);
+	payload
+}
+
 /// Verifies the equivocation proof by making sure that: both headers have
 /// different hashes, are targeting the same slot, and have valid signatures by
 /// the same authority.
@@ -307,7 +320,7 @@ where
 		let seal = header.digest_mut().pop()?.as_babe_seal()?;
 		let pre_hash = header.hash();
 
-		if !app::Pair::verify(&seal, pre_hash.as_ref(), offender) {
+		if !app::Pair::verify(&seal, &seal_payload(pre_hash.as_ref()), offender) {
 			return None;
 		}
 

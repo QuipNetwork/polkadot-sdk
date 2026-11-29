@@ -822,7 +822,7 @@ where
 				<AuthorityId as AppCrypto>::ID,
 				<AuthorityId as AppCrypto>::CRYPTO_ID,
 				public.as_ref(),
-				header_hash.as_ref(),
+				&sp_consensus_babe::seal_payload(header_hash.as_ref()),
 			)
 			.map_err(|e| ConsensusError::CannotSign(format!("{}. Key: {:?}", e, public)))?
 			.ok_or_else(|| {
