@@ -28,7 +28,7 @@ use frame_support::{
 	traits::{Currency, KeyOwnerProofSystem, OnFinalize, OneSessionHandler},
 };
 use frame_system::{EventRecord, Phase};
-use sp_core::H256;
+use sp_core::{Pair as _, H256};
 use sp_keyring::Ed25519Keyring;
 use sp_runtime::testing::Digest;
 
@@ -314,7 +314,7 @@ fn time_slot_have_sane_ord() {
 pub fn test_authorities() -> AuthorityList {
 	let authorities = vec![Ed25519Keyring::Alice, Ed25519Keyring::Bob, Ed25519Keyring::Charlie];
 
-	authorities.into_iter().map(|id| (id.public().into(), 1u64)).collect()
+	authorities.into_iter().map(|id| (hybrid_pair_for_keyring(&id).public(), 1u64)).collect()
 }
 
 #[test]

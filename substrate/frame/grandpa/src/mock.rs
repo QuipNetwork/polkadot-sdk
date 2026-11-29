@@ -32,7 +32,7 @@ use frame_support::{
 };
 use pallet_session::historical as pallet_session_historical;
 use sp_consensus_grandpa::{RoundNumber, SetId, GRANDPA_ENGINE_ID};
-use sp_core::{ConstBool, H256};
+use sp_core::{ConstBool, Pair as _, H256};
 use sp_keyring::Ed25519Keyring;
 use sp_runtime::{
 	curve::PiecewiseLinear,
@@ -212,16 +212,29 @@ pub fn grandpa_log(log: ConsensusLog<u64>) -> DigestItem {
 	DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode())
 }
 
-pub fn to_authorities(vec: Vec<(u64, u64)>) -> AuthorityList {
-	vec.into_iter()
-		.map(|(id, weight)| (UintAuthorityId(id).to_public_key::<AuthorityId>(), weight))
-		.collect()
+/// The hybrid H2 GRANDPA pair for a test id: a seed built from `id`. The hybrid public key is
+/// 929 bytes, so `UintAuthorityId::to_public_key` (32 bytes) cannot build it (QUI-2526).
+pub fn hybrid_pair_for(id: u64) -> sp_consensus_grandpa::AuthorityPair {
+	let mut seed = [0u8; 32];
+	seed[..8].copy_from_slice(&id.to_le_bytes());
+	sp_consensus_grandpa::AuthorityPair::from_seed(&seed)
 }
 
+/// The hybrid H2 GRANDPA pair for a classical keyring: the `//Name` derivation of its name.
+pub fn hybrid_pair_for_keyring(keyring: &Ed25519Keyring) -> sp_consensus_grandpa::AuthorityPair {
+	sp_consensus_grandpa::AuthorityPair::from_string(&format!("//{keyring}"), None)
+		.expect("a test keyring name is a valid SURI")
+}
+
+pub fn to_authorities(vec: Vec<(u64, u64)>) -> AuthorityList {
+	vec.into_iter().map(|(id, weight)| (hybrid_pair_for(id).public(), weight)).collect()
+}
+
+/// The classical keyring whose hybrid key is `id`.
 pub fn extract_keyring(id: &AuthorityId) -> Ed25519Keyring {
-	let mut raw_public = [0; 32];
-	raw_public.copy_from_slice(id.as_ref());
-	Ed25519Keyring::from_raw_public(raw_public).unwrap()
+	Ed25519Keyring::iter()
+		.find(|keyring| hybrid_pair_for_keyring(keyring).public() == *id)
+		.expect("the authority is one of the test keyrings")
 }
 
 pub fn new_test_ext(vec: Vec<(u64, u64)>) -> sp_io::TestExternalities {
@@ -324,7 +337,7 @@ pub fn generate_equivocation_proof(
 
 		let prevote_msg = finality_grandpa::Message::Prevote(prevote.clone());
 		let payload = sp_consensus_grandpa::localized_payload(round, set_id, &prevote_msg);
-		let signed = keyring.sign(&payload).into();
+		let signed = hybrid_pair_for_keyring(keyring).sign(&payload);
 		(prevote, signed)
 	};
 
@@ -335,7 +348,7 @@ pub fn generate_equivocation_proof(
 		set_id,
 		sp_consensus_grandpa::Equivocation::Prevote(finality_grandpa::Equivocation {
 			round_number: vote1.0,
-			identity: vote1.3.public().into(),
+			identity: hybrid_pair_for_keyring(vote1.3).public(),
 			first: (prevote1, signed1),
 			second: (prevote2, signed2),
 		}),
