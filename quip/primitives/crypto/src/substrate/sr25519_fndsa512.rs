@@ -502,6 +502,10 @@ where
 mod tests {
 	use super::*;
 	use crate::MASTER_SEED_LEN;
+
+	/// BABE authoring-score VRF context, as `sc-consensus-babe` uses it
+	/// (`AUTHORING_SCORE_VRF_CONTEXT`, a private constant there).
+	const AUTHORING_SCORE_VRF_CONTEXT: &[u8] = b"substrate-babe-vrf";
 	use crate::suite::sr25519_fndsa512::Sr25519FnDsa512;
 	use crate::HybridSignatureScheme;
 	use pqhybridsign::{
@@ -681,6 +685,14 @@ mod tests {
 			"the randomized FN-DSA-512 bindings should differ"
 		);
 		assert_eq!(first.output(), second.output());
+		// Protocol bytes under both BABE contexts must not move with the binding either.
+		let data = VrfSignData::new(input.clone());
+		for context in [babe::RANDOMNESS_VRF_CONTEXT, AUTHORING_SCORE_VRF_CONTEXT] {
+			assert_eq!(
+				make_bytes::<32>(&public, context, &data, &first),
+				make_bytes::<32>(&public, context, &data, &second),
+			);
+		}
 	}
 
 	#[test]
@@ -691,10 +703,12 @@ mod tests {
 		let public = pair.public();
 		let input = babe::make_vrf_transcript(&[8u8; babe::RANDOMNESS_LENGTH], 10, 4);
 		let base = library_proof(&pair_vrf_signature(&pair, &input)).expect("base proof");
+		let data = VrfSignData::new(input.clone());
 		let mut bindings = std::collections::BTreeSet::new();
 		let mut expected_output = None;
+		let mut expected_bytes: Vec<[u8; 32]> = Vec::new();
 
-		for _ in 0..ATTEMPTS {
+		for attempt in 0..ATTEMPTS {
 			let proof = randomized_binding_proof(&pair, &input, &base);
 			assert!(vrf::verify_delta::<SrFn512>(
 				public.as_ref(),
@@ -706,6 +720,18 @@ mod tests {
 			match &expected_output {
 				Some(expected) => assert_eq!(expected, &output),
 				None => expected_output = Some(output),
+			}
+			// make_bytes under both BABE contexts must match the first attempt's bytes.
+			for (slot, context) in
+				[babe::RANDOMNESS_VRF_CONTEXT, AUTHORING_SCORE_VRF_CONTEXT].into_iter().enumerate()
+			{
+				let bytes = make_bytes::<32>(&public, context, &data, &signature)
+					.expect("verified proof derives bytes");
+				if attempt == 0 {
+					expected_bytes.push(bytes);
+				} else {
+					assert_eq!(expected_bytes[slot], bytes, "make_bytes moved under context {slot}");
+				}
 			}
 			bindings.insert(proof[LIBRARY_VRF_HEADER_LEN..].to_vec());
 		}
