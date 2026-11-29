@@ -81,6 +81,7 @@ impl InsertKeyCmd {
 	/// Run the command
 	pub fn run<C: SubstrateCli>(&self, cli: &C) -> Result<(), Error> {
 		let suri = utils::read_uri(self.suri.as_ref())?;
+		check_hybrid_role(self.scheme, &self.key_type)?;
 		reject_empty_hybrid_phrase(self.scheme, &suri)?;
 		let base_path = self
 			.shared_params
@@ -126,6 +127,21 @@ impl InsertKeyCmd {
 fn to_vec<P: sp_core::Pair>(uri: &str, pass: Option<SecretString>) -> Result<Vec<u8>, Error> {
 	let p = utils::pair_from_suri::<P>(uri, pass)?;
 	Ok(p.public().as_ref().to_vec())
+}
+
+/// A hybrid scheme may only be inserted under the key type of the role it serves:
+/// `hybrid-babe-h444` → `babe`, `hybrid-grandpa-h244` → `gran`. Stock schemes are not checked.
+/// Refused before any key is derived; the error names the scheme and the expected key type only.
+fn check_hybrid_role(scheme: InsertKeyScheme, key_type: &str) -> Result<(), Error> {
+	let (name, role) = match scheme {
+		InsertKeyScheme::HybridBabeH444 => ("hybrid-babe-h444", "babe"),
+		InsertKeyScheme::HybridGrandpaH244 => ("hybrid-grandpa-h244", "gran"),
+		_ => return Ok(()),
+	};
+	if key_type != role {
+		return Err(Error::Input(format!("scheme {name} can only be inserted under key type {role}")));
+	}
+	Ok(())
 }
 
 /// Rejects an empty hybrid URI before anything is derived. Applies to the hybrid schemes only.
@@ -272,6 +288,36 @@ mod tests {
 		]);
 		let err = cmd.run(&Cli).expect_err("empty URI must be refused");
 		assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+		assert!(!path.path().join("chains").exists(), "nothing may be written to the keystore");
+	}
+
+	#[test]
+	fn hybrid_insert_binds_scheme_to_role() {
+		assert!(check_hybrid_role(InsertKeyScheme::HybridBabeH444, "babe").is_ok());
+		assert!(check_hybrid_role(InsertKeyScheme::HybridGrandpaH244, "gran").is_ok());
+		assert!(check_hybrid_role(InsertKeyScheme::HybridBabeH444, "gran").is_err());
+		assert!(check_hybrid_role(InsertKeyScheme::HybridGrandpaH244, "babe").is_err());
+		assert!(check_hybrid_role(InsertKeyScheme::HybridBabeH444, "test").is_err());
+		// Stock schemes keep upstream behaviour: no role check.
+		assert!(check_hybrid_role(InsertKeyScheme::Sr25519, "test").is_ok());
+	}
+
+	#[test]
+	fn hybrid_run_refuses_mismatched_role_before_deriving() {
+		let path = TempDir::new().unwrap();
+		let path_str = format!("{}", path.path().display());
+		let cmd = InsertKeyCmd::parse_from(&[
+			"insert-key",
+			"-d",
+			&path_str,
+			"--key-type",
+			"gran",
+			"--suri",
+			"//Alice",
+			"--scheme=hybrid-babe-h444",
+		]);
+		let err = cmd.run(&Cli).expect_err("mismatched key type must be refused");
+		assert!(err.to_string().contains("key type babe"), "unexpected error: {err}");
 		assert!(!path.path().join("chains").exists(), "nothing may be written to the keystore");
 	}
 }
