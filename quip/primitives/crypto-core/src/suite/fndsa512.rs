@@ -273,3 +273,99 @@ pub fn verify<C: Config>(
 ) -> bool {
 	composite_delta::verify::<C::LibrarySuite>(&public.bytes, msg, ctx, signature.wire_bytes())
 }
+
+#[cfg(test)]
+mod negative_tests {
+	//! Negative parsing and half-wise verification for H2 and H4 (Hacken WP2
+	//! F-2026-20521). Shared code, so each check runs for both suites.
+
+	use super::*;
+	use crate::suite::{ed25519_fndsa512::Ed25519FnDsa512, sr25519_fndsa512::Sr25519FnDsa512};
+	use rand_core::{OsRng, RngCore};
+
+	const MSG: &[u8] = b"hacken negative";
+	const CTX: &[u8] = b"ctx";
+	/// First byte of the FN-DSA half, after the 64-byte classical half and the delta byte.
+	const PQ_START: usize = DELTA_OFFSET + 1;
+
+	/// Returns the public key and the padded wire signature for `seed`.
+	fn signed<C: Config>(seed: u8) -> (PublicKey<C>, [u8; HYBRID_SIG_LEN]) {
+		let (secret, public) = from_seed_slice::<C>(&[seed; 32]).expect("keygen");
+		let signature = sign_deterministic::<C>(&secret, MSG, CTX, b"nonce");
+		(public, signature.to_bytes())
+	}
+
+	/// A length byte below 255 leaves a zero tail that `from_bytes` must check. An honest
+	/// signature carries 255 (the full 731 bytes), so the length is set to 254 here: the
+	/// parser sees a one-byte tail, which must be zero.
+	fn check_tail<C: Config>() {
+		let (_, wire) = signed::<C>(3);
+		assert_eq!(wire[DELTA_OFFSET], 255, "honest FN-DSA-512 signatures carry length byte 255");
+
+		let mut short = wire;
+		short[DELTA_OFFSET] = 254;
+		let real = signature_real_len(&short);
+		assert_eq!(real, HYBRID_SIG_LEN - 1);
+		short[real..].fill(0);
+		assert!(Signature::<C>::from_bytes(&short).is_ok(), "zero tail is accepted");
+
+		let mut tampered = short;
+		tampered[real] = 1;
+		assert!(
+			Signature::<C>::from_bytes(&tampered).is_err(),
+			"a non-zero byte after the encoded length is refused"
+		);
+	}
+
+	fn check_halves<C: Config>() {
+		let (public, wire) = signed::<C>(4);
+		let real = signature_real_len(&wire);
+		let signature = Signature::<C>::from_bytes(&wire).expect("honest signature parses");
+		assert!(verify(&public, MSG, CTX, &signature), "honest signature verifies");
+
+		// Valid classical half, random FN-DSA half.
+		let mut random_pq = wire;
+		OsRng.fill_bytes(&mut random_pq[PQ_START..real]);
+		let random_pq = Signature::<C>::from_bytes(&random_pq).expect("length unchanged");
+		assert!(!verify(&public, MSG, CTX, &random_pq), "valid classical + random PQ refused");
+
+		// Random classical half, valid FN-DSA half.
+		let mut random_classical = wire;
+		OsRng.fill_bytes(&mut random_classical[..DELTA_OFFSET]);
+		let random_classical =
+			Signature::<C>::from_bytes(&random_classical).expect("length unchanged");
+		assert!(
+			!verify(&public, MSG, CTX, &random_classical),
+			"random classical + valid PQ refused"
+		);
+	}
+
+	/// A signature made under one suite does not verify under the other, even when the key bytes
+	/// are reused. Same 929-byte key and 731-byte signature layouts, different classical halves.
+	fn cross_suite_refused<A: Config, B: Config>() {
+		let (key, wire) = signed::<A>(5);
+		let signature = Signature::<B>::from_bytes(&wire).expect("layout is shared");
+		let accepted = PublicKey::<B>::from_bytes(key.as_ref())
+			.ok()
+			.is_some_and(|other| verify(&other, MSG, CTX, &signature));
+		assert!(!accepted, "a signature from one suite verified under the other");
+	}
+
+	#[test]
+	fn h2_tail_and_halves() {
+		check_tail::<Ed25519FnDsa512>();
+		check_halves::<Ed25519FnDsa512>();
+	}
+
+	#[test]
+	fn h4_tail_and_halves() {
+		check_tail::<Sr25519FnDsa512>();
+		check_halves::<Sr25519FnDsa512>();
+	}
+
+	#[test]
+	fn cross_suite_signatures_do_not_verify_in_either_direction() {
+		cross_suite_refused::<Ed25519FnDsa512, Sr25519FnDsa512>();
+		cross_suite_refused::<Sr25519FnDsa512, Ed25519FnDsa512>();
+	}
+}
