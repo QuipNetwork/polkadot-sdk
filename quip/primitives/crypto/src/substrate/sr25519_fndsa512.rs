@@ -488,7 +488,10 @@ pub fn make_bytes<const N: usize>(
 where
 	[u8; N]: Default,
 {
-	let proof = verified_proof(public, data, signature)?;
+	// The key is parsed by the suite, as every key is. `make_bytes_delta` verifies the proof
+	// itself (pqhybridsign `vrf.rs`), so it is not verified a second time here.
+	public.to_suite_public().ok()?;
+	let proof = library_proof(signature)?;
 	vrf::make_bytes_delta::<SrFn512, [u8; N]>(
 		public.as_ref(),
 		data.input().binding_input(),
@@ -634,6 +637,23 @@ mod tests {
 			make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
 				.unwrap(),
 		);
+	}
+
+	#[test]
+	fn make_bytes_refuses_a_proof_for_another_input() {
+		let pair = Pair::from_seed(&[22u8; MASTER_SEED_LEN]);
+		let public = pair.public();
+		let randomness = [9u8; babe::RANDOMNESS_LENGTH];
+		let sign_data = babe::make_vrf_sign_data(&randomness, 1, 2);
+		let signature = VrfSecret::vrf_sign(&pair, &sign_data);
+		assert!(
+			make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
+				.is_some()
+		);
+
+		let other_input = babe::make_vrf_sign_data(&randomness, 2, 2);
+		assert!(make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &other_input, &signature)
+			.is_none());
 	}
 
 	#[test]
