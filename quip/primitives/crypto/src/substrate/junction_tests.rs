@@ -58,13 +58,13 @@ fn every_suite_derives_hard_junctions_with_the_hkdf_junction() {
 	check::<sr25519_fndsa512::Pair>("H4");
 }
 
-/// Hacken's auditor test (F-2026-20496): the H4 child is not the key a classical
-/// sr25519 HDKD child of the same parent scalar would give, which is what
-/// GregoAI G-003 did before this change.
+/// The check Hacken WP2 F-2026-20496 asks for: the H4 child is not the key a
+/// classical sr25519 HDKD child of the same parent scalar would give. That
+/// HDKD rule is the audited code's own derivation, before this change.
 #[test]
 fn h4_child_is_not_the_child_of_the_parent_sr25519_scalar_alone() {
 	use sp_core::sr25519 as classical;
-	// The G-003 derivation: sr25519 HDKD over the parent scalar; its derived seed was the master.
+	// The audited derivation: sr25519 HDKD over the parent scalar; its derived seed was the master.
 	let (_, old_child_seed) = classical::Pair::from_seed(&SEED)
 		.derive([DeriveJunction::hard(1u64)].into_iter(), Some(SEED))
 		.expect("sr25519 HDKD");
