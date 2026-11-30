@@ -81,6 +81,7 @@ impl InsertKeyCmd {
 	/// Run the command
 	pub fn run<C: SubstrateCli>(&self, cli: &C) -> Result<(), Error> {
 		let suri = utils::read_uri(self.suri.as_ref())?;
+		reject_empty_hybrid_phrase(self.scheme, &suri)?;
 		let base_path = self
 			.shared_params
 			.base_path()?
@@ -125,6 +126,23 @@ impl InsertKeyCmd {
 fn to_vec<P: sp_core::Pair>(uri: &str, pass: Option<SecretString>) -> Result<Vec<u8>, Error> {
 	let p = utils::pair_from_suri::<P>(uri, pass)?;
 	Ok(p.public().as_ref().to_vec())
+}
+
+/// Rejects an empty hybrid URI before anything is derived. Applies to the hybrid schemes only.
+///
+/// A URI whose text before the first `///` is empty or whitespace-only (`""`, `"   "`,
+/// `"///pw"`) would otherwise resolve to the public development phrase. `//Alice`-style dev
+/// URIs have a phrase part and are not affected. Errors never include the URI.
+fn reject_empty_hybrid_phrase(scheme: InsertKeyScheme, suri: &str) -> Result<(), Error> {
+	let hybrid =
+		matches!(scheme, InsertKeyScheme::HybridBabeH444 | InsertKeyScheme::HybridGrandpaH244);
+	let phrase = suri.split("///").next().unwrap_or_default();
+	if hybrid && phrase.trim().is_empty() {
+		return Err(Error::Input(
+			"the secret URI is empty; the secret URI is not shown".to_string(),
+		));
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -210,5 +228,50 @@ mod tests {
 			LocalKeystore::open(path.path().join("chains").join("test_id").join("keystore"), None)
 				.unwrap();
 		assert!(keystore.has_keys(&[(key.public().to_raw_vec(), KeyTypeId(*b"test"))]));
+	}
+
+	#[test]
+	fn hybrid_insert_rejects_empty_phrase_without_echoing_input() {
+		for suri in ["", " ", "\t\n", "///pw", "   ///pw"] {
+			let err = reject_empty_hybrid_phrase(InsertKeyScheme::HybridBabeH444, suri)
+				.expect_err("empty phrase must be rejected");
+			let msg = err.to_string();
+			assert!(!msg.contains("pw"), "error echoes the input: {msg}");
+		}
+		assert!(reject_empty_hybrid_phrase(InsertKeyScheme::HybridGrandpaH244, "").is_err());
+	}
+
+	#[test]
+	fn hybrid_insert_accepts_dev_uris_with_a_phrase() {
+		for suri in ["//Alice", "//Alice///pw", "/x", "phrase\n", "phrase///pw"] {
+			assert!(
+				reject_empty_hybrid_phrase(InsertKeyScheme::HybridBabeH444, suri).is_ok(),
+				"{suri:?} must be accepted"
+			);
+		}
+	}
+
+	#[test]
+	fn stock_schemes_are_not_checked_for_empty_phrase() {
+		assert!(reject_empty_hybrid_phrase(InsertKeyScheme::Sr25519, "").is_ok());
+	}
+
+	#[test]
+	fn hybrid_run_refuses_empty_uri_before_touching_keystore() {
+		let path = TempDir::new().unwrap();
+		let path_str = format!("{}", path.path().display());
+		let cmd = InsertKeyCmd::parse_from(&[
+			"insert-key",
+			"-d",
+			&path_str,
+			"--key-type",
+			"babe",
+			"--suri",
+			"",
+			"--scheme=hybrid-babe-h444",
+		]);
+		let err = cmd.run(&Cli).expect_err("empty URI must be refused");
+		assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+		assert!(!path.path().join("chains").exists(), "nothing may be written to the keystore");
 	}
 }
