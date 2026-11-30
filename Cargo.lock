@@ -20778,6 +20778,7 @@ dependencies = [
  "parity-scale-codec",
  "parking_lot 0.12.5",
  "quip-crypto-primitives",
+ "serde",
  "serde_json",
  "sp-application-crypto 45.0.0",
  "sp-core 40.0.0",
