@@ -18,6 +18,15 @@ pub mod ed25519_mldsa44;
 pub mod sr25519_fndsa512;
 pub mod sr25519_mldsa44;
 
+/// Hybrid VRF transcript selected by the enclosing protocol. The proof carries no version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VrfVersion {
+    /// Original transcript used by existing callers.
+    V1,
+    /// Transcript bound to the complete composite public key.
+    V2,
+}
+
 /// Whether this build requires v2 ordinary signatures from local devnet genesis.
 pub const LOCAL_V2_GENESIS: bool = cfg!(quip_local_v2_genesis);
 

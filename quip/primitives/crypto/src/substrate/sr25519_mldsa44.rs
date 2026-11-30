@@ -2,23 +2,23 @@
 //!
 //! This module is intentionally split in two layers:
 //! - a shared Substrate/app-crypto signature wrapper core in
-//!   [`crate::substrate::signature`]
+//!   `crate::substrate::signature`
 //! - H3-specific VRF and BABE helpers defined here
 //!
 //! The shared core is reusable by non-VRF suites such as the planned H1
 //! `ed25519 + ML-DSA-44` GRANDPA wrapper. This file keeps only the logic that
 //! is specific to H3's hybrid VRF construction.
 //!
-//! The VRF construction delegates to [`pqhybridsign::vrf`]. Its output is
-//! derived from the unique sr25519 pre-output alone; the ML-DSA-44 binding is
-//! verified as authentication and never contributes entropy.
+//! The default transcript uses [`pqhybridsign::vrf`]. Select [`VrfVersion::V2`]
+//! with [`VrfInput::with_version`] to bind the proof to the complete H3 public
+//! key. Both versions derive protocol bytes from the verified sr25519 pre-output.
 
 use alloc::vec::Vec;
 use core::fmt;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use hkdf::Hkdf;
-use pqhybridsign::{vrf, SrMl44};
+use pqhybridsign::{vrf, vrf_v2, SrMl44};
 use scale_info::{build::Fields, Path, Type, TypeInfo};
 use sha2::{Digest, Sha256};
 #[cfg(any(feature = "std", feature = "full_crypto"))]
@@ -32,6 +32,7 @@ use crate::substrate::signature::{
     Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
     SubstrateSignatureScheme,
 };
+use crate::substrate::VrfVersion;
 use crate::suite::sr25519_mldsa44::{
     Sr25519MlDsa44, HYBRID_PK_LEN, HYBRID_SIG_LEN, ML_DSA_SIGNATURE_LEN,
 };
@@ -75,38 +76,6 @@ pub type ProofOfPossession = Signature;
 /// repeat ML-DSA-44 key generation for every signature.
 pub type Pair = SignaturePair<SubstrateH3, HYBRID_PK_LEN, HYBRID_SIG_LEN>;
 
-fn verified_public_output(
-    public: &Public,
-    data: &VrfSignData,
-    signature: &VrfSignature,
-) -> Option<VrfOutput> {
-    verified_proof(public, data, signature).map(|_| signature.output())
-}
-
-/// The library proof for `signature`, when `public` is a valid H3 key and the
-/// proof verifies under it. Every VRF verification surface goes through here.
-///
-/// pqhybridsign's VRF takes the public key as raw bytes and parses its
-/// sr25519 half with schnorrkel alone, which accepts the identity. Parsing
-/// through the suite first applies the G-002 key check, the same one
-/// `Pair::verify` gets from `to_suite_public`, so the VRF does not depend on
-/// a component library to refuse a degenerate key.
-///
-/// Defense in depth: today the identity key is refused further down too. Its
-/// VRF secret is 0, so its pre-output is the identity (`0·H`) for every
-/// input, and schnorrkel's `VRFPreOut::attach_input_hash` rejects an
-/// identity pre-output.
-fn verified_proof(
-    public: &Public,
-    data: &VrfSignData,
-    signature: &VrfSignature,
-) -> Option<Vec<u8>> {
-    public.to_suite_public().ok()?;
-    let proof = library_proof(signature);
-    vrf::verify::<SrMl44>(public.as_ref(), data.input().binding_input(), &proof)
-        .then_some(proof)
-}
-
 /// BABE-facing hybrid VRF input.
 ///
 /// The underlying sr25519 transcript is paired with a canonical byte encoding
@@ -116,16 +85,26 @@ fn verified_proof(
 pub struct VrfInput {
     sr25519: sr25519::vrf::VrfInput,
     binding_input: Vec<u8>,
+    version: VrfVersion,
 }
 
 impl VrfInput {
-    /// Builds a hybrid VRF input from an sr25519 transcript plus a canonical
+    /// Builds a v1 hybrid VRF input from an sr25519 transcript plus a canonical
     /// byte encoding of the same logical input.
     pub fn new(sr25519: sr25519::vrf::VrfInput, binding_input: Vec<u8>) -> Self {
         Self {
             sr25519,
             binding_input,
+            version: VrfVersion::V1,
         }
+    }
+
+    /// Selects the transcript for proving, verification, and output derivation.
+    /// Callers obtain the version from trusted protocol state.
+    #[must_use]
+    pub fn with_version(mut self, version: VrfVersion) -> Self {
+        self.version = version;
+        self
     }
 
     /// Returns the canonical byte encoding used for PQ binding.
@@ -223,15 +202,11 @@ impl VrfOutput {
     }
 }
 
-/// Hybrid H3 VRF proof.
-///
-/// This keeps the native sr25519 VRF proof material intact and adds the
-/// ML-DSA-44 binding produced by pqhybridsign's domain-separated
-/// `binding_message(SrMl44::LABEL, input, pre_output)` construction.
 #[derive(TypeInfo)]
 #[allow(dead_code)]
 struct PqSignatureMetadata2420([u8; 2048], [u8; 372]);
 
+/// Native sr25519 VRF proof and ML-DSA-44 binding. V1 and v2 share this encoding.
 #[derive(Clone, Eq, PartialEq, Encode, Decode, MaxEncodedLen)]
 pub struct VrfSignature {
     /// Native sr25519 VRF proof material.
@@ -291,13 +266,17 @@ impl VrfSignature {
     }
 }
 
-fn library_proof(signature: &VrfSignature) -> Vec<u8> {
+/// Apply the H3 public-key admission check (QPA-02) before passing raw proof
+/// bytes to either library verifier or output derivation function.
+fn proof_for_public(public: &Public, signature: &VrfSignature) -> Option<Vec<u8>> {
+    public.to_suite_public().ok()?;
     let mut proof = signature.sr25519.encode();
     debug_assert_eq!(proof.len(), LIBRARY_VRF_HEADER_LEN);
     proof.extend_from_slice(&signature.pq_signature);
-    proof
+    Some(proof)
 }
 
+#[cfg(any(feature = "std", feature = "full_crypto"))]
 fn signature_from_library_proof(proof: &[u8]) -> Option<VrfSignature> {
     if proof.len() != LIBRARY_VRF_HEADER_LEN + PQ_SIGNATURE_LEN {
         return None;
@@ -320,9 +299,21 @@ fn signature_from_library_proof(proof: &[u8]) -> Option<VrfSignature> {
 fn pair_vrf_signature(pair: &Pair, input: &VrfInput) -> VrfSignature {
     let secret = pair.secret().to_bytes();
     let mut proof = alloc::vec![0u8; vrf::proof_len::<SrMl44>()];
-    let written =
-        vrf::sign_deterministic::<SrMl44>(secret.as_ref(), input.binding_input(), &mut proof)
-            .expect("stored H3 key and exact VRF proof buffer cannot fail");
+    let written = match input.version {
+        VrfVersion::V1 => {
+            vrf::sign_deterministic::<SrMl44>(secret.as_ref(), input.binding_input(), &mut proof)
+        }
+        VrfVersion::V2 => {
+            let key = pqhybridsign::composite_v2::fixed_signing_key::<SrMl44>(
+                secret.as_ref(),
+                pair.public().as_ref(),
+                &mut [0; HYBRID_PK_LEN],
+            )
+            .expect("H3 pair holds the public key derived from its secret");
+            vrf_v2::sign_fixed_deterministic(&key, input.binding_input(), &mut proof)
+        }
+    }
+    .expect("stored H3 key and exact VRF proof buffer cannot fail");
     debug_assert_eq!(written, proof.len());
     signature_from_library_proof(&proof)
         .expect("pqhybridsign emits a valid native sr25519 proof and H3 binding")
@@ -338,9 +329,6 @@ fn pair_make_bytes<const N: usize>(pair: &Pair, context: &[u8], input: &VrfInput
 where
     [u8; N]: Default,
 {
-    // Through the module's `make_bytes`, so the pair's own public key is
-    // parsed by the suite (`verified_proof`) like every other key handed to
-    // the library, rather than passed to pqhybridsign as raw bytes.
     let signature = pair_vrf_signature(pair, input);
     make_bytes::<N>(&pair.public(), context, &VrfSignData::new(input.clone()), &signature)
         .expect("a pair's own public key is valid and its fresh H3 proof verifies")
@@ -373,7 +361,16 @@ impl VrfCrypto for SignaturePublic<SubstrateH3, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
 
 impl VrfPublic for SignaturePublic<SubstrateH3, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
     fn vrf_verify(&self, data: &Self::VrfSignData, signature: &Self::VrfSignature) -> bool {
-        verified_proof(self, data, signature).is_some()
+        let Some(proof) = proof_for_public(self, signature) else {
+            return false;
+        };
+        let input = data.input();
+        match input.version {
+            VrfVersion::V1 => vrf::verify::<SrMl44>(self.as_ref(), input.binding_input(), &proof),
+            VrfVersion::V2 => {
+                vrf_v2::verify_fixed::<SrMl44>(self.as_ref(), input.binding_input(), &proof)
+            }
+        }
     }
 }
 
@@ -472,7 +469,7 @@ pub fn vrf_output(
     data: &VrfSignData,
     signature: &VrfSignature,
 ) -> Option<VrfOutput> {
-    verified_public_output(public, data, signature)
+    public.vrf_verify(data, signature).then(|| signature.output())
 }
 
 /// Derives protocol bytes from a verified hybrid VRF proof.
@@ -485,9 +482,17 @@ pub fn make_bytes<const N: usize>(
 where
     [u8; N]: Default,
 {
-    let proof = verified_proof(public, data, signature)?;
-    vrf::make_bytes::<SrMl44, [u8; N]>(public.as_ref(), data.input().binding_input(), &proof, context)
-        .ok()
+    let proof = proof_for_public(public, signature)?;
+    let input = data.input();
+    match input.version {
+        VrfVersion::V1 => vrf::make_bytes::<SrMl44, [u8; N]>(
+            public.as_ref(), input.binding_input(), &proof, context,
+        ),
+        VrfVersion::V2 => vrf_v2::make_bytes_fixed::<SrMl44, [u8; N]>(
+            public.as_ref(), input.binding_input(), &proof, context,
+        ),
+    }
+    .ok()
 }
 
 #[cfg(test)]
@@ -575,6 +580,48 @@ mod tests {
             )
             .unwrap(),
         );
+    }
+
+    #[test]
+    fn h3_v2_matches_the_published_vrf_vector() {
+        use codec::DecodeAll;
+
+        // Copied from crates/pqhybridsign/tests/vectors/vrf/v2/h3.json at fac7904.
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/vrf_v2_h3.json")).unwrap();
+        assert_eq!(vector["suite"], "SR-ML-44");
+        assert_eq!(vector["vrf_version"], "v2");
+        let bytes = |field: &str| sp_core::bytes::from_hex(vector[field].as_str().unwrap()).unwrap();
+        let pair = Pair::from_seed_slice(&bytes("master_seed_hex")).unwrap();
+        let public = pair.public();
+        assert_eq!(AsRef::<[u8]>::as_ref(&public), bytes("public_key_hex"));
+
+        let input = bytes("input_hex");
+        let sr25519 = sr25519::vrf::VrfInput::new(b"fixture", &[(b"input", &input)]);
+        let input = VrfInput::new(sr25519, input);
+        let legacy = VrfSignData::new(input.clone());
+        let v2 = VrfSignData::new(input.clone().with_version(VrfVersion::V2));
+        let proof = bytes("proof_hex");
+        let published = VrfSignature::decode_all(&mut proof.as_slice()).unwrap();
+        let output: [u8; 32] = bytes("output_hex").try_into().unwrap();
+        let context = bytes("output_context_hex");
+
+        assert_eq!(VrfSecret::vrf_sign(&pair, &v2).encode(), proof);
+        assert!(public.vrf_verify(&v2, &published));
+        assert_eq!(vrf_output(&public, &v2, &published), Some(published.output()));
+        assert_eq!(make_bytes(&public, &context, &v2, &published), Some(output));
+        assert_eq!(HybridVrf::make_bytes::<32>(&pair, &context, v2.input()), output);
+        assert_eq!(VrfSecret::vrf_pre_output(&pair, v2.input()), published.output());
+
+        let v1 = VrfSignData::new(input.with_version(VrfVersion::V1));
+        let legacy_proof = VrfSecret::vrf_sign(&pair, &legacy);
+        assert_eq!(VrfSecret::vrf_sign(&pair, &v1), legacy_proof);
+        assert!(public.vrf_verify(&v1, &legacy_proof));
+        for (data, wrong_proof) in [(&legacy, &published), (&v2, &legacy_proof)] {
+            assert!(!public.vrf_verify(data, wrong_proof));
+            assert!(vrf_output(&public, data, wrong_proof).is_none());
+            assert!(make_bytes::<32>(&public, &context, data, wrong_proof).is_none());
+        }
     }
 
     #[test]
