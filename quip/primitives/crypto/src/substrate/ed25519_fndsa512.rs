@@ -86,6 +86,22 @@ mod tests {
 	}
 
 	#[test]
+	fn empty_nonce_pair_signatures_are_message_bound() {
+		// `Pair::sign` uses the empty nonce. Two messages must not share a signature, and each
+		// signature verifies only over its own message (Hacken F-2026-20519).
+		let pair = Pair::from_seed(&[12u8; MASTER_SEED_LEN]);
+		let public = pair.public();
+		let first = pair.sign(b"message one");
+		let second = pair.sign(b"message two");
+
+		assert_ne!(AsRef::<[u8]>::as_ref(&first), AsRef::<[u8]>::as_ref(&second));
+		assert!(Pair::verify(&first, b"message one", &public));
+		assert!(!Pair::verify(&first, b"message two", &public));
+		assert!(Pair::verify(&second, b"message two", &public));
+		assert!(!Pair::verify(&second, b"message one", &public));
+	}
+
+	#[test]
 	fn app_crypto_can_wrap_the_hybrid_types() {
 		let seed = [11u8; MASTER_SEED_LEN];
 		let pair = Pair::from_seed(&seed);
