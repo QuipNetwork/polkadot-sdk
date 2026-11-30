@@ -18,6 +18,9 @@ pub mod ed25519_mldsa44;
 pub mod sr25519_fndsa512;
 pub mod sr25519_mldsa44;
 
+/// Whether this build requires v2 ordinary signatures from local devnet genesis.
+pub const LOCAL_V2_GENESIS: bool = cfg!(quip_local_v2_genesis);
+
 #[cfg(test)]
 mod junction_tests;
 #[cfg(test)]

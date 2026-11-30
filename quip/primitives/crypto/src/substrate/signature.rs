@@ -26,7 +26,7 @@ use sp_core::Pair as _;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::MASTER_SEED_LEN;
-use crate::HybridSignatureScheme;
+use crate::{HybridSignatureScheme, HybridSignatureSchemeV2};
 
 /// Domain separator for Substrate's ordinary `Pair::sign` surface.
 ///
@@ -39,7 +39,7 @@ pub(crate) const PAIR_SIGNATURE_CONTEXT: &[u8] = b"quip/substrate-pair-signature
 /// Wrapper-specific behavior needed by the shared Substrate glue.
 pub trait SubstrateSignatureScheme {
     /// Hybrid suite exposed through this wrapper.
-    type Suite: HybridSignatureScheme;
+    type Suite: HybridSignatureSchemeV2;
 
     /// Substrate crypto identifier for the wrapped scheme.
     const CRYPTO_ID: CryptoTypeId;
@@ -589,6 +589,31 @@ where
     pub(crate) fn secret(&self) -> &<W::Suite as HybridSignatureScheme>::SecretKey {
         &self.secret
     }
+
+    /// Sign an ordinary Substrate message when the chain's authorization rules select v2.
+    #[cfg(any(feature = "std", feature = "full_crypto"))]
+    pub fn sign_v2(
+        &self,
+        message: &[u8],
+    ) -> Result<Signature<W, PUBLIC_LEN, SIGNATURE_LEN>, crate::SigningError> {
+        W::Suite::sign_deterministic_v2(self.secret(), message, PAIR_SIGNATURE_CONTEXT, b"")
+            .map(Signature::from_suite_signature)
+    }
+
+    /// Require a v2 signature in the Substrate signing context.
+    pub fn verify_v2(
+        sig: &Signature<W, PUBLIC_LEN, SIGNATURE_LEN>,
+        message: &[u8],
+        pubkey: &Public<W, PUBLIC_LEN, SIGNATURE_LEN>,
+    ) -> bool {
+        let Ok(public) = pubkey.to_suite_public() else {
+            return false;
+        };
+        let Ok(signature) = sig.to_suite_signature() else {
+            return false;
+        };
+        W::Suite::verify_v2(&public, message, PAIR_SIGNATURE_CONTEXT, &signature)
+    }
 }
 
 impl<W, const PUBLIC_LEN: usize, const SIGNATURE_LEN: usize> sp_core::crypto::Pair
@@ -677,6 +702,9 @@ where
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]
     fn sign(&self, message: &[u8]) -> Self::Signature {
+        if super::LOCAL_V2_GENESIS {
+            return self.sign_v2(message).expect("derived key and fixed Substrate context are valid");
+        }
         Signature::from_suite_signature(W::Suite::sign_deterministic(
             self.secret(),
             message,
@@ -686,6 +714,9 @@ where
     }
 
     fn verify<M: AsRef<[u8]>>(sig: &Self::Signature, message: M, pubkey: &Self::Public) -> bool {
+        if super::LOCAL_V2_GENESIS {
+            return Self::verify_v2(sig, message.as_ref(), pubkey);
+        }
         let Ok(public) = pubkey.to_suite_public() else {
             return false;
         };
@@ -702,5 +733,43 @@ where
 
     fn to_raw_vec(&self) -> Vec<u8> {
         self.seed.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::substrate::{ed25519_fndsa512, ed25519_mldsa44, sr25519_fndsa512, sr25519_mldsa44};
+
+    fn check_pair_versions<W, const PK: usize, const SIG: usize>(pair: Pair<W, PK, SIG>)
+    where
+        W: SubstrateSignatureScheme,
+    {
+        let message = b"authorization";
+        let public = pair.public();
+        let v1 = Signature::from_suite_signature(W::Suite::sign_deterministic(
+            pair.secret(), message, PAIR_SIGNATURE_CONTEXT, b"",
+        ));
+        let v2 = pair.sign_v2(message).unwrap();
+
+        assert_eq!(Pair::verify(&v1, message, &public), !cfg!(quip_local_v2_genesis));
+        assert!(!Pair::verify_v2(&v1, message, &public));
+        assert!(Pair::verify_v2(&v2, message, &public));
+        assert_eq!(Pair::verify(&v2, message, &public), cfg!(quip_local_v2_genesis));
+        assert_eq!(Pair::verify_v2(&pair.sign(message), message, &public), cfg!(quip_local_v2_genesis));
+        assert!(!Pair::verify_v2(&v2, b"different message", &public));
+        let pk = public.to_suite_public().unwrap();
+        let signature = v2.to_suite_signature().unwrap();
+        assert!(W::Suite::verify_v2(&pk, message, PAIR_SIGNATURE_CONTEXT, &signature));
+        assert!(!W::Suite::verify_v2(&pk, message, b"", &signature));
+    }
+
+    #[test]
+    fn substrate_pairs_require_the_selected_signature_version() {
+        let seed = [37; MASTER_SEED_LEN];
+        check_pair_versions(ed25519_mldsa44::Pair::from_seed(&seed));
+        check_pair_versions(ed25519_fndsa512::Pair::from_seed(&seed));
+        check_pair_versions(sr25519_mldsa44::Pair::from_seed(&seed));
+        check_pair_versions(sr25519_fndsa512::Pair::from_seed(&seed));
     }
 }
