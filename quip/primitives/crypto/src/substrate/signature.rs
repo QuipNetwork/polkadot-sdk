@@ -23,7 +23,7 @@ use sp_core::crypto::{
 };
 use sp_core::proof_of_possession::{NonAggregatable, ProofOfPossessionVerifier};
 use sp_core::Pair as _;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::MASTER_SEED_LEN;
 use crate::HybridSignatureScheme;
@@ -545,12 +545,16 @@ where
     W: SubstrateSignatureScheme,
 {
     /// Constructs the pair from a validated master seed.
+    ///
+    /// The input seed is wiped on every path: on an error it is dropped here, and on success the
+    /// pair keeps its own copy (wiped when the pair drops).
     pub(crate) fn from_master_seed(seed: [u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
+        let seed = Zeroizing::new(seed);
         let (secret, public) =
-            W::Suite::from_seed_slice(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
+            W::Suite::from_seed_slice(&*seed).map_err(|_| SecretStringError::InvalidSeed)?;
 
         Ok(Self {
-            seed,
+            seed: *seed,
             secret,
             public: Public::from_suite_public(public),
         })
@@ -578,10 +582,11 @@ where
         path: Iter,
         seed: Option<Self::Seed>,
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
-        let base_seed = seed.unwrap_or(self.seed);
-        let derived_seed = derive_master_seed(base_seed, path)?;
-        let pair = Self::from_master_seed(derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
-        Ok((pair, Some(derived_seed)))
+        let base_seed = Zeroizing::new(seed.unwrap_or(self.seed));
+        // The local copy is wiped; the caller gets its own copy back.
+        let derived_seed = Zeroizing::new(derive_master_seed(*base_seed, path)?);
+        let pair = Self::from_master_seed(*derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
+        Ok((pair, Some(*derived_seed)))
     }
 
     fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
@@ -589,9 +594,9 @@ where
             return Err(SecretStringError::InvalidSeedLength);
         }
 
-        let mut owned_seed = [0u8; MASTER_SEED_LEN];
+        let mut owned_seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
         owned_seed.copy_from_slice(seed);
-        Self::from_master_seed(owned_seed)
+        Self::from_master_seed(*owned_seed)
     }
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]
