@@ -320,7 +320,8 @@ pub fn build_relay_parent_descendants(
 		add_babe_pre_digest(&mut header, authority_index, block_number as u64);
 
 		// Sign and seal the header
-		let signature = authorities[authority_index as usize].sign(header.hash().as_bytes());
+		let signature = authorities[authority_index as usize]
+			.sign(&sp_consensus_babe::seal_payload(header.hash().as_bytes()));
 		header.digest_mut().push(DigestItem::babe_seal(signature.into()));
 
 		previous_hash = Some(header.hash());
@@ -494,7 +495,11 @@ mod tests {
 				let mut header_without_seal = header.clone();
 				header_without_seal.digest_mut().pop(); // Remove the seal
 				let header_hash_for_verification = header_without_seal.hash();
-				prop_assert!(AuthorityPair::verify(&signature, header_hash_for_verification.as_bytes(), &authority_pair.public()));
+				prop_assert!(AuthorityPair::verify(
+					&signature,
+					&sp_consensus_babe::seal_payload(header_hash_for_verification.as_bytes()),
+					&authority_pair.public()
+				));
 
 				let header_hash = header.hash();
 
