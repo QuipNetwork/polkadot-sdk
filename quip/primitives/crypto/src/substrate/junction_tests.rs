@@ -80,3 +80,42 @@ fn h4_child_is_not_the_child_of_the_parent_sr25519_scalar_alone() {
 		sr25519_fndsa512::Pair::from_seed(&hkdf_path(SEED, &[DeriveJunction::hard(1u64)])).public(),
 	);
 }
+
+/// The seed copies `Pair::derive` and `from_master_seed` hold are wiped (Hacken WP2 F-2026-20520,
+/// decision 16); the copies that are kept still work. Wiping itself is not observable, so this
+/// pins the behaviour the wipe must not change: the returned seed rebuilds the derived pair, a
+/// caller-supplied seed is not consumed, and a refused input still fails cleanly.
+fn wiping_keeps_the_returned_and_stored_seeds<P>(suite: &str)
+where
+	P: PairT<Seed = [u8; 32]>,
+	P::Public: core::fmt::Debug,
+{
+	let root = P::from_seed(&SEED);
+	let path = [DeriveJunction::hard("Alice")];
+	let (child, returned) = root.derive(path.clone().into_iter(), None).expect("derive");
+	let returned = returned.expect("a hard junction returns the derived seed");
+	assert_eq!(P::from_seed(&returned).public(), child.public(), "{suite}");
+	assert_eq!(child.to_raw_vec(), returned.to_vec(), "{suite}: the pair keeps its seed");
+	// Derivation from an explicit seed leaves the caller's seed untouched.
+	let supplied = SEED;
+	let (again, _) = root.derive(path.into_iter(), Some(supplied)).expect("derive");
+	assert_eq!(supplied, SEED, "{suite}");
+	assert_eq!(again.public(), child.public(), "{suite}");
+	// The error paths still answer.
+	assert!(P::from_seed_slice(&[0x2a; 31]).is_err(), "{suite}");
+	assert!(
+		matches!(
+			root.derive([DeriveJunction::soft(1u64)].into_iter(), None),
+			Err(DeriveError::SoftKeyInPath)
+		),
+		"{suite}"
+	);
+}
+
+#[test]
+fn every_suite_keeps_the_seed_copies_it_returns_and_stores() {
+	wiping_keeps_the_returned_and_stored_seeds::<ed25519_mldsa44::Pair>("H1");
+	wiping_keeps_the_returned_and_stored_seeds::<ed25519_fndsa512::Pair>("H2");
+	wiping_keeps_the_returned_and_stored_seeds::<sr25519_mldsa44::Pair>("H3");
+	wiping_keeps_the_returned_and_stored_seeds::<sr25519_fndsa512::Pair>("H4");
+}

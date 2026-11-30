@@ -545,12 +545,16 @@ where
     W: SubstrateSignatureScheme,
 {
     /// Constructs the pair from a validated master seed.
+    ///
+    /// The input seed is wiped on every path: on an error it is dropped here, and on success the
+    /// pair keeps its own copy (wiped when the pair drops).
     pub(crate) fn from_master_seed(seed: [u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
+        let seed = Zeroizing::new(seed);
         let (secret, public) =
-            W::Suite::from_seed_slice(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
+            W::Suite::from_seed_slice(&*seed).map_err(|_| SecretStringError::InvalidSeed)?;
 
         Ok(Self {
-            seed,
+            seed: *seed,
             secret,
             public: Public::from_suite_public(public),
         })
@@ -579,9 +583,10 @@ where
         seed: Option<Self::Seed>,
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
         let base_seed = Zeroizing::new(seed.unwrap_or(self.seed));
-        let derived_seed = derive_master_seed(*base_seed, path)?;
-        let pair = Self::from_master_seed(derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
-        Ok((pair, Some(derived_seed)))
+        // The local copy is wiped; the caller gets its own copy back.
+        let derived_seed = Zeroizing::new(derive_master_seed(*base_seed, path)?);
+        let pair = Self::from_master_seed(*derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
+        Ok((pair, Some(*derived_seed)))
     }
 
     fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
