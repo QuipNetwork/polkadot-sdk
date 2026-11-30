@@ -29,7 +29,7 @@ use sp_core::bandersnatch;
 #[cfg(feature = "bls-experimental")]
 use sp_core::{bls381, ecdsa_bls381};
 use sp_core::{
-	crypto::{ByteArray, CryptoTypeId, KeyTypeId},
+	crypto::{ByteArray, CryptoTypeId, KeyTypeId, VrfVersion},
 	ecdsa, ed25519, sr25519,
 };
 
@@ -570,16 +570,8 @@ pub trait Keystore: Send + Sync {
 		sign_with_default(self, id, crypto_id, public, msg)
 	}
 
-	/// Convenience method to generate a VRF signature using the given key type
-	/// and a raw public key for secret lookup.
-	///
-	/// The VRF signing data is SCALE encoded and interpreted using the
-	/// cryptographic primitive specified by `crypto_id`.
-	///
-	/// Schemes supported by the default trait implementation:
-	/// - sr25519
-	///
-	/// Additional schemes can be supported by overriding this method.
+	/// Generate a BABE VRF proof with the original transcript for `crypto_id`.
+	/// Keystores override this method for the schemes they support.
 	///
 	/// Returns the SCALE encoded VRF signature if key is found and supported,
 	/// `None` if the key doesn't exist, or an error when something failed.
@@ -591,6 +583,24 @@ pub trait Keystore: Send + Sync {
 		_data: &BabeVrfSignData,
 	) -> Result<Option<Vec<u8>>, Error> {
 		Err(Error::KeyNotSupported(id))
+	}
+
+	/// Generate a BABE VRF proof using the transcript selected for the requested epoch.
+	/// The returned bytes use the same SCALE proof encoding as [`Self::vrf_sign_with`].
+	/// Existing keystores can service v1 requests through that method. Supporting v2
+	/// requires an implementation that signs with the key-bound transcript.
+	fn vrf_sign_with_version(
+		&self,
+		id: KeyTypeId,
+		crypto_id: CryptoTypeId,
+		public: &[u8],
+		data: &BabeVrfSignData,
+		version: VrfVersion,
+	) -> Result<Option<Vec<u8>>, Error> {
+		match version {
+			VrfVersion::V1 => self.vrf_sign_with(id, crypto_id, public, data),
+			VrfVersion::V2 => Err(Error::KeyNotSupported(id)),
+		}
 	}
 }
 
@@ -851,6 +861,17 @@ impl<T: Keystore + ?Sized> Keystore for Arc<T> {
 		data: &BabeVrfSignData,
 	) -> Result<Option<Vec<u8>>, Error> {
 		(**self).vrf_sign_with(id, crypto_id, public, data)
+	}
+
+	fn vrf_sign_with_version(
+		&self,
+		id: KeyTypeId,
+		crypto_id: CryptoTypeId,
+		public: &[u8],
+		data: &BabeVrfSignData,
+		version: VrfVersion,
+	) -> Result<Option<Vec<u8>>, Error> {
+		(**self).vrf_sign_with_version(id, crypto_id, public, data, version)
 	}
 }
 

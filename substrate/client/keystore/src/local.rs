@@ -33,6 +33,7 @@ use sp_application_crypto::{AppCrypto, AppPair, IsWrappedBy};
 use sp_core::{
 	crypto::{
 		ByteArray, CryptoTypeId, ExposeSecret, KeyTypeId, Pair as CorePair, SecretString, VrfSecret,
+		VrfVersion,
 	},
 	ecdsa, ed25519, sr25519,
 };
@@ -304,11 +305,19 @@ impl Keystore for LocalKeystore {
 		public: &[u8],
 		data: &BabeVrfSignData,
 	) -> std::result::Result<Option<Vec<u8>>, TraitError> {
-		let babe_vrf_data =
-			hybrid_babe::make_vrf_sign_data(&data.randomness, data.slot, data.epoch);
+		self.vrf_sign_with_version(id, crypto_id, public, data, VrfVersion::V1)
+	}
 
-		match crypto_id {
-			sr25519::CRYPTO_ID => {
+	fn vrf_sign_with_version(
+		&self,
+		id: KeyTypeId,
+		crypto_id: CryptoTypeId,
+		public: &[u8],
+		data: &BabeVrfSignData,
+		version: VrfVersion,
+	) -> std::result::Result<Option<Vec<u8>>, TraitError> {
+		match (crypto_id, version) {
+			(sr25519::CRYPTO_ID, VrfVersion::V1) => {
 				let public = sr25519::Public::from_slice(public)
 					.map_err(|_| TraitError::ValidationError("Invalid public key format".into()))?;
 				let data = hybrid_babe::make_sr25519_vrf_sign_data(
@@ -319,10 +328,12 @@ impl Keystore for LocalKeystore {
 				self.vrf_sign::<sr25519::Pair>(id, &public, &data)
 					.map(|signature| signature.map(|s| s.encode()))
 			},
-			H444_CRYPTO_ID => {
+			(H444_CRYPTO_ID, version) => {
 				let public = HybridPublic::from_slice(public)
 					.map_err(|_| TraitError::ValidationError("Invalid public key format".into()))?;
-				let data = babe_vrf_data;
+				let data = hybrid_babe::make_vrf_transcript(&data.randomness, data.slot, data.epoch)
+					.with_version(version)
+					.into();
 				self.vrf_sign::<HybridPair>(id, &public, &data)
 					.map(|signature| signature.map(|s| s.encode()))
 			},
@@ -845,7 +856,7 @@ impl KeystoreInner {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use codec::Decode;
+	use codec::{Decode, DecodeAll};
 	use quip_crypto_primitives::substrate::{
 		ed25519_fndsa512::Signature as HybridGrandpaSignature,
 		sr25519_fndsa512::{Signature as HybridSignature, VrfSignature as HybridVrfSignature},
@@ -1048,7 +1059,7 @@ mod tests {
 
 	#[test]
 	fn h2_h4_dispatch_generates_signs_and_verifies_vrf() {
-		let store = LocalKeystore::in_memory();
+		let store: KeystorePtr = LocalKeystore::in_memory().into();
 
 		let h2_public = store
 			.generate_new_with(TEST_KEY_TYPE, H244_CRYPTO_ID, Some("//Alice"))
@@ -1079,22 +1090,58 @@ mod tests {
 		assert!(HybridPair::verify(&h4_signature, b"babe", &h4_public));
 
 		let transcript = BabeVrfSignData { randomness: [7u8; 32], slot: 3, epoch: 9 };
-		let vrf_signature = store
-			.vrf_sign_with(
-				TEST_KEY_TYPE,
-				H444_CRYPTO_ID,
-				h4_public.as_ref(),
-				&transcript,
-			)
+		let legacy = store
+			.vrf_sign_with(TEST_KEY_TYPE, H444_CRYPTO_ID, h4_public.as_ref(), &transcript)
 			.unwrap()
 			.unwrap();
-		let vrf_signature = HybridVrfSignature::decode(&mut vrf_signature.as_slice()).unwrap();
-		let sign_data = hybrid_babe::make_vrf_sign_data(
+		let input = hybrid_babe::make_vrf_transcript(
 			&transcript.randomness,
 			transcript.slot,
 			transcript.epoch,
 		);
-		assert!(h4_public.vrf_verify(&sign_data, &vrf_signature));
+		for version in [VrfVersion::V1, VrfVersion::V2] {
+			let proof = store
+				.vrf_sign_with_version(
+					TEST_KEY_TYPE,
+					H444_CRYPTO_ID,
+					h4_public.as_ref(),
+					&transcript,
+					version,
+				)
+				.unwrap()
+				.unwrap();
+			if version == VrfVersion::V1 {
+				assert_eq!(proof, legacy);
+			}
+			let signature = HybridVrfSignature::decode_all(&mut proof.as_slice()).unwrap();
+			for selected in [VrfVersion::V1, VrfVersion::V2] {
+				let data = input.clone().with_version(selected).into();
+				assert_eq!(h4_public.vrf_verify(&data, &signature), selected == version);
+			}
+		}
+	}
+
+	#[test]
+	fn plain_sr25519_babe_signing_supports_only_the_original_transcript() {
+		let store: KeystorePtr = LocalKeystore::in_memory().into();
+		let public = store.sr25519_generate_new(TEST_KEY_TYPE, Some("//Alice")).unwrap();
+		let request = BabeVrfSignData { randomness: [7; 32], slot: 3, epoch: 9 };
+		let sign = |version| {
+			store.vrf_sign_with_version(
+				TEST_KEY_TYPE,
+				sp_core::sr25519::CRYPTO_ID,
+				public.as_ref(),
+				&request,
+				version,
+			)
+		};
+		let proof = sign(VrfVersion::V1).unwrap().unwrap();
+		let signature =
+			sp_core::sr25519::vrf::VrfSignature::decode_all(&mut proof.as_slice()).unwrap();
+		let data =
+			hybrid_babe::make_sr25519_vrf_sign_data(&request.randomness, request.slot, request.epoch);
+		assert!(public.vrf_verify(&data, &signature));
+		assert!(matches!(sign(VrfVersion::V2), Err(TraitError::KeyNotSupported(TEST_KEY_TYPE))));
 	}
 
 	#[test]

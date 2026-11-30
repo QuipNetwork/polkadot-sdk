@@ -1091,6 +1091,15 @@ impl<'a> TryFrom<&'a str> for KeyTypeId {
 	}
 }
 
+/// Hybrid VRF transcript selected by the enclosing protocol. The proof carries no version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VrfVersion {
+	/// Original transcript used by existing callers.
+	V1,
+	/// Transcript bound to the complete composite public key.
+	V2,
+}
+
 /// Trait grouping types shared by a VRF signer and verifiers.
 pub trait VrfCrypto {
 	/// VRF input.

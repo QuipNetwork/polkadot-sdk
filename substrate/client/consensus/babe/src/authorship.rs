@@ -27,7 +27,7 @@ use sp_consensus_babe::{
 	make_vrf_bytes, make_vrf_sign_data, AuthorityId, BabeAuthorityWeight, Randomness, Slot,
 };
 use sp_core::{
-	crypto::{ByteArray, Wraps},
+	crypto::{ByteArray, VrfVersion, Wraps},
 	U256,
 };
 use sp_keystore::{BabeVrfSignData, KeystorePtr};
@@ -152,11 +152,12 @@ fn claim_secondary_slot(
 					slot: *slot,
 					epoch: epoch_index,
 				};
-				let result = keystore.vrf_sign_with(
+				let result = keystore.vrf_sign_with_version(
 					AuthorityId::ID,
 					<AuthorityId as AppCrypto>::CRYPTO_ID,
 					authority_id.as_ref(),
 					&babe_vrf_data,
+					VrfVersion::V1,
 				);
 				if let Ok(Some(vrf_signature)) = result.and_then(|signature| {
 					signature
@@ -260,11 +261,12 @@ fn claim_primary_slot(
 		BabeVrfSignData { randomness: epoch.randomness, slot: *slot, epoch: epoch_index };
 
 	for (authority_id, authority_index) in keys {
-		let result = keystore.vrf_sign_with(
+		let result = keystore.vrf_sign_with_version(
 			AuthorityId::ID,
 			<AuthorityId as AppCrypto>::CRYPTO_ID,
 			authority_id.as_ref(),
 			&babe_vrf_data,
+			VrfVersion::V1,
 		);
 		if let Ok(Some(vrf_signature)) = result {
 			let Ok(vrf_signature) = Decode::decode(&mut &vrf_signature[..]) else {
