@@ -19,18 +19,16 @@
 //! Verification for BABE headers.
 use crate::{
 	authorship::{calculate_primary_threshold, secondary_slot_author},
-	babe_err, find_pre_digest, BlockT, Epoch, Error, AUTHORING_SCORE_LENGTH,
-	AUTHORING_SCORE_VRF_CONTEXT, LOG_TARGET,
+	babe_err, find_pre_digest, BlockT, Epoch, Error, LOG_TARGET,
 };
 use log::{debug, trace};
-use sc_consensus_epochs::Epoch as EpochT;
 use sc_consensus_slots::CheckedHeader;
 use sp_consensus_babe::{
 	digests::{
 		CompatibleDigestItem, PreDigest, PrimaryPreDigest, SecondaryPlainPreDigest,
 		SecondaryVRFPreDigest,
 	},
-	make_vrf_bytes, make_vrf_sign_data, AuthorityPair, AuthoritySignature,
+	make_vrf_sign_data, primary_slot_score, AuthorityPair, AuthoritySignature,
 };
 use sp_consensus_slots::Slot;
 use sp_core::{
@@ -152,12 +150,7 @@ fn check_primary_header<B: BlockT + Sized>(
 		.get(pre_digest.authority_index as usize)
 		.ok_or(Error::SlotAuthorNotFound)?
 		.0;
-	let mut epoch_index = epoch.epoch_index;
-
-	if epoch.end_slot() <= pre_digest.slot {
-		// Slot doesn't strictly belong to this epoch, create a clone with fixed values.
-		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
-	}
+	let epoch_index = epoch.epoch_index_for_slot(pre_digest.slot);
 
 	if !AuthorityPair::verify(&signature, pre_hash, authority_id) {
 		return Err(babe_err(Error::BadSignature(pre_hash)));
@@ -165,22 +158,11 @@ fn check_primary_header<B: BlockT + Sized>(
 
 	let data = make_vrf_sign_data(&epoch.randomness, pre_digest.slot, epoch_index);
 
-	if !authority_id.as_inner_ref().vrf_verify(&data, &pre_digest.vrf_signature) {
-		return Err(babe_err(Error::VrfVerificationFailed));
-	}
+	let score = primary_slot_score(authority_id.as_inner_ref(), &data, &pre_digest.vrf_signature)
+		.ok_or_else(|| babe_err(Error::VrfVerificationFailed))?;
 
 	let threshold =
 		calculate_primary_threshold(c, &epoch.authorities, pre_digest.authority_index as usize);
-
-	let score = make_vrf_bytes::<AUTHORING_SCORE_LENGTH>(
-		authority_id.as_inner_ref(),
-		AUTHORING_SCORE_VRF_CONTEXT,
-		&data,
-		&pre_digest.vrf_signature,
-	)
-	.map(u128::from_le_bytes)
-	.ok_or_else(|| babe_err(Error::VrfVerificationFailed))?;
-
 	if score >= threshold {
 		return Err(babe_err(Error::VrfThresholdExceeded(threshold)));
 	}
@@ -242,11 +224,7 @@ fn check_secondary_vrf_header<B: BlockT>(
 		return Err(Error::InvalidAuthor(expected_author.clone(), author.clone()));
 	}
 
-	let mut epoch_index = epoch.epoch_index;
-	if epoch.end_slot() <= pre_digest.slot {
-		// Slot doesn't strictly belong to this epoch, create a clone with fixed values.
-		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
-	}
+	let epoch_index = epoch.epoch_index_for_slot(pre_digest.slot);
 
 	if !AuthorityPair::verify(&signature, pre_hash.as_ref(), author) {
 		return Err(Error::BadSignature(pre_hash));

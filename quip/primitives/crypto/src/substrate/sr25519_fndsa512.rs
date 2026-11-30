@@ -102,6 +102,11 @@ impl VrfInput {
 		self
 	}
 
+	/// Transcript selected for this input by the enclosing protocol.
+	pub fn version(&self) -> VrfVersion {
+		self.version
+	}
+
 	/// Returns the canonical byte encoding used for PQ binding.
 	pub fn binding_input(&self) -> &[u8] {
 		&self.binding_input

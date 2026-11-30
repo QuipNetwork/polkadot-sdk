@@ -360,27 +360,14 @@ pub mod pallet {
 				}
 
 				if let Some(signature) = pre_digest.vrf_signature() {
-					let randomness: Option<BabeRandomness> = Authorities::<T>::get()
-						.get(authority_index as usize)
-						.and_then(|(authority, _)| {
-							let public = authority.as_inner_ref();
-							let transcript = sp_consensus_babe::make_vrf_transcript(
-								&Randomness::<T>::get(),
-								CurrentSlot::<T>::get(),
-								EpochIndex::<T>::get(),
-							);
-							let sign_data = transcript.clone().into();
-
-							// The client verifies this while importing the block. Runtime execution
-							// verifies it again inside `make_vrf_bytes` before deriving randomness;
-							// the debug assertion keeps that invariant explicit in debug builds.
-							debug_assert!({
-								use sp_core::crypto::VrfPublic;
-								public.vrf_verify(&sign_data, &signature)
-							});
-
-							make_vrf_bytes(public, RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
-						});
+					let authorities = Authorities::<T>::get();
+					let authority = authorities.get(authority_index as usize).map(|(id, _)| id);
+					let data = sp_consensus_babe::make_vrf_sign_data(
+						&Randomness::<T>::get(),
+						CurrentSlot::<T>::get(),
+						EpochIndex::<T>::get(),
+					);
+					let randomness = author_vrf_randomness(authority, &data, signature);
 
 					if let Some(randomness) = pre_digest.is_primary().then(|| randomness).flatten()
 					{
@@ -1083,6 +1070,26 @@ where
 	fn on_disabled(i: u32) {
 		Self::deposit_consensus(ConsensusLog::OnDisabled(i))
 	}
+}
+
+fn author_vrf_randomness(
+	authority: Option<&AuthorityId>,
+	data: &sp_consensus_babe::VrfSignData,
+	signature: &sp_consensus_babe::VrfSignature,
+) -> Option<BabeRandomness> {
+	let randomness = authority.and_then(|id| {
+		make_vrf_bytes(id.as_inner_ref(), RANDOMNESS_VRF_CONTEXT, data, signature)
+	});
+	match data.input().version() {
+		sp_core::crypto::VrfVersion::V2 => {
+			assert!(randomness.is_some(), "Invalid BABE v2 VRF proof or authority");
+		},
+		sp_core::crypto::VrfVersion::V1 => {
+			// Preserve the historical v1 block-execution rules.
+			debug_assert!(authority.is_none() || randomness.is_some(), "Invalid BABE v1 VRF proof");
+		},
+	}
+	randomness
 }
 
 // compute randomness for a new epoch. rho is the concatenation of all

@@ -47,6 +47,29 @@ fn empty_randomness_is_correct() {
 	assert_eq!(s, EMPTY_RANDOMNESS);
 }
 
+#[test]
+fn v2_runtime_randomness_requires_a_matching_proof_and_authority() {
+	use quip_crypto_primitives::HybridVrf;
+	use sp_core::crypto::{VrfSecret, VrfVersion};
+
+	let pair = sp_consensus_babe::AuthorityPair::from_seed(&[42; 32]);
+	let public = pair.public();
+	let input = sp_consensus_babe::make_vrf_transcript(&[7; 32], 5.into(), 3);
+	let v1 = input.clone().with_version(VrfVersion::V1).into();
+	let v2: sp_consensus_babe::VrfSignData = input.with_version(VrfVersion::V2).into();
+	let proof = VrfSecret::vrf_sign(pair.as_ref(), &v2);
+	assert_eq!(
+		author_vrf_randomness(Some(&public), &v2, &proof),
+		Some(pair.as_ref().make_bytes(RANDOMNESS_VRF_CONTEXT, v2.input())),
+	);
+
+	let old_proof = VrfSecret::vrf_sign(pair.as_ref(), &v1);
+	assert!(
+		std::panic::catch_unwind(|| author_vrf_randomness(Some(&public), &v2, &old_proof)).is_err()
+	);
+	assert!(std::panic::catch_unwind(|| author_vrf_randomness(None, &v2, &proof)).is_err());
+}
+
 // Generate real hybrid VRF outputs independently of the segment storage.
 fn randomness_outputs(count: u64, first_slot: u64) -> Vec<BabeRandomness> {
 	use quip_crypto_primitives::HybridVrf;

@@ -31,7 +31,7 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use sp_core::crypto::Wraps;
+use sp_core::crypto::{VrfVersion, Wraps};
 use sp_runtime::{traits::Header, ConsensusEngineId};
 
 use crate::digests::{NextConfigDescriptor, NextEpochDescriptor};
@@ -105,11 +105,28 @@ pub type BabeAuthorityWeight = u64;
 /// of 0 (regardless of whether they are plain or vrf secondary blocks).
 pub type BabeBlockWeight = u32;
 
-/// Make VRF input suitable for BABE's randomness generation.
+// Shared by native authoring, block import and the runtime. None preserves v1 at every epoch.
+const FIRST_V2_EPOCH: Option<u64> = None;
+
+/// Build the BABE transcript using the protocol version for the slot's epoch.
 pub fn make_vrf_transcript(randomness: &Randomness, slot: Slot, epoch: u64) -> VrfInput {
+	make_vrf_transcript_with_activation(randomness, slot, epoch, FIRST_V2_EPOCH)
+}
+
+fn make_vrf_transcript_with_activation(
+	randomness: &Randomness,
+	slot: Slot,
+	epoch: u64,
+	first_v2_epoch: Option<u64>,
+) -> VrfInput {
+	let version = match first_v2_epoch {
+		Some(first) if epoch >= first => VrfVersion::V2,
+		_ => VrfVersion::V1,
+	};
 	quip_crypto_primitives::substrate::sr25519_fndsa512::babe::make_vrf_transcript(
 		randomness, *slot, epoch,
 	)
+	.with_version(version)
 }
 
 /// Make VRF signing data suitable for BABE's protocol.
@@ -128,6 +145,15 @@ where
 	[u8; N]: Default,
 {
 	quip_crypto_primitives::substrate::sr25519_fndsa512::make_bytes(public, context, data, signature)
+}
+
+/// Verify a primary slot proof and derive its little-endian BABE lottery score.
+pub fn primary_slot_score(
+	public: &<AuthorityId as Wraps>::Inner,
+	data: &VrfSignData,
+	signature: &VrfSignature,
+) -> Option<u128> {
+	make_vrf_bytes(public, b"substrate-babe-vrf", data, signature).map(u128::from_le_bytes)
 }
 
 /// An consensus log item for BABE.
@@ -464,6 +490,53 @@ sp_api::decl_runtime_apis! {
 mod tests {
 	use super::*;
 	use sp_core::crypto::{ByteArray, Pair as _};
+
+	#[test]
+	fn slot_score_and_randomness_obey_the_epoch_boundary() {
+		use quip_crypto_primitives::{substrate::sr25519_fndsa512::babe, HybridVrf};
+		use sp_core::crypto::{VrfPublic, VrfSecret};
+		use VrfVersion::{V1, V2};
+
+		let pair = AuthorityPair::from_seed(&[42; 32]);
+		let public = pair.public();
+		let randomness = [17; RANDOMNESS_LENGTH];
+		for (activation, epoch, expected) in [
+			(None, u64::MAX, V1),
+			(Some(0), 0, V2),
+			(Some(5), 4, V1),
+			(Some(5), 5, V2),
+			(Some(5), 9, V2),
+		] {
+			let slot = 91.into();
+			let verifier: VrfSignData =
+				make_vrf_transcript_with_activation(&randomness, slot, epoch, activation).into();
+			let input = babe::make_vrf_transcript(&randomness, *slot, epoch);
+			let signer = input.clone().with_version(expected);
+			let proof = VrfSecret::vrf_sign(pair.as_ref(), &signer.clone().into());
+			let key = public.as_inner_ref();
+			assert_eq!(verifier.input().version(), expected);
+			assert!(key.vrf_verify(&verifier, &proof));
+			assert_eq!(
+				primary_slot_score(key, &verifier, &proof),
+				Some(u128::from_le_bytes(pair.as_ref().make_bytes(b"substrate-babe-vrf", &signer))),
+			);
+			assert_eq!(
+				make_vrf_bytes::<RANDOMNESS_LENGTH>(key, RANDOMNESS_VRF_CONTEXT, &verifier, &proof),
+				Some(pair.as_ref().make_bytes(RANDOMNESS_VRF_CONTEXT, &signer)),
+			);
+
+			let other = if expected == V1 { V2 } else { V1 };
+			let other_proof = VrfSecret::vrf_sign(pair.as_ref(), &input.with_version(other).into());
+			assert!(!key.vrf_verify(&verifier, &other_proof));
+			assert_eq!(primary_slot_score(key, &verifier, &other_proof), None);
+			assert_eq!(
+				make_vrf_bytes::<RANDOMNESS_LENGTH>(
+					key, RANDOMNESS_VRF_CONTEXT, &verifier, &other_proof,
+				),
+				None,
+			);
+		}
+	}
 
 	/// The app key resolves a secret URI as its inner hybrid pair does,
 	/// junctions included (`app_crypto_pair_common!` forwards

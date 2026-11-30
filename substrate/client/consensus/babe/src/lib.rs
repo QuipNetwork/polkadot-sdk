@@ -152,12 +152,6 @@ mod tests;
 
 const LOG_TARGET: &str = "babe";
 
-/// VRF context used for slots claiming lottery.
-const AUTHORING_SCORE_VRF_CONTEXT: &[u8] = b"substrate-babe-vrf";
-
-/// VRF output length for slots claiming lottery.
-const AUTHORING_SCORE_LENGTH: usize = 16;
-
 /// BABE epoch information
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct Epoch(sp_consensus_babe::Epoch);
@@ -229,6 +223,16 @@ impl Epoch {
 		.into()
 	}
 
+	/// Epoch index for a slot, accounting for skipped epochs since this descriptor.
+	fn epoch_index_for_slot(&self, slot: Slot) -> u64 {
+		let skipped_epochs = sp_consensus_babe::epoch_index(slot, self.start_slot, self.duration);
+		self.epoch_index.checked_add(skipped_epochs).expect(
+			"epoch number is u64; it should be strictly smaller than number of slots; \
+				slots relate in some way to wall clock time; \
+				if u64 is not enough we should crash for safety; qed.",
+		)
+	}
+
 	/// Clone and tweak epoch information to refer to the specified slot.
 	///
 	/// All the information which depends on the slot value is recomputed and assigned
@@ -239,13 +243,8 @@ impl Epoch {
 	pub fn clone_for_slot(&self, slot: Slot) -> Epoch {
 		let mut epoch = self.clone();
 
-		let skipped_epochs = *slot.saturating_sub(self.start_slot) / self.duration;
-
-		let epoch_index = epoch.epoch_index.checked_add(skipped_epochs).expect(
-			"epoch number is u64; it should be strictly smaller than number of slots; \
-				slots relate in some way to wall clock time; \
-				if u64 is not enough we should crash for safety; qed.",
-		);
+		let epoch_index = self.epoch_index_for_slot(slot);
+		let skipped_epochs = epoch_index - self.epoch_index;
 
 		let start_slot = skipped_epochs
 			.checked_mul(epoch.duration)

@@ -18,16 +18,16 @@
 
 //! BABE authority selection and slot claiming.
 
-use super::{Epoch, AUTHORING_SCORE_LENGTH, AUTHORING_SCORE_VRF_CONTEXT};
+use super::Epoch;
 use codec::{Decode, Encode};
-use sc_consensus_epochs::Epoch as EpochT;
 use sp_application_crypto::AppCrypto;
 use sp_consensus_babe::{
 	digests::{PreDigest, PrimaryPreDigest, SecondaryPlainPreDigest, SecondaryVRFPreDigest},
-	make_vrf_bytes, make_vrf_sign_data, AuthorityId, BabeAuthorityWeight, Randomness, Slot,
+	make_vrf_sign_data, primary_slot_score, AuthorityId, BabeAuthorityWeight, Randomness, Slot,
+	VrfSignature,
 };
 use sp_core::{
-	crypto::{ByteArray, VrfVersion, Wraps},
+	crypto::{ByteArray, VrfPublic, VrfVersion, Wraps},
 	U256,
 };
 use sp_keystore::{BabeVrfSignData, KeystorePtr};
@@ -122,6 +122,24 @@ pub(super) fn secondary_slot_author(
 	Some(&expected_author.0)
 }
 
+fn request_vrf_signature(
+	keystore: &KeystorePtr,
+	authority: &AuthorityId,
+	request: &BabeVrfSignData,
+	version: VrfVersion,
+) -> Option<VrfSignature> {
+	let bytes = keystore
+		.vrf_sign_with_version(
+			AuthorityId::ID,
+			<AuthorityId as AppCrypto>::CRYPTO_ID,
+			authority.as_ref(),
+			request,
+			version,
+		)
+		.ok()??;
+	VrfSignature::decode(&mut &bytes[..]).ok()
+}
+
 /// Claim a secondary slot if it is our turn to propose, returning the
 /// pre-digest to use when authoring the block, or `None` if it is not our turn
 /// to propose.
@@ -136,48 +154,34 @@ fn claim_secondary_slot(
 		return None;
 	}
 
-	let mut epoch_index = epoch.epoch_index;
-	if epoch.end_slot() <= slot {
-		// Slot doesn't strictly belong to the epoch, create a clone with fixed values.
-		epoch_index = epoch.clone_for_slot(slot).epoch_index;
-	}
-
 	let expected_author = secondary_slot_author(slot, &epoch.authorities, epoch.randomness)?;
 
 	for (authority_id, authority_index) in keys {
 		if authority_id == expected_author {
 			let pre_digest = if author_secondary_vrf {
+				let epoch_index = epoch.epoch_index_for_slot(slot);
+				let data = make_vrf_sign_data(&epoch.randomness, slot, epoch_index);
 				let babe_vrf_data = BabeVrfSignData {
 					randomness: epoch.randomness,
 					slot: *slot,
 					epoch: epoch_index,
 				};
-				let result = keystore.vrf_sign_with_version(
-					AuthorityId::ID,
-					<AuthorityId as AppCrypto>::CRYPTO_ID,
-					authority_id.as_ref(),
+				let Some(vrf_signature) = request_vrf_signature(
+					keystore,
+					authority_id,
 					&babe_vrf_data,
-					VrfVersion::V1,
-				);
-				if let Ok(Some(vrf_signature)) = result.and_then(|signature| {
-					signature
-						.map(|signature| {
-							Decode::decode(&mut &signature[..]).map_err(|_| {
-								sp_keystore::Error::ValidationError(
-									"Invalid VRF signature format".into(),
-								)
-							})
-						})
-						.transpose()
-				}) {
-					Some(PreDigest::SecondaryVRF(SecondaryVRFPreDigest {
-						slot,
-						authority_index: *authority_index as u32,
-						vrf_signature,
-					}))
-				} else {
-					None
+					data.input().version(),
+				) else {
+					continue;
+				};
+				if !authority_id.as_inner_ref().vrf_verify(&data, &vrf_signature) {
+					continue;
 				}
+				Some(PreDigest::SecondaryVRF(SecondaryVRFPreDigest {
+					slot,
+					authority_index: *authority_index as u32,
+					vrf_signature,
+				}))
 			} else if keystore.has_keys(&[(authority_id.to_raw_vec(), AuthorityId::ID)]) {
 				Some(PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
 					slot,
@@ -250,38 +254,20 @@ fn claim_primary_slot(
 	keystore: &KeystorePtr,
 	keys: &[(AuthorityId, usize)],
 ) -> Option<(PreDigest, AuthorityId)> {
-	let mut epoch_index = epoch.epoch_index;
-	if epoch.end_slot() <= slot {
-		// Slot doesn't strictly belong to the epoch, create a clone with fixed values.
-		epoch_index = epoch.clone_for_slot(slot).epoch_index;
-	}
+	let epoch_index = epoch.epoch_index_for_slot(slot);
 
 	let data = make_vrf_sign_data(&epoch.randomness, slot, epoch_index);
 	let babe_vrf_data =
 		BabeVrfSignData { randomness: epoch.randomness, slot: *slot, epoch: epoch_index };
 
 	for (authority_id, authority_index) in keys {
-		let result = keystore.vrf_sign_with_version(
-			AuthorityId::ID,
-			<AuthorityId as AppCrypto>::CRYPTO_ID,
-			authority_id.as_ref(),
-			&babe_vrf_data,
-			VrfVersion::V1,
-		);
-		if let Ok(Some(vrf_signature)) = result {
-			let Ok(vrf_signature) = Decode::decode(&mut &vrf_signature[..]) else {
-				continue;
-			};
+		if let Some(vrf_signature) =
+			request_vrf_signature(keystore, authority_id, &babe_vrf_data, data.input().version())
+		{
 			let threshold = calculate_primary_threshold(c, &epoch.authorities, *authority_index);
 
-			let can_claim = make_vrf_bytes::<AUTHORING_SCORE_LENGTH>(
-				authority_id.as_inner_ref(),
-				AUTHORING_SCORE_VRF_CONTEXT,
-				&data,
-				&vrf_signature,
-			)
-			.map(|bytes| u128::from_le_bytes(bytes) < threshold)
-			.unwrap_or_default();
+			let can_claim = primary_slot_score(authority_id.as_inner_ref(), &data, &vrf_signature)
+				.is_some_and(|score| score < threshold);
 
 			if can_claim {
 				let pre_digest = PreDigest::Primary(PrimaryPreDigest {
