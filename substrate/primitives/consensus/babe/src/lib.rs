@@ -105,8 +105,9 @@ pub type BabeAuthorityWeight = u64;
 /// of 0 (regardless of whether they are plain or vrf secondary blocks).
 pub type BabeBlockWeight = u32;
 
-// Shared by native authoring, block import and the runtime. None preserves v1 at every epoch.
-const FIRST_V2_EPOCH: Option<u64> = None;
+// The dedicated local-v2 node and its embedded runtime start a fresh chain at epoch zero.
+const FIRST_V2_EPOCH: Option<u64> =
+	if quip_crypto_primitives::substrate::LOCAL_V2_GENESIS { Some(0) } else { None };
 
 /// Build the BABE transcript using the protocol version for the slot's epoch.
 pub fn make_vrf_transcript(randomness: &Randomness, slot: Slot, epoch: u64) -> VrfInput {
@@ -490,6 +491,31 @@ sp_api::decl_runtime_apis! {
 mod tests {
 	use super::*;
 	use sp_core::crypto::{ByteArray, Pair as _};
+
+	#[test]
+	fn configured_babe_version_applies_from_genesis() {
+		use sp_core::crypto::{VrfPublic, VrfSecret};
+
+		let pair = AuthorityPair::from_seed(&[42; 32]);
+		let public = pair.public();
+		let key = public.as_inner_ref();
+		let required = if cfg!(quip_local_v2_genesis) { VrfVersion::V2 } else { VrfVersion::V1 };
+		for epoch in [0, 1, u64::MAX] {
+			let data = make_vrf_sign_data(&[17; RANDOMNESS_LENGTH], 91.into(), epoch);
+			for version in [VrfVersion::V1, VrfVersion::V2] {
+				let signer = data.input().clone().with_version(version).into();
+				let proof = VrfSecret::vrf_sign(pair.as_ref(), &signer);
+				let expected = version == required;
+				assert_eq!(key.vrf_verify(&data, &proof), expected);
+				assert_eq!(primary_slot_score(key, &data, &proof).is_some(), expected);
+				assert_eq!(
+					make_vrf_bytes::<RANDOMNESS_LENGTH>(key, RANDOMNESS_VRF_CONTEXT, &data, &proof)
+						.is_some(),
+					expected,
+				);
+			}
+		}
+	}
 
 	#[test]
 	fn slot_score_and_randomness_obey_the_epoch_boundary() {

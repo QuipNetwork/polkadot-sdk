@@ -20,7 +20,7 @@ pub mod sr25519_mldsa44;
 
 pub use sp_core::crypto::VrfVersion;
 
-/// Whether this build requires v2 ordinary signatures from local devnet genesis.
+/// Whether this fresh local devnet requires v2 hybrid signatures and BABE VRFs from genesis.
 pub const LOCAL_V2_GENESIS: bool = cfg!(quip_local_v2_genesis);
 
 #[cfg(test)]

@@ -1111,7 +1111,7 @@ fn generate_equivocation_report_blob() {
 		println!("equivocation_proof.encode(): {:?}", equivocation_proof.encode());
 		assert_eq!(
 			equivocation_proof.encode().as_slice(),
-			include_bytes!("fixtures/equivocation-proof.scale"),
+			EQUIVOCATION_PROOF_BLOB,
 			"regenerate the hybrid benchmark fixture when its inputs change",
 		);
 	});

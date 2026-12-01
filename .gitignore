@@ -41,6 +41,7 @@ runtime/wasm/target/
 substrate.code-workspace
 target/
 *.scale
+!/substrate/frame/babe/src/fixtures/equivocation-proof-local-v2.scale
 rustc-ice-*
 /.claude/settings.local.json
 *.local.md
