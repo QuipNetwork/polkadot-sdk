@@ -6,7 +6,9 @@ use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
 use super::fndsa512::{self, Config};
-use crate::{HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError};
+use crate::{
+	HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError, TryHybridSignatureScheme,
+};
 
 /// Length in bytes of an H4 public key.
 pub const HYBRID_PK_LEN: usize = fndsa512::HYBRID_PK_LEN;
@@ -93,7 +95,7 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		ctx: &[u8],
 		rng: &mut impl CryptoRngCore,
 	) -> Self::Signature {
-		fndsa512::sign::<Self>(secret, msg, ctx, rng)
+		Self::try_sign(secret, msg, ctx, rng).expect("legacy hedged signing failed")
 	}
 
 	fn sign_deterministic(
@@ -112,6 +114,17 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		signature: &Self::Signature,
 	) -> bool {
 		fndsa512::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl TryHybridSignatureScheme for Sr25519FnDsa512 {
+	fn try_sign(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		rng: &mut impl CryptoRngCore,
+	) -> core::result::Result<Signature, SigningError> {
+		fndsa512::try_sign::<Self>(secret, msg, ctx, rng)
 	}
 }
 
@@ -158,7 +171,7 @@ mod tests {
 	#[test]
 	fn roundtrip_and_tamper_rejection() {
 		let (secret, public) = Sr25519FnDsa512::generate(&mut OsRng);
-		let signature = Sr25519FnDsa512::sign(&secret, b"hello quip", b"h4", &mut OsRng);
+		let signature = Sr25519FnDsa512::try_sign(&secret, b"hello quip", b"h4", &mut OsRng).unwrap();
 		assert!(Sr25519FnDsa512::verify(&public, b"hello quip", b"h4", &signature));
 
 		let mut tampered = signature.to_bytes();

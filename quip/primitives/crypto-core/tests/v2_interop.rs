@@ -8,7 +8,7 @@ use pqhybridsign::{
 };
 use quip_crypto_primitives_core::{
 	Ed25519FnDsa512, Ed25519MlDsa44, HybridSignatureSchemeV2, SigningError, Sr25519FnDsa512,
-	Sr25519MlDsa44,
+	Sr25519MlDsa44, TryHybridSignatureScheme,
 };
 use rand_core::OsRng;
 use zeroize::Zeroizing;
@@ -17,6 +17,44 @@ const SEED: [u8; 32] = [37; 32];
 const MSG: &[u8] = &[0x51; 640];
 const CTX: &[u8] = b"SDK v2 interop";
 const NONCE: &[u8] = b"deterministic nonce";
+
+struct UnavailableEntropy;
+
+impl rand_core::CryptoRng for UnavailableEntropy {}
+
+impl rand_core::RngCore for UnavailableEntropy {
+	fn next_u32(&mut self) -> u32 {
+		panic!("unexpected word request")
+	}
+	fn next_u64(&mut self) -> u64 {
+		panic!("unexpected word request")
+	}
+	fn fill_bytes(&mut self, _: &mut [u8]) {
+		panic!("expected a fallible seed read")
+	}
+	fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand_core::Error> {
+		Err(core::num::NonZeroU32::new(rand_core::Error::CUSTOM_START).unwrap().into())
+	}
+}
+
+#[test]
+fn hedged_v1_and_v2_propagate_entropy_errors() {
+	fn check<S: TryHybridSignatureScheme + HybridSignatureSchemeV2>() {
+		let (secret, _) = S::from_seed_slice(&SEED).unwrap();
+		assert!(matches!(
+			S::try_sign(&secret, MSG, CTX, &mut UnavailableEntropy),
+			Err(SigningError::ComponentFailure)
+		));
+		assert!(matches!(
+			S::sign_v2(&secret, MSG, CTX, &mut UnavailableEntropy),
+			Err(SigningError::ComponentFailure)
+		));
+	}
+	check::<Ed25519FnDsa512>();
+	check::<Sr25519FnDsa512>();
+	check::<Ed25519MlDsa44>();
+	check::<Sr25519MlDsa44>();
+}
 
 fn check_sdk<S: HybridSignatureSchemeV2>(
 	library_secret: &[u8],

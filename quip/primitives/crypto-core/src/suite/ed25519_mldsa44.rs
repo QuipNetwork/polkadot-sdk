@@ -11,7 +11,9 @@ use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 
 use super::mldsa44::{self, Config};
-use crate::{HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError};
+use crate::{
+	HybridSignatureScheme, HybridSignatureSchemeV2, Result, SigningError, TryHybridSignatureScheme,
+};
 
 /// Length in bytes of an H1 public key.
 pub const HYBRID_PK_LEN: usize = mldsa44::HYBRID_PK_LEN;
@@ -102,7 +104,7 @@ impl HybridSignatureScheme for Ed25519MlDsa44 {
 		ctx: &[u8],
 		rng: &mut impl CryptoRngCore,
 	) -> Self::Signature {
-		mldsa44::sign::<Self>(secret, msg, ctx, rng)
+		Self::try_sign(secret, msg, ctx, rng).expect("legacy hedged signing failed")
 	}
 
 	fn sign_deterministic(
@@ -121,6 +123,17 @@ impl HybridSignatureScheme for Ed25519MlDsa44 {
 		signature: &Self::Signature,
 	) -> bool {
 		mldsa44::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl TryHybridSignatureScheme for Ed25519MlDsa44 {
+	fn try_sign(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		rng: &mut impl CryptoRngCore,
+	) -> core::result::Result<Signature, SigningError> {
+		mldsa44::try_sign::<Self>(secret, msg, ctx, rng)
 	}
 }
 
@@ -167,7 +180,7 @@ mod tests {
 	#[test]
 	fn roundtrip_and_tamper_rejection() {
 		let (secret, public) = Ed25519MlDsa44::generate(&mut OsRng);
-		let signature = Ed25519MlDsa44::sign(&secret, b"hello quip", b"h1", &mut OsRng);
+		let signature = Ed25519MlDsa44::try_sign(&secret, b"hello quip", b"h1", &mut OsRng).unwrap();
 		assert!(Ed25519MlDsa44::verify(&public, b"hello quip", b"h1", &signature));
 
 		let mut tampered = signature.to_bytes();

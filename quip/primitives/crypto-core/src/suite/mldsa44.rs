@@ -233,16 +233,15 @@ fn public_from_secret<C: Config>(secret: &[u8; HYBRID_SK_LEN]) -> Option<[u8; HY
 }
 
 /// Produces a hedged fixed-buffer signature through pqhybridsign.
-pub fn sign<C: Config>(
+pub fn try_sign<C: Config>(
 	secret: &SecretKey<C>,
 	msg: &[u8],
 	ctx: &[u8],
 	rng: &mut impl CryptoRngCore,
-) -> Signature<C> {
+) -> core::result::Result<Signature<C>, SigningError> {
 	let mut bytes = [0u8; HYBRID_SIG_LEN];
-	composite::sign::<C::LibrarySuite>(&secret.bytes, msg, ctx, rng, &mut bytes)
-		.expect("validated key, supported context, and exact signature buffer cannot fail");
-	Signature::from_array(bytes)
+	composite::sign::<C::LibrarySuite>(&secret.bytes, msg, ctx, rng, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
 }
 
 /// Produces a deterministic fixed-buffer signature through pqhybridsign.

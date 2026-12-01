@@ -33,7 +33,7 @@ mod error;
 pub mod suite;
 
 pub use error::{HybridSignatureError, Result};
-/// Errors from v2 composite key derivation and signing.
+/// Errors from fallible signing and composite key derivation.
 pub use pqhybridsign::error::Error as SigningError;
 pub use suite::ed25519_fndsa512::Ed25519FnDsa512;
 pub use suite::ed25519_fndsa512::{
@@ -65,7 +65,7 @@ pub const MASTER_SEED_LEN: usize = 32;
 /// Common interface for hybrid signature constructions.
 ///
 /// Signing has two modes:
-/// - `sign` — hedged: adds fresh randomness where the scheme supports it (default).
+/// - [`TryHybridSignatureScheme::try_sign`] adds fresh randomness for hedged v1 signing.
 /// - `sign_deterministic` — deterministic from a network-derived nonce (consensus use).
 ///
 /// Verification has two modes:
@@ -107,11 +107,15 @@ pub trait HybridSignatureScheme {
     /// Derives the public key from a secret key.
     fn public(sk: &Self::SecretKey) -> Self::PublicKey;
 
-    /// Hedged signing. Safe for all use cases.
+    /// Legacy hedged v1 signing.
     ///
     /// `ctx` is an optional application-specific context that is folded into
     /// the domain-separated message before the component signatures are
     /// produced.
+    /// # Panics
+    ///
+    /// The built-in suites panic if the RNG or signing operation fails.
+    #[deprecated(note = "use TryHybridSignatureScheme::try_sign to handle signing failures")]
     fn sign(
         sk: &Self::SecretKey,
         msg: &[u8],
@@ -153,6 +157,17 @@ pub trait HybridSignatureScheme {
     ) -> bool {
         Self::verify(pk, msg, ctx, sig)
     }
+}
+
+/// Fallible hedged v1 signing for the four lattice suites.
+pub trait TryHybridSignatureScheme: HybridSignatureScheme {
+    /// Sign the v1 transcript. Reported entropy failures return [`SigningError::ComponentFailure`].
+    fn try_sign(
+        sk: &Self::SecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> core::result::Result<Self::Signature, SigningError>;
 }
 
 /// Opt-in identity-bound signatures for the four lattice suites.

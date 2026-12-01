@@ -1583,8 +1583,6 @@ x25519-dalek = { opt-level = 3 }
 yamux = { opt-level = 3 }
 zeroize = { opt-level = 3 }
 
-# Until the next pqhybridsign release is published, use the combined QUIP HD
-# and QPA-05 identity-bound signature revision. It reports version 0.1.0, matching
-# the quip crates' exact requirements.
+# Pin the audit revision with fallible hedged signing and VRF entropy reads.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "bb395ac6471dac30145ce86ec22da162dd783a16" }
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "906d53d969d7cd4791fdeda0da1a5e32a3df68eb" }
