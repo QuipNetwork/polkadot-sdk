@@ -128,6 +128,22 @@ where
 }
 
 #[test]
+fn delta_signature_parser_requires_zero_padding() {
+	fn check<S: HybridSignatureSchemeV2, L: DeltaSuite>(wire: impl Fn(&S::Signature) -> &[u8]) {
+		// A zero delta declares the minimum wire length for the suite.
+		let wire_len = pqhybridsign::encoding_delta::delta_encoded_len(L::MIN_PQ_SIG_LEN);
+		let mut padded = vec![0; L::MAX_SIGNATURE_LEN];
+		let parsed = S::signature_from_bytes(&padded).unwrap();
+		assert_eq!(wire(&parsed), &padded[..wire_len]);
+
+		padded[wire_len] = 1;
+		assert!(S::signature_from_bytes(&padded).is_err());
+	}
+	check::<Ed25519FnDsa512, EdFn512>(|sig| sig.wire_bytes());
+	check::<Sr25519FnDsa512, SrFn512>(|sig| sig.wire_bytes());
+}
+
+#[test]
 fn ed25519_mldsa44_v2() {
 	fixed::<Ed25519MlDsa44, EdMl44>();
 }
