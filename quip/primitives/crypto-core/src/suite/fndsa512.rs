@@ -244,12 +244,12 @@ pub fn try_sign<C: Config>(
 }
 
 /// Produces a nonce-derived deterministic fixed-buffer signature.
-pub fn sign_deterministic<C: Config>(
+pub fn try_sign_deterministic<C: Config>(
 	secret: &SecretKey<C>,
 	msg: &[u8],
 	ctx: &[u8],
 	nonce: &[u8],
-) -> Signature<C> {
+) -> core::result::Result<Signature<C>, SigningError> {
 	let mut bytes = [0u8; HYBRID_SIG_LEN];
 	let written = composite_delta::sign_deterministic::<C::LibrarySuite>(
 		&secret.bytes,
@@ -257,10 +257,9 @@ pub fn sign_deterministic<C: Config>(
 		ctx,
 		nonce,
 		&mut bytes,
-	)
-	.expect("validated key, supported context, and maximum signature buffer cannot fail");
+	)?;
 	debug_assert!(written <= HYBRID_SIG_LEN);
-	Signature::from_array(bytes)
+	Ok(Signature::from_array(bytes))
 }
 
 /// Verifies the exact unpadded wire signature through pqhybridsign.

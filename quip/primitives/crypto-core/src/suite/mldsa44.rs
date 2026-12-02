@@ -245,16 +245,15 @@ pub fn try_sign<C: Config>(
 }
 
 /// Produces a deterministic fixed-buffer signature through pqhybridsign.
-pub fn sign_deterministic<C: Config>(
+pub fn try_sign_deterministic<C: Config>(
 	secret: &SecretKey<C>,
 	msg: &[u8],
 	ctx: &[u8],
 	nonce: &[u8],
-) -> Signature<C> {
+) -> core::result::Result<Signature<C>, SigningError> {
 	let mut bytes = [0u8; HYBRID_SIG_LEN];
-	composite::sign_deterministic::<C::LibrarySuite>(&secret.bytes, msg, ctx, nonce, &mut bytes)
-		.expect("validated key, supported context, and exact signature buffer cannot fail");
-	Signature::from_array(bytes)
+	composite::sign_deterministic::<C::LibrarySuite>(&secret.bytes, msg, ctx, nonce, &mut bytes)?;
+	Ok(Signature::from_array(bytes))
 }
 
 /// Verifies a fixed-size signature through pqhybridsign.

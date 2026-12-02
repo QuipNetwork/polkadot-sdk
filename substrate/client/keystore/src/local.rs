@@ -25,7 +25,7 @@ use quip_crypto_primitives::substrate::{
 		Pair as HybridGrandpaPair, Public as HybridGrandpaPublic, CRYPTO_ID as H244_CRYPTO_ID,
 	},
 	sr25519_fndsa512::{
-		babe as hybrid_babe, Pair as HybridPair, Public as HybridPublic,
+		babe as hybrid_babe, try_vrf_sign, Pair as HybridPair, Public as HybridPublic,
 		CRYPTO_ID as H444_CRYPTO_ID,
 	},
 };
@@ -285,14 +285,18 @@ impl Keystore for LocalKeystore {
 			H244_CRYPTO_ID => {
 				let public = HybridGrandpaPublic::from_slice(public)
 					.map_err(|_| TraitError::ValidationError("Invalid public key format".into()))?;
-				self.sign::<HybridGrandpaPair>(id, &public, msg)
-					.map(|signature| signature.map(|s| s.encode()))
+				self.0.read().key_pair_by_type::<HybridGrandpaPair>(&public, id)?
+					.map(|pair| pair.try_sign(msg).map(|s| s.encode()))
+					.transpose()
+					.map_err(|e| TraitError::ValidationError(e.to_string()))
 			},
 			H444_CRYPTO_ID => {
 				let public = HybridPublic::from_slice(public)
 					.map_err(|_| TraitError::ValidationError("Invalid public key format".into()))?;
-				self.sign::<HybridPair>(id, &public, msg)
-					.map(|signature| signature.map(|s| s.encode()))
+				self.0.read().key_pair_by_type::<HybridPair>(&public, id)?
+					.map(|pair| pair.try_sign(msg).map(|s| s.encode()))
+					.transpose()
+					.map_err(|e| TraitError::ValidationError(e.to_string()))
 			},
 			_ => sign_with_default(self, id, crypto_id, public, msg),
 		}
@@ -332,10 +336,11 @@ impl Keystore for LocalKeystore {
 				let public = HybridPublic::from_slice(public)
 					.map_err(|_| TraitError::ValidationError("Invalid public key format".into()))?;
 				let data = hybrid_babe::make_vrf_transcript(&data.randomness, data.slot, data.epoch)
-					.with_version(version)
-					.into();
-				self.vrf_sign::<HybridPair>(id, &public, &data)
-					.map(|signature| signature.map(|s| s.encode()))
+					.with_version(version);
+				self.0.read().key_pair_by_type::<HybridPair>(&public, id)?
+					.map(|pair| try_vrf_sign(&pair, &data).map(|s| s.encode()))
+					.transpose()
+					.map_err(|e| TraitError::ValidationError(e.to_string()))
 			},
 			_ => Err(TraitError::KeyNotSupported(id)),
 		}

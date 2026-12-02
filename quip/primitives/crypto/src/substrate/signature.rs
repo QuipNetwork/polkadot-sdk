@@ -590,6 +590,23 @@ where
         &self.secret
     }
 
+    /// Sign using the chain's selected transcript and propagate length or signing errors.
+    #[cfg(any(feature = "std", feature = "full_crypto"))]
+    pub fn try_sign(
+        &self,
+        message: &[u8],
+    ) -> Result<Signature<W, PUBLIC_LEN, SIGNATURE_LEN>, crate::SigningError>
+    where
+        W::Suite: crate::TryDeterministicSignatureScheme,
+    {
+        use crate::TryDeterministicSignatureScheme;
+        if super::LOCAL_V2_GENESIS {
+            return self.sign_v2(message);
+        }
+        W::Suite::try_sign_deterministic(self.secret(), message, PAIR_SIGNATURE_CONTEXT, b"")
+            .map(Signature::from_suite_signature)
+    }
+
     /// Sign an ordinary Substrate message when the chain's authorization rules select v2.
     #[cfg(any(feature = "std", feature = "full_crypto"))]
     pub fn sign_v2(
@@ -703,7 +720,7 @@ where
     #[cfg(any(feature = "std", feature = "full_crypto"))]
     fn sign(&self, message: &[u8]) -> Self::Signature {
         if super::LOCAL_V2_GENESIS {
-            return self.sign_v2(message).expect("derived key and fixed Substrate context are valid");
+            return self.sign_v2(message).expect("legacy Pair::sign requires a supported framed message length");
         }
         Signature::from_suite_signature(W::Suite::sign_deterministic(
             self.secret(),

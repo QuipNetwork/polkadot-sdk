@@ -130,6 +130,9 @@ pub trait HybridSignatureScheme {
     ///
     /// `nonce` MUST be unique per `(key, msg)` pair — typically
     /// `H(state_root || block_number || msg)`.
+    ///
+    /// This legacy interface may panic for an unsupported transcript length.
+    /// For caller-supplied messages use [`TryDeterministicSignatureScheme`].
     fn sign_deterministic(
         sk: &Self::SecretKey,
         msg: &[u8],
@@ -170,6 +173,17 @@ pub trait TryHybridSignatureScheme: HybridSignatureScheme {
     ) -> core::result::Result<Self::Signature, SigningError>;
 }
 
+/// Fallible v1 deterministic signing for caller-supplied messages and contexts.
+pub trait TryDeterministicSignatureScheme: HybridSignatureScheme {
+    /// Reject unsupported frame lengths before constructing the signature.
+    fn try_sign_deterministic(
+        sk: &Self::SecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+        nonce: &[u8],
+    ) -> core::result::Result<Self::Signature, SigningError>;
+}
+
 /// Opt-in identity-bound signatures for the four lattice suites.
 ///
 /// V2 binds both components to the complete public key derived from the signing secret.
@@ -205,6 +219,10 @@ pub trait HybridSignatureSchemeV2: HybridSignatureScheme {
 /// - produce a hybrid VRF proof
 /// - derive bytes from the hybrid output
 /// - verify a proof against a public key
+///
+/// The infallible proving and output methods require inputs within the component's
+/// transcript bounds. For H3/H4, use the substrate module's `try_vrf_sign` and
+/// `try_pair_make_bytes` for caller-controlled inputs or output contexts.
 pub trait HybridVrf {
     /// Public-key type used to verify VRF proofs.
     type PublicKey;

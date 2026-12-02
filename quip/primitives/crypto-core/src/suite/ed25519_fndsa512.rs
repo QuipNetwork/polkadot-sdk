@@ -108,7 +108,8 @@ impl HybridSignatureScheme for Ed25519FnDsa512 {
 		ctx: &[u8],
 		nonce: &[u8],
 	) -> Self::Signature {
-		fndsa512::sign_deterministic::<Self>(secret, msg, ctx, nonce)
+		fndsa512::try_sign_deterministic::<Self>(secret, msg, ctx, nonce)
+			.expect("legacy deterministic signing requires a supported message and context length")
 	}
 
 	fn verify(
@@ -118,6 +119,17 @@ impl HybridSignatureScheme for Ed25519FnDsa512 {
 		signature: &Self::Signature,
 	) -> bool {
 		fndsa512::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl crate::TryDeterministicSignatureScheme for Ed25519FnDsa512 {
+	fn try_sign_deterministic(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		nonce: &[u8],
+	) -> core::result::Result<Signature, SigningError> {
+		fndsa512::try_sign_deterministic::<Self>(secret, msg, ctx, nonce)
 	}
 }
 

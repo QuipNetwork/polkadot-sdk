@@ -304,8 +304,9 @@ fn signature_from_library_proof(proof: &[u8]) -> Option<VrfSignature> {
 	Some(VrfSignature { sr25519, pq_signature })
 }
 
+/// Sign a caller-supplied VRF input, returning any transcript or key error.
 #[cfg(any(feature = "std", feature = "full_crypto"))]
-fn pair_vrf_signature(pair: &Pair, input: &VrfInput) -> VrfSignature {
+pub fn try_vrf_sign(pair: &Pair, input: &VrfInput) -> Result<VrfSignature, crate::SigningError> {
 	let secret = pair.secret().to_bytes();
 	let mut proof = alloc::vec![0u8; vrf::max_proof_len_delta::<SrFn512>()];
 	let written = match input.version {
@@ -317,15 +318,19 @@ fn pair_vrf_signature(pair: &Pair, input: &VrfInput) -> VrfSignature {
 				secret.as_ref(),
 				pair.public().as_ref(),
 				&mut [0; HYBRID_PK_LEN],
-			)
-			.expect("H4 pair holds the public key derived from its secret");
+			)?;
 			vrf_v2::sign_delta_deterministic(&key, input.binding_input(), &mut proof)
 		},
-	}
-	.expect("stored H4 key and exact VRF proof buffer cannot fail");
+	}?;
 	proof.truncate(written);
 	signature_from_library_proof(&proof)
-		.expect("pqhybridsign emits a valid native sr25519 proof and H4 binding")
+		.ok_or(crate::SigningError::InvalidProof)
+}
+
+// VrfSecret requires an infallible signature. BABE supplies a fixed-size input.
+#[cfg(any(feature = "std", feature = "full_crypto"))]
+fn pair_vrf_signature(pair: &Pair, input: &VrfInput) -> VrfSignature {
+	try_vrf_sign(pair, input).expect("legacy VRF signing requires a supported input")
 }
 
 #[cfg(any(feature = "std", feature = "full_crypto"))]
@@ -333,14 +338,20 @@ fn pair_vrf_output(pair: &Pair, input: &VrfInput) -> VrfOutput {
 	pair_vrf_signature(pair, input).output()
 }
 
+/// Derive bytes from the pair's proof and propagate transcript length errors.
 #[cfg(any(feature = "std", feature = "full_crypto"))]
-fn pair_make_bytes<const N: usize>(pair: &Pair, context: &[u8], input: &VrfInput) -> [u8; N]
+pub fn try_pair_make_bytes<const N: usize>(
+	pair: &Pair,
+	context: &[u8],
+	input: &VrfInput,
+) -> Result<[u8; N], crate::SigningError>
 where
 	[u8; N]: Default,
 {
-	let signature = pair_vrf_signature(pair, input);
-	make_bytes::<N>(&pair.public(), context, &VrfSignData::new(input.clone()), &signature)
-		.expect("a pair's own public key is valid and its fresh H4 proof verifies")
+	use pqhybridsign::{classical::Sr25519, component::ClassicalScheme};
+	Sr25519::check_transcript_len(context.len().max(N))?;
+	let signature = try_vrf_sign(pair, input)?;
+	verified_bytes(&pair.public(), context, input, &signature)
 }
 
 impl VrfCrypto for SignaturePair<SubstrateH4, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
@@ -399,7 +410,8 @@ impl HybridVrf for SignaturePair<SubstrateH4, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
 	where
 		[u8; N]: Default,
 	{
-		pair_make_bytes(self, context, input)
+		try_pair_make_bytes(self, context, input)
+			.expect("legacy VRF output requires a supported input, context and output length")
 	}
 
 	fn vrf_verify(
@@ -485,8 +497,19 @@ pub fn make_bytes<const N: usize>(
 where
 	[u8; N]: Default,
 {
-	let proof = proof_for_public(public, signature)?;
-	let input = data.input();
+	verified_bytes(public, context, data.input(), signature).ok()
+}
+
+fn verified_bytes<const N: usize>(
+	public: &Public,
+	context: &[u8],
+	input: &VrfInput,
+	signature: &VrfSignature,
+) -> Result<[u8; N], crate::SigningError>
+where
+	[u8; N]: Default,
+{
+	let proof = proof_for_public(public, signature).ok_or(crate::SigningError::InvalidProof)?;
 	match input.version {
 		VrfVersion::V1 => vrf::make_bytes_delta::<SrFn512, [u8; N]>(
 			public.as_ref(), input.binding_input(), &proof, context,
@@ -495,7 +518,6 @@ where
 			public.as_ref(), input.binding_input(), &proof, context,
 		),
 	}
-	.ok()
 }
 
 #[cfg(test)]
@@ -610,7 +632,7 @@ mod tests {
 		assert!(!VrfPublic::vrf_verify(&wrong_pair.public(), &sign_data, &signature));
 		assert!(!VrfPublic::vrf_verify(&public, &wrong_input, &signature));
 		assert_eq!(
-			pair_make_bytes::<32>(&pair, babe::RANDOMNESS_VRF_CONTEXT, sign_data.input()),
+			try_pair_make_bytes::<32>(&pair, babe::RANDOMNESS_VRF_CONTEXT, sign_data.input()).unwrap(),
 			make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
 				.unwrap(),
 		);

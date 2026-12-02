@@ -146,3 +146,17 @@ fn ed25519_fndsa512_v2() {
 fn sr25519_fndsa512_v2() {
 	delta::<Sr25519FnDsa512, SrFn512>(|sig| sig.wire_bytes());
 }
+
+#[test]
+fn fallible_deterministic_signing_preserves_v1_and_reports_invalid_lengths() {
+	use quip_crypto_primitives_core::TryDeterministicSignatureScheme;
+	fn check<S: TryDeterministicSignatureScheme>() {
+		let (sk, _) = S::from_seed_slice(&SEED).unwrap();
+		let sig = S::try_sign_deterministic(&sk, MSG, CTX, NONCE).unwrap();
+		assert_eq!(sig.as_ref(), S::sign_deterministic(&sk, MSG, CTX, NONCE).as_ref());
+		assert!(matches!(S::try_sign_deterministic(&sk, MSG, &[0; 256], NONCE),
+			Err(SigningError::ContextTooLong)));
+	}
+	check::<Sr25519MlDsa44>();
+	check::<Sr25519FnDsa512>();
+}

@@ -113,7 +113,8 @@ impl HybridSignatureScheme for Ed25519MlDsa44 {
 		ctx: &[u8],
 		nonce: &[u8],
 	) -> Self::Signature {
-		mldsa44::sign_deterministic::<Self>(secret, msg, ctx, nonce)
+		mldsa44::try_sign_deterministic::<Self>(secret, msg, ctx, nonce)
+			.expect("legacy deterministic signing requires a supported message and context length")
 	}
 
 	fn verify(
@@ -123,6 +124,17 @@ impl HybridSignatureScheme for Ed25519MlDsa44 {
 		signature: &Self::Signature,
 	) -> bool {
 		mldsa44::verify::<Self>(public, msg, ctx, signature)
+	}
+}
+
+impl crate::TryDeterministicSignatureScheme for Ed25519MlDsa44 {
+	fn try_sign_deterministic(
+		secret: &SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		nonce: &[u8],
+	) -> core::result::Result<Signature, SigningError> {
+		mldsa44::try_sign_deterministic::<Self>(secret, msg, ctx, nonce)
 	}
 }
 
