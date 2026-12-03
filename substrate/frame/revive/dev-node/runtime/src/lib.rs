@@ -608,4 +608,95 @@ mod dry_run_weight_limit_tests {
 		let consumed = instantiate_looping(Some(limit));
 		assert!(consumed.all_lte(limit), "{consumed:?} > {limit:?}");
 	}
+
+	/// Runtime code that never returns: `JUMPDEST PUSH0 JUMP`, deployed by an
+	/// initcode that copies it out of its own tail and returns it.
+	fn deploy_looping_contract() -> pallet_revive::H160 {
+		let runtime = LOOPING_INITCODE;
+		let len = runtime.len() as u8;
+		let mut initcode =
+			vec![0x60, len, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, len, 0x60, 0x00, 0xf3];
+		initcode.extend_from_slice(&runtime);
+		frame_support::assert_ok!(Revive::instantiate_with_code(
+			RuntimeOrigin::signed(alice()),
+			0,
+			Revive::evm_max_extrinsic_weight(),
+			u128::MAX,
+			initcode,
+			vec![],
+			None,
+		));
+		System::events()
+			.into_iter()
+			.find_map(|record| match record.event {
+				RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+					Some(contract)
+				},
+				_ => None,
+			})
+			.expect("the looping contract is deployed")
+	}
+
+	/// Dry-run, through `eth_transact`'s runtime-pallets address, a
+	/// `Revive::call` of `contract` with `weight_limit`, as an `eth_call` can:
+	/// with gas enough to pay for any declared weight and no balance checks,
+	/// so the call reaches the dispatch.
+	fn eth_dry_run_pallet_call(
+		contract: pallet_revive::H160,
+		weight_limit: Weight,
+	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
+		use codec::Encode;
+		use pallet_revive::{evm::GenericTransaction, AddressMapper, U256};
+		let call = RuntimeCall::Revive(pallet_revive::Call::call {
+			dest: contract,
+			value: 0,
+			weight_limit,
+			storage_deposit_limit: u128::MAX,
+			data: vec![],
+		});
+		let tx = GenericTransaction {
+			from: Some(<Runtime as pallet_revive::Config>::AddressMapper::to_address(&alice())),
+			to: Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+			input: call.encode().into(),
+			gas: Some(U256::from(u64::MAX)),
+			..Default::default()
+		};
+		Revive::dry_run_eth_transact(tx, None, false, None)
+	}
+
+	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
+		match result {
+			Err(pallet_revive::EthTransactError::Message(message)) => message,
+			other => panic!("expected an error message, got {other:?}"),
+		}
+	}
+
+	#[test]
+	fn an_eth_dry_run_refuses_a_pallet_call_heavier_than_an_extrinsic() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			let limit = Revive::evm_max_extrinsic_weight().saturating_mul(2);
+			let message = message(eth_dry_run_pallet_call(contract, limit));
+			assert!(
+				message.starts_with("pallet-call weight") && message.contains("exceeds"),
+				"{message}"
+			);
+			// `Weight::MAX` is more than any gas pays for: the conversion to a call
+			// refuses it before the dispatch is reached.
+			assert!(eth_dry_run_pallet_call(contract, Weight::MAX).is_err());
+		});
+	}
+
+	#[test]
+	fn an_eth_dry_run_still_dispatches_a_pallet_call_within_an_extrinsic() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			let limit = Revive::evm_max_extrinsic_weight() / 100;
+			let message = message(eth_dry_run_pallet_call(contract, limit));
+			assert!(
+				message.starts_with("Failed to dispatch call") && message.contains("OutOfGas"),
+				"{message}"
+			);
+		});
+	}
 }

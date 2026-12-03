@@ -2286,6 +2286,19 @@ impl<T: Config> Pallet<T> {
 						)));
 					};
 
+					// The call's declared weight is all that bounds this dispatch: refuse
+					// one heavier than an Ethereum extrinsic may be before running it,
+					// as a `Revive::call` with a huge `weight_limit` would otherwise run
+					// unbounded on the node serving the dry run (QUI-2541).
+					let call_weight = dispatch_call.get_dispatch_info().total_weight();
+					let max_weight = Self::evm_max_extrinsic_weight();
+					if call_weight.any_gt(max_weight) {
+						return Err(EthTransactError::Message(format!(
+							"pallet-call weight {call_weight:?} exceeds the maximum extrinsic \
+							 weight {max_weight:?}"
+						)));
+					}
+
 					if let Err(result) =
 						dispatch_call.clone().dispatch(RawOrigin::Signed(origin).into())
 					{
