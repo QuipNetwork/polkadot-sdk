@@ -602,14 +602,14 @@ mod dry_run_weight_limit_tests {
 			.expect("the looping contract is deployed")
 	}
 
-	/// Dry-run, through `eth_transact`'s runtime-pallets address, a
+	/// A transaction to `eth_transact`'s runtime-pallets address carrying a
 	/// `Revive::call` of `contract` with `weight_limit`.
-	fn eth_dry_run_pallet_call(
+	fn pallet_call_tx(
 		contract: pallet_revive::H160,
 		weight_limit: Weight,
-	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
+	) -> pallet_revive::evm::GenericTransaction {
 		use codec::Encode;
-		use pallet_revive::{evm::GenericTransaction, AddressMapper};
+		use pallet_revive::AddressMapper;
 		let call = RuntimeCall::Revive(pallet_revive::Call::call {
 			dest: contract,
 			value: 0,
@@ -617,13 +617,20 @@ mod dry_run_weight_limit_tests {
 			storage_deposit_limit: u128::MAX,
 			data: vec![],
 		});
-		let tx = GenericTransaction {
+		pallet_revive::evm::GenericTransaction {
 			from: Some(<Runtime as pallet_revive::Config>::AddressMapper::to_address(&alice())),
 			to: Some(pallet_revive::RUNTIME_PALLETS_ADDR),
 			input: call.encode().into(),
 			..Default::default()
-		};
-		Revive::dry_run_eth_transact(tx, Default::default())
+		}
+	}
+
+	/// Dry-run [`pallet_call_tx`] through `eth_transact`.
+	fn eth_dry_run_pallet_call(
+		contract: pallet_revive::H160,
+		weight_limit: Weight,
+	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
+		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), Default::default())
 	}
 
 	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
@@ -659,6 +666,29 @@ mod dry_run_weight_limit_tests {
 				message.starts_with("Failed to dispatch call") && message.contains("OutOfGas"),
 				"{message}"
 			);
+		});
+	}
+
+	/// kimi R9: `trace_call` (`debug_traceCall`) runs the same dry run under a
+	/// tracer, so it is refused the same way and traces nothing.
+	#[test]
+	fn trace_call_refuses_a_pallet_call_heavier_than_an_extrinsic() {
+		use pallet_revive::evm::TracerType;
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			// Twice the bound first: without the check it runs to `OutOfGas`
+			// and returns its call trace, where `Weight::MAX` would not return.
+			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
+				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::trace_call(
+					pallet_call_tx(contract, limit),
+					TracerType::CallTracer(None),
+				);
+				let message = message(result);
+				assert!(
+					message.starts_with("pallet-call weight") && message.contains("exceeds"),
+					"{message}"
+				);
+			}
 		});
 	}
 }
