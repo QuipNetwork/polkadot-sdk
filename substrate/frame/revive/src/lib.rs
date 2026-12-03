@@ -3897,7 +3897,12 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						input.dest,
 						$crate::Pallet::<Self>::convert_native_to_evm(input.value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: input.gas_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: input
+								.gas_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: input.storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						input.input_data,
@@ -3934,7 +3939,12 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						<Self as $crate::frame_system::Config>::RuntimeOrigin::signed(input.origin),
 						$crate::Pallet::<Self>::convert_native_to_evm(input.value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: input.gas_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: input
+								.gas_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: input.storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						input.code,

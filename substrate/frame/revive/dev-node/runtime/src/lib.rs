@@ -495,3 +495,117 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 		}
 	}
 );
+
+#[cfg(test)]
+mod dry_run_weight_limit_tests {
+	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
+	//! block, so a looping constructor run with `Weight::MAX` returns. The
+	//! unversioned `instantiate` forwards to `instantiate_versioned`; both are
+	//! covered.
+	use super::*;
+	use pallet_revive::{
+		pallet_revive_types::runtime_api::{
+			CodeV1, InstantiateInputPayloadV1, InstantiateOutputPayloadV1,
+			InstantiateVersionedInputPayload,
+		},
+		runtime_decl_for_revive_api::ReviveApiV2,
+	};
+	use sp_runtime::BuildStorage;
+
+	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
+	const LOOPING_INITCODE: [u8; 3] = [0x5b, 0x5f, 0x56];
+
+	fn alice() -> AccountId {
+		sp_keyring::Sr25519Keyring::Alice.to_account_id()
+	}
+
+	fn new_test_ext() -> sp_io::TestExternalities {
+		let storage = RuntimeGenesisConfig {
+			balances: BalancesConfig {
+				balances: vec![(alice(), genesis_config_presets::ENDOWMENT)],
+				..Default::default()
+			},
+			revive: ReviveConfig { mapped_accounts: vec![alice()], ..Default::default() },
+			..Default::default()
+		}
+		.build_storage()
+		.expect("genesis builds");
+		let mut ext = sp_io::TestExternalities::new(storage);
+		ext.execute_with(|| System::set_block_number(1));
+		ext
+	}
+
+	fn max_block() -> Weight {
+		RuntimeBlockWeights::get().max_block
+	}
+
+	/// Dry-run the looping constructor with `weight_limit` through
+	/// `instantiate_versioned`, then through the unversioned `instantiate`;
+	/// both must run out of gas. Returns the larger weight consumed.
+	fn instantiate_looping(weight_limit: Option<Weight>) -> Weight {
+		new_test_ext().execute_with(|| {
+			let input = InstantiateInputPayloadV1 {
+				origin: alice(),
+				value: 0,
+				gas_limit: weight_limit,
+				storage_deposit_limit: None,
+				code: CodeV1::Upload(LOOPING_INITCODE.to_vec()),
+				data: vec![],
+				salt: None,
+			};
+			let versioned =
+				InstantiateOutputPayloadV1::try_from(
+					<Runtime as ReviveApiV2<_, _, _, _, _, _>>::instantiate_versioned(
+						InstantiateVersionedInputPayload::from(input.clone()),
+					),
+				)
+				.expect("v1 input gives v1 output")
+				.contract_result;
+			// The deprecated entry point is the one under test here: it must
+			// forward to the clamped `instantiate_versioned`.
+			#[allow(deprecated)]
+			let unversioned = <Runtime as ReviveApiV2<_, _, _, _, _, _>>::instantiate(
+				input.origin,
+				input.value,
+				input.gas_limit,
+				input.storage_deposit_limit,
+				input.code,
+				input.data,
+				input.salt,
+			);
+			for result in [&versioned.result, &unversioned.result] {
+				assert_eq!(
+					result.as_ref().map(|_| ()),
+					Err(&pallet_revive::Error::<Runtime>::OutOfGas.into()),
+				);
+			}
+			versioned.weight_consumed.max(unversioned.weight_consumed)
+		})
+	}
+
+	#[test]
+	fn a_weight_max_dry_run_is_clamped_to_the_block_and_returns() {
+		let consumed = instantiate_looping(Some(Weight::MAX));
+		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	}
+
+	#[test]
+	fn a_dry_run_limit_above_the_block_is_clamped() {
+		let limit = max_block().saturating_mul(2);
+		let consumed = instantiate_looping(Some(limit));
+		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	}
+
+	#[test]
+	fn a_dry_run_limit_of_one_block_or_none_is_unchanged() {
+		assert!(instantiate_looping(Some(max_block())).all_lte(max_block()));
+		assert!(instantiate_looping(None).all_lte(max_block()));
+	}
+
+	#[test]
+	fn a_small_dry_run_limit_is_respected() {
+		let limit = max_block() / 100;
+		let consumed = instantiate_looping(Some(limit));
+		assert!(consumed.all_lte(limit), "{consumed:?} > {limit:?}");
+	}
+}
