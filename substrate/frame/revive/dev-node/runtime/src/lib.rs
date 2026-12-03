@@ -583,17 +583,63 @@ mod dry_run_weight_limit_tests {
 		})
 	}
 
+	/// Twice the block first: without the clamp it overruns the block and
+	/// fails here, where `Weight::MAX` would not return.
 	#[test]
-	fn a_weight_max_dry_run_is_clamped_to_the_block_and_returns() {
-		let consumed = instantiate_looping(Some(Weight::MAX));
-		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	fn a_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		for limit in [max_block().saturating_mul(2), Weight::MAX] {
+			let consumed = instantiate_looping(Some(limit));
+			assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+		}
 	}
 
+	/// The `call` dry runs clamp too: a looping contract called through
+	/// `call_versioned`, then the unversioned `call` that forwards to it, with
+	/// twice the block, then `Weight::MAX`, runs out of gas within the block.
 	#[test]
-	fn a_dry_run_limit_above_the_block_is_clamped() {
-		let limit = max_block().saturating_mul(2);
-		let consumed = instantiate_looping(Some(limit));
-		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	fn a_call_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		use pallet_revive::pallet_revive_types::runtime_api::{
+			CallInputPayloadV1, CallOutputPayloadV1, CallVersionedInputPayload,
+		};
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			for limit in [max_block().saturating_mul(2), Weight::MAX] {
+				let input = CallInputPayloadV1 {
+					origin: alice(),
+					dest: contract,
+					value: 0,
+					gas_limit: Some(limit),
+					storage_deposit_limit: None,
+					input_data: vec![],
+				};
+				let versioned =
+					CallOutputPayloadV1::try_from(
+						<Runtime as ReviveApiV2<_, _, _, _, _, _>>::call_versioned(
+							CallVersionedInputPayload::from(input.clone()),
+						),
+					)
+					.expect("v1 input gives v1 output")
+					.contract_result;
+				// The deprecated entry point forwards to `call_versioned`.
+				#[allow(deprecated)]
+				let unversioned = <Runtime as ReviveApiV2<_, _, _, _, _, _>>::call(
+					input.origin,
+					input.dest,
+					input.value,
+					input.gas_limit,
+					input.storage_deposit_limit,
+					input.input_data,
+				);
+				for result in [&versioned, &unversioned] {
+					assert_eq!(
+						result.result.as_ref().map(|_| ()),
+						Err(&pallet_revive::Error::<Runtime>::OutOfGas.into()),
+					);
+					let consumed = result.weight_consumed;
+					assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+				}
+			}
+		});
 	}
 
 	#[test]
@@ -685,14 +731,15 @@ mod dry_run_weight_limit_tests {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
 			let limit = Revive::evm_max_extrinsic_weight().saturating_mul(2);
-			let message = message(eth_dry_run_pallet_call(contract, limit));
+			let refused = message(eth_dry_run_pallet_call(contract, limit));
 			assert!(
-				message.starts_with("pallet-call weight") && message.contains("exceeds"),
-				"{message}"
+				refused.starts_with("pallet-call weight") && refused.contains("exceeds"),
+				"{refused}"
 			);
 			// `Weight::MAX` is more than any gas pays for: the conversion to a call
 			// refuses it before the dispatch is reached.
-			assert!(eth_dry_run_pallet_call(contract, Weight::MAX).is_err());
+			let refused = message(eth_dry_run_pallet_call(contract, Weight::MAX));
+			assert!(refused.starts_with("Invalid call"), "{refused}");
 		});
 	}
 
