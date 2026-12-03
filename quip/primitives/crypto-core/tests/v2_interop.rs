@@ -3,6 +3,7 @@
 use pqhybridsign::{
 	component::PublicKeyFromSecret,
 	composite, composite_delta, composite_v2,
+	message::m_prime_v2_len_for,
 	suite::{DeltaSuite, Suite},
 	EdFn512, EdMl44, SrFn512, SrMl44,
 };
@@ -60,8 +61,11 @@ fn check_sdk<S: HybridSignatureSchemeV2>(
 	library_secret: &[u8],
 	library_public: &[u8],
 	library_signature: &[u8],
-	library_verify: impl Fn(&S::Signature) -> bool,
+	frame_len: usize,
+	verify_v1: impl Fn(&S::Signature, &mut [u8]) -> bool,
+	verify_v2: impl Fn(&S::Signature, &mut [u8]) -> bool,
 ) {
+	let mut scratch = vec![0; frame_len];
 	let sk = S::secret_key_from_bytes(library_secret).unwrap();
 	let pk = S::public_key_from_bytes(library_public).unwrap();
 	assert_eq!(S::public(&sk).as_ref(), library_public);
@@ -74,13 +78,15 @@ fn check_sdk<S: HybridSignatureSchemeV2>(
 	assert_eq!(sdk_pk.as_ref(), library_public);
 	let deterministic = S::sign_deterministic_v2(&sdk_sk, MSG, CTX, NONCE).unwrap();
 	assert_eq!(deterministic.as_ref(), library_signature);
-	assert!(library_verify(&deterministic));
+	assert!(verify_v2(&deterministic, &mut scratch));
 	let hedged = S::sign_v2(&sdk_sk, MSG, CTX, &mut OsRng).unwrap();
-	assert!(library_verify(&hedged));
+	assert!(verify_v2(&hedged, &mut scratch));
 	let v1 = S::sign_deterministic(&sdk_sk, MSG, CTX, NONCE);
 	assert!(S::verify(&sdk_pk, MSG, CTX, &v1));
+	assert!(verify_v1(&v1, &mut scratch));
+	assert!(!verify_v1(&deterministic, &mut scratch));
 	assert!(!S::verify_v2(&sdk_pk, MSG, CTX, &v1));
-	assert!(!library_verify(&v1));
+	assert!(!verify_v2(&v1, &mut scratch));
 
 	let too_long = &[0; 256];
 	assert!(matches!(
@@ -104,9 +110,18 @@ where
 	let key = composite_v2::fixed_signing_key::<L>(&sk, &pk, &mut vec![0; pk.len()]).unwrap();
 	let mut sig = vec![0; L::SIGNATURE_LEN];
 	composite_v2::sign_fixed(&key, MSG, CTX, NONCE, &mut sig).unwrap();
-	check_sdk::<S>(&sk, &pk, &sig, |sdk_sig| {
-		composite_v2::verify_fixed::<L>(&pk, MSG, CTX, sdk_sig.as_ref())
-	});
+	let frame_len = m_prime_v2_len_for::<L::Classical>(L::LABEL, CTX, MSG.len()).unwrap();
+	check_sdk::<S>(
+		&sk, &pk, &sig, frame_len,
+		|sdk_sig, scratch| {
+			composite::verify_with_scratch::<L>(&pk, MSG, CTX, sdk_sig.as_ref(), Some(scratch))
+				.unwrap()
+		},
+		|sdk_sig, scratch| {
+			composite_v2::verify_fixed_with_scratch::<L>(&pk, MSG, CTX, sdk_sig.as_ref(), Some(scratch))
+				.unwrap()
+		},
+	);
 }
 
 fn delta<S: HybridSignatureSchemeV2, L: DeltaSuite>(wire: impl Fn(&S::Signature) -> &[u8])
@@ -122,9 +137,18 @@ where
 	let written = composite_v2::sign_delta(&key, MSG, CTX, NONCE, &mut padded).unwrap();
 	let sdk_sig = S::signature_from_bytes(&padded).unwrap();
 	assert_eq!(wire(&sdk_sig), &padded[..written]);
-	check_sdk::<S>(&sk, &pk, &padded, |sdk_sig| {
-		composite_v2::verify_delta::<L>(&pk, MSG, CTX, wire(sdk_sig))
-	});
+	let frame_len = m_prime_v2_len_for::<L::Classical>(L::LABEL, CTX, MSG.len()).unwrap();
+	check_sdk::<S>(
+		&sk, &pk, &padded, frame_len,
+		|sdk_sig, scratch| {
+			composite_delta::verify_with_scratch::<L>(&pk, MSG, CTX, wire(sdk_sig), Some(scratch))
+				.unwrap()
+		},
+		|sdk_sig, scratch| {
+			composite_v2::verify_delta_with_scratch::<L>(&pk, MSG, CTX, wire(sdk_sig), Some(scratch))
+				.unwrap()
+		},
+	);
 }
 
 #[test]
