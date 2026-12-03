@@ -491,3 +491,86 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 		}
 	}
 );
+
+#[cfg(test)]
+mod dry_run_weight_limit_tests {
+	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
+	//! block, so a looping constructor run with `Weight::MAX` returns.
+	use super::*;
+	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV1, Code};
+	use sp_runtime::BuildStorage;
+
+	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
+	const LOOPING_INITCODE: [u8; 3] = [0x5b, 0x5f, 0x56];
+
+	fn alice() -> AccountId {
+		sp_keyring::Sr25519Keyring::Alice.to_account_id()
+	}
+
+	fn new_test_ext() -> sp_io::TestExternalities {
+		let storage = RuntimeGenesisConfig {
+			balances: BalancesConfig {
+				balances: vec![(alice(), genesis_config_presets::ENDOWMENT)],
+				..Default::default()
+			},
+			revive: ReviveConfig { mapped_accounts: vec![alice()], ..Default::default() },
+			..Default::default()
+		}
+		.build_storage()
+		.expect("genesis builds");
+		let mut ext = sp_io::TestExternalities::new(storage);
+		ext.execute_with(|| System::set_block_number(1));
+		ext
+	}
+
+	fn max_block() -> Weight {
+		RuntimeBlockWeights::get().max_block
+	}
+
+	/// Dry-run the looping constructor with `weight_limit`; it must run out of
+	/// gas, and return the weight it consumed.
+	fn instantiate_looping(weight_limit: Option<Weight>) -> Weight {
+		new_test_ext().execute_with(|| {
+			let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::instantiate(
+				alice(),
+				0,
+				weight_limit,
+				None,
+				Code::Upload(LOOPING_INITCODE.to_vec()),
+				vec![],
+				None,
+			);
+			assert_eq!(
+				result.result.map(|_| ()),
+				Err(pallet_revive::Error::<Runtime>::OutOfGas.into()),
+			);
+			result.weight_consumed
+		})
+	}
+
+	#[test]
+	fn a_weight_max_dry_run_is_clamped_to_the_block_and_returns() {
+		let consumed = instantiate_looping(Some(Weight::MAX));
+		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	}
+
+	#[test]
+	fn a_dry_run_limit_above_the_block_is_clamped() {
+		let limit = max_block().saturating_mul(2);
+		let consumed = instantiate_looping(Some(limit));
+		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	}
+
+	#[test]
+	fn a_dry_run_limit_of_one_block_or_none_is_unchanged() {
+		assert!(instantiate_looping(Some(max_block())).all_lte(max_block()));
+		assert!(instantiate_looping(None).all_lte(max_block()));
+	}
+
+	#[test]
+	fn a_small_dry_run_limit_is_respected() {
+		let limit = max_block() / 100;
+		let consumed = instantiate_looping(Some(limit));
+		assert!(consumed.all_lte(limit), "{consumed:?} > {limit:?}");
+	}
+}
