@@ -548,17 +548,39 @@ mod dry_run_weight_limit_tests {
 		})
 	}
 
+	/// Twice the block first: without the clamp it overruns the block and
+	/// fails here, where `Weight::MAX` would not return.
 	#[test]
-	fn a_weight_max_dry_run_is_clamped_to_the_block_and_returns() {
-		let consumed = instantiate_looping(Some(Weight::MAX));
-		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	fn a_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		for limit in [max_block().saturating_mul(2), Weight::MAX] {
+			let consumed = instantiate_looping(Some(limit));
+			assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+		}
 	}
 
+	/// The `call` dry run clamps too: a looping contract called with twice the
+	/// block, then `Weight::MAX`, runs out of gas within the block.
 	#[test]
-	fn a_dry_run_limit_above_the_block_is_clamped() {
-		let limit = max_block().saturating_mul(2);
-		let consumed = instantiate_looping(Some(limit));
-		assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+	fn a_call_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			for limit in [max_block().saturating_mul(2), Weight::MAX] {
+				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::call(
+					alice(),
+					contract,
+					0,
+					Some(limit),
+					None,
+					vec![],
+				);
+				assert_eq!(
+					result.result.map(|_| ()),
+					Err(pallet_revive::Error::<Runtime>::OutOfGas.into()),
+				);
+				let consumed = result.weight_consumed;
+				assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+			}
+		});
 	}
 
 	#[test]
