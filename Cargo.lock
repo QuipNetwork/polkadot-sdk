@@ -11817,6 +11817,7 @@ dependencies = [
  "pallet-staking-reward-curve",
  "pallet-timestamp",
  "parity-scale-codec",
+ "quip-crypto-primitives",
  "scale-info",
  "sp-application-crypto 45.0.0",
  "sp-consensus-babe",
@@ -18524,6 +18525,7 @@ dependencies = [
 name = "quip-crypto-primitives"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek",
  "hkdf",
  "parity-scale-codec",
  "pqhybridsign",
@@ -18542,6 +18544,7 @@ dependencies = [
 name = "quip-crypto-primitives-core"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek",
  "ed25519-zebra",
  "fips204",
  "fn-dsa",
@@ -20776,6 +20779,7 @@ dependencies = [
  "parity-scale-codec",
  "parking_lot 0.12.5",
  "quip-crypto-primitives",
+ "serde",
  "serde_json",
  "sp-application-crypto 45.0.0",
  "sp-core 40.0.0",

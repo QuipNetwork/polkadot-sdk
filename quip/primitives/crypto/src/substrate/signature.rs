@@ -23,7 +23,7 @@ use sp_core::crypto::{
 };
 use sp_core::proof_of_possession::{NonAggregatable, ProofOfPossessionVerifier};
 use sp_core::Pair as _;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::MASTER_SEED_LEN;
 use crate::HybridSignatureScheme;
@@ -43,12 +43,32 @@ pub trait SubstrateSignatureScheme {
 
     /// Substrate crypto identifier for the wrapped scheme.
     const CRYPTO_ID: CryptoTypeId;
+}
 
-    /// Applies Substrate derivation semantics to the 32-byte master seed.
-    fn derive_seed<Iter: Iterator<Item = DeriveJunction>>(
-        seed: [u8; MASTER_SEED_LEN],
-        path: Iter,
-    ) -> Result<[u8; MASTER_SEED_LEN], DeriveError>;
+/// Applies hard junctions to a 32-byte master seed with pqhybridsign's HKDF
+/// junction (`derive::derive_hard_junction`, design note v2 §4), for every
+/// suite alike.
+///
+/// This replaced sr25519 and ed25519 hard derivation (HDKD), which ran the
+/// classical scheme's own derivation over the master seed (GregoAI wp-2
+/// G-003). The chain code is upstream's `DeriveJunction` chain code. A soft
+/// junction is refused: a hybrid key has no public derivation.
+pub(crate) fn derive_master_seed<Iter: Iterator<Item = DeriveJunction>>(
+    seed: [u8; MASTER_SEED_LEN],
+    path: Iter,
+) -> Result<[u8; MASTER_SEED_LEN], DeriveError> {
+    let mut seed = seed;
+    for junction in path {
+        let DeriveJunction::Hard(chain_code) = junction else {
+            seed.zeroize();
+            return Err(DeriveError::SoftKeyInPath);
+        };
+        let child = pqhybridsign::derive::derive_hard_junction(&seed, &chain_code)
+            .map_err(|_| DeriveError::SoftKeyInPath);
+        seed.zeroize();
+        seed = child?;
+    }
+    Ok(seed)
 }
 
 #[doc(hidden)]
@@ -525,12 +545,16 @@ where
     W: SubstrateSignatureScheme,
 {
     /// Constructs the pair from a validated master seed.
+    ///
+    /// The input seed is wiped on every path: on an error it is dropped here, and on success the
+    /// pair keeps its own copy (wiped when the pair drops).
     pub(crate) fn from_master_seed(seed: [u8; MASTER_SEED_LEN]) -> Result<Self, SecretStringError> {
+        let seed = Zeroizing::new(seed);
         let (secret, public) =
-            W::Suite::from_seed_slice(&seed).map_err(|_| SecretStringError::InvalidSeed)?;
+            W::Suite::from_seed_slice(&*seed).map_err(|_| SecretStringError::InvalidSeed)?;
 
         Ok(Self {
-            seed,
+            seed: *seed,
             secret,
             public: Public::from_suite_public(public),
         })
@@ -558,10 +582,11 @@ where
         path: Iter,
         seed: Option<Self::Seed>,
     ) -> Result<(Self, Option<Self::Seed>), DeriveError> {
-        let base_seed = seed.unwrap_or(self.seed);
-        let derived_seed = W::derive_seed(base_seed, path)?;
-        let pair = Self::from_master_seed(derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
-        Ok((pair, Some(derived_seed)))
+        let base_seed = Zeroizing::new(seed.unwrap_or(self.seed));
+        // The local copy is wiped; the caller gets its own copy back.
+        let derived_seed = Zeroizing::new(derive_master_seed(*base_seed, path)?);
+        let pair = Self::from_master_seed(*derived_seed).map_err(|_| DeriveError::SoftKeyInPath)?;
+        Ok((pair, Some(*derived_seed)))
     }
 
     fn from_seed_slice(seed: &[u8]) -> Result<Self, SecretStringError> {
@@ -569,9 +594,9 @@ where
             return Err(SecretStringError::InvalidSeedLength);
         }
 
-        let mut owned_seed = [0u8; MASTER_SEED_LEN];
+        let mut owned_seed = Zeroizing::new([0u8; MASTER_SEED_LEN]);
         owned_seed.copy_from_slice(seed);
-        Self::from_master_seed(owned_seed)
+        Self::from_master_seed(*owned_seed)
     }
 
     #[cfg(any(feature = "std", feature = "full_crypto"))]

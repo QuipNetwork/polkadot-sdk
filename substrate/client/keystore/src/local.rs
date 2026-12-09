@@ -73,6 +73,22 @@ fn needs_hashed_filename(public: &[u8]) -> bool {
     8usize.saturating_add(public.len().saturating_mul(2)) > KEYSTORE_FILENAME_BUDGET
 }
 
+/// The `public` field of a hybrid keystore envelope. `suri` is not a field here, so the parser
+/// skips it without building a string.
+#[derive(serde::Deserialize)]
+struct PublicEnvelope {
+	public: String,
+}
+
+/// The first byte of a keystore file, read without loading its body: `"` for a legacy file,
+/// `{` for an envelope.
+fn json_first_byte(path: &std::path::Path) -> Option<u8> {
+	let mut file = File::open(path).ok()?;
+	let mut byte = [0u8; 1];
+	std::io::Read::read_exact(&mut file, &mut byte).ok()?;
+	Some(byte[0])
+}
+
 /// Read the secret URI back from a keystore file written by [`KeystoreInner::write_to_file`].
 ///
 /// Supports both:
@@ -798,26 +814,24 @@ impl KeystoreInner {
 					continue;
 				};
 
-				// Try to read the file as the envelope format first; the public
-				// key in the envelope is authoritative when the filename is a
-				// hash (long pubkey case). For legacy files (short pubkey) the
-				// content is a plain JSON string and we recover the pubkey
-				// from the filename suffix.
-				let Ok(file) = File::open(&entry_path) else { continue };
-				let Ok(raw) = serde_json::from_reader::<_, serde_json::Value>(&file) else {
-					continue;
-				};
-				match raw {
-					serde_json::Value::Object(obj) => {
-						if let Some(serde_json::Value::String(pub_hex)) = obj.get("public") {
-							let hex = pub_hex.trim_start_matches("0x");
-							if let Ok(public) = array_bytes::hex2bytes(hex) {
-								public_keys.push(public);
-							}
+				// Classical (legacy) files hold the secret phrase as a JSON string. They are listed
+				// from the file name, as upstream does, and the body is not opened: only its first
+				// byte says which format the file is. Hybrid files hold the envelope object
+				// `{"public":"0x…","suri":"…"}`, whose filename is a hash; only `public` is read
+				// (Hacken WP2 F-2026-20536).
+				match json_first_byte(&entry_path) {
+					Some(b'"') => {
+						if let Ok(public) = array_bytes::hex2bytes(suffix_hex) {
+							public_keys.push(public);
 						}
 					},
-					serde_json::Value::String(_) => {
-						if let Ok(public) = array_bytes::hex2bytes(suffix_hex) {
+					Some(b'{') => {
+						let Ok(file) = File::open(&entry_path) else { continue };
+						let Ok(envelope) = serde_json::from_reader::<_, PublicEnvelope>(file) else {
+							continue;
+						};
+						let hex = envelope.public.trim_start_matches("0x");
+						if let Ok(public) = array_bytes::hex2bytes(hex) {
 							public_keys.push(public);
 						}
 					},
@@ -961,6 +975,31 @@ mod tests {
 			pair.public(),
 			store.key_pair::<ed25519::AppPair>(&pair.public()).unwrap().unwrap().public(),
 		);
+	}
+
+	#[test]
+	#[cfg(target_family = "unix")]
+	fn listing_reads_hybrid_publics_from_envelopes_and_classical_from_names() {
+		let temp_dir = TempDir::new().unwrap();
+		let store = LocalKeystore::open(temp_dir.path(), None).unwrap();
+
+		// Seeded keys are not persisted (`generate_with_seed_is_not_stored`), so generate at random.
+		let classical = store.sr25519_generate_new(TEST_KEY_TYPE, None).unwrap();
+		let hybrid = store.generate_new_with(TEST_KEY_TYPE, H244_CRYPTO_ID, None).unwrap();
+
+		// Reopen, so the listing reads the files rather than the in-memory map.
+		drop(store);
+		let store = LocalKeystore::open(temp_dir.path(), None).unwrap();
+		assert_eq!(store.sr25519_public_keys(TEST_KEY_TYPE), vec![classical]);
+		assert_eq!(store.public_keys_with(TEST_KEY_TYPE, H244_CRYPTO_ID).unwrap(), vec![hybrid]);
+	}
+
+	#[test]
+	fn envelope_struct_ignores_the_suri_field() {
+		let envelope: PublicEnvelope =
+			serde_json::from_str(r#"{"public":"0x0102","suri":{"not":"a string"}}"#)
+				.expect("suri is skipped, not deserialized");
+		assert_eq!(envelope.public, "0x0102");
 	}
 
 	#[test]

@@ -159,7 +159,8 @@ fn check_primary_header<B: BlockT + Sized>(
 		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash, authority_id) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, authority_id) {
 		return Err(babe_err(Error::BadSignature(pre_hash)));
 	}
 
@@ -213,7 +214,8 @@ fn check_secondary_plain_header<B: BlockT>(
 		return Err(Error::InvalidAuthor(expected_author.clone(), author.clone()));
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash.as_ref(), author) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, author) {
 		return Err(Error::BadSignature(pre_hash));
 	}
 
@@ -248,7 +250,8 @@ fn check_secondary_vrf_header<B: BlockT>(
 		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash.as_ref(), author) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, author) {
 		return Err(Error::BadSignature(pre_hash));
 	}
 
