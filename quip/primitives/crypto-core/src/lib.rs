@@ -32,6 +32,9 @@ mod error;
 pub mod suite;
 
 pub use error::{HybridSignatureError, Result};
+/// Errors from signing, VRF proving, and composite key derivation in the
+/// pinned library.
+pub use pqhybridsign::error::Error as SigningError;
 pub use suite::{
 	ed25519_fndsa512::{
 		Ed25519FnDsa512, PublicKey as Ed25519FnDsa512PublicKey,
@@ -52,7 +55,7 @@ pub use suite::{
 };
 
 use rand_core::CryptoRngCore;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Length in bytes of a hybrid suite master seed.
 pub const MASTER_SEED_LEN: usize = 32;
@@ -89,6 +92,20 @@ pub trait HybridSignatureScheme {
 	/// Derives a deterministic keypair from a 32-byte master seed.
 	fn from_seed_slice(seed: &[u8]) -> Result<(Self::SecretKey, Self::PublicKey)>;
 
+	/// Splits a 32-byte root seed into the classical and post-quantum seeds
+	/// that [`from_seed_slice`](Self::from_seed_slice) derives from it, by
+	/// the library's suite-separated HKDF.
+	fn component_seeds_from_root(
+		root: &[u8; MASTER_SEED_LEN],
+	) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>;
+
+	/// Derives a keypair from separate classical and post-quantum seeds, as a
+	/// recovery phrase gives them.
+	fn from_component_seeds(
+		classical: &[u8; 32],
+		pq: &[u8; 32],
+	) -> Result<(Self::SecretKey, Self::PublicKey)>;
+
 	/// Parses and validates a serialized public key.
 	fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey>;
 
@@ -105,13 +122,17 @@ pub trait HybridSignatureScheme {
 	///
 	/// `ctx` is an optional application-specific context that is folded into
 	/// the domain-separated message before the component signatures are
-	/// produced.
+	/// produced. The signature binds the complete public key.
+	///
+	/// Returns [`SigningError::EntropyFailure`] if `rng` fails, and
+	/// [`SigningError::TranscriptTooLong`] or [`SigningError::ContextTooLong`]
+	/// for inputs the components cannot sign.
 	fn sign(
 		sk: &Self::SecretKey,
 		msg: &[u8],
 		ctx: &[u8],
 		rng: &mut impl CryptoRngCore,
-	) -> Self::Signature;
+	) -> core::result::Result<Self::Signature, SigningError>;
 
 	/// Deterministic signing with a network-derived nonce.
 	///
@@ -125,7 +146,7 @@ pub trait HybridSignatureScheme {
 		msg: &[u8],
 		ctx: &[u8],
 		nonce: &[u8],
-	) -> Self::Signature;
+	) -> core::result::Result<Self::Signature, SigningError>;
 
 	/// Standard verification. Works for signatures from both signing functions.
 	///

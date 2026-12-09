@@ -7,7 +7,7 @@ use quip_crypto_primitives_core::{
 fn rejects_identity_keys<S: HybridSignatureScheme>() {
 	let (secret, public) = S::from_seed_slice(&[42; 32]).expect("keygen");
 	let parsed = S::public_key_from_bytes(public.as_ref()).expect("honest key");
-	let signature = S::sign_deterministic(&secret, b"message", b"context", b"nonce");
+	let signature = S::sign_deterministic(&secret, b"message", b"context", b"nonce").expect("sign");
 	assert!(S::verify(&parsed, b"message", b"context", &signature));
 
 	let mut bytes = public.as_ref().to_vec();

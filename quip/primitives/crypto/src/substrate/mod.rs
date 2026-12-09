@@ -14,3 +14,6 @@ pub mod ed25519_mldsa44;
 pub(crate) mod signature;
 pub mod sr25519_fndsa512;
 pub mod sr25519_mldsa44;
+
+#[cfg(test)]
+mod phrase_tests;

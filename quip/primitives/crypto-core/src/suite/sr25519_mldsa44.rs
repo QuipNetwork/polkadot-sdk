@@ -45,7 +45,9 @@ impl Config for Sr25519MlDsa44 {
 	type LibrarySuite = SrMl44;
 
 	fn classical_public_is_valid(bytes: &[u8]) -> bool {
-		schnorrkel::PublicKey::from_bytes(bytes).is_ok()
+		// The library's admission rule, which refuses the identity point
+		// (QPA-02).
+		<pqhybridsign::classical::Sr25519 as pqhybridsign::component::ClassicalScheme>::public_key_is_valid(bytes)
 	}
 
 	fn classical_public_from_secret(bytes: &[u8]) -> Option<[u8; 32]> {
@@ -81,6 +83,19 @@ impl HybridSignatureScheme for Sr25519MlDsa44 {
 		mldsa44::from_seed_slice::<Self>(seed)
 	}
 
+	fn component_seeds_from_root(
+		root: &[u8; crate::MASTER_SEED_LEN],
+	) -> Result<(zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>)> {
+		mldsa44::component_seeds_from_root::<Self>(root)
+	}
+
+	fn from_component_seeds(
+		classical: &[u8; 32],
+		pq: &[u8; 32],
+	) -> Result<(Self::SecretKey, Self::PublicKey)> {
+		mldsa44::from_component_seeds::<Self>(classical, pq)
+	}
+
 	fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey> {
 		PublicKey::from_bytes(bytes)
 	}
@@ -102,7 +117,7 @@ impl HybridSignatureScheme for Sr25519MlDsa44 {
 		msg: &[u8],
 		ctx: &[u8],
 		rng: &mut impl CryptoRngCore,
-	) -> Self::Signature {
+	) -> core::result::Result<Self::Signature, crate::SigningError> {
 		mldsa44::sign::<Self>(secret, msg, ctx, rng)
 	}
 
@@ -111,7 +126,7 @@ impl HybridSignatureScheme for Sr25519MlDsa44 {
 		msg: &[u8],
 		ctx: &[u8],
 		nonce: &[u8],
-	) -> Self::Signature {
+	) -> core::result::Result<Self::Signature, crate::SigningError> {
 		mldsa44::sign_deterministic::<Self>(secret, msg, ctx, nonce)
 	}
 
@@ -152,7 +167,7 @@ mod tests {
 
 	#[derive(Deserialize)]
 	struct Vector {
-		master_seed_hex: String,
+		root_seed_hex: String,
 		ctx_hex: String,
 		msg_hex: String,
 		nonce_hex: String,
@@ -163,7 +178,8 @@ mod tests {
 	#[test]
 	fn roundtrip_and_tamper_rejection() {
 		let (secret, public) = Sr25519MlDsa44::generate(&mut OsRng);
-		let signature = Sr25519MlDsa44::sign(&secret, b"hello quip", b"h3", &mut OsRng);
+		let signature =
+			Sr25519MlDsa44::sign(&secret, b"hello quip", b"h3", &mut OsRng).expect("sign");
 		assert!(Sr25519MlDsa44::verify(&public, b"hello quip", b"h3", &signature));
 
 		let mut tampered = signature.to_bytes();
@@ -175,8 +191,10 @@ mod tests {
 	#[test]
 	fn deterministic_nonce_is_bound_by_h3() {
 		let (secret, _) = Sr25519MlDsa44::from_seed_slice(&[7u8; 32]).expect("seed");
-		let first = Sr25519MlDsa44::sign_deterministic(&secret, b"message", b"context", b"a");
-		let second = Sr25519MlDsa44::sign_deterministic(&secret, b"message", b"context", b"b");
+		let first = Sr25519MlDsa44::sign_deterministic(&secret, b"message", b"context", b"a")
+			.expect("sign");
+		let second = Sr25519MlDsa44::sign_deterministic(&secret, b"message", b"context", b"b")
+			.expect("sign");
 		assert_ne!(first.as_ref(), second.as_ref());
 	}
 
@@ -191,12 +209,13 @@ mod tests {
 	fn matches_pqhybridsign_h3_golden_vector() {
 		let vector: Vector = serde_json::from_str(include_str!("../../tests/vectors/h3.json"))
 			.expect("valid H3 vector");
-		let seed = hex::decode(vector.master_seed_hex).expect("hex seed");
+		let seed = hex::decode(vector.root_seed_hex).expect("hex seed");
 		let ctx = hex::decode(vector.ctx_hex).expect("hex context");
 		let msg = hex::decode(vector.msg_hex).expect("hex message");
 		let nonce = hex::decode(vector.nonce_hex).expect("hex nonce");
 		let (secret, public) = Sr25519MlDsa44::from_seed_slice(&seed).expect("keygen");
-		let signature = Sr25519MlDsa44::sign_deterministic(&secret, &msg, &ctx, &nonce);
+		let signature =
+			Sr25519MlDsa44::sign_deterministic(&secret, &msg, &ctx, &nonce).expect("sign");
 
 		assert_eq!(hex::encode(public.as_ref()), vector.public_key_hex);
 		assert_eq!(hex::encode(signature.as_ref()), vector.signature_hex);

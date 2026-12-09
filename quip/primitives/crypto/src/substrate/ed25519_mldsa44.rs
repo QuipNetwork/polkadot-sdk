@@ -10,10 +10,7 @@
 //! GRANDPA does not need VRF support, so this module is intentionally thin and
 //! reuses the generic wrapper core in [`crate::substrate::signature`].
 
-use sp_core::{
-	crypto::{CryptoTypeId, DeriveError, DeriveJunction},
-	ed25519, Pair as _,
-};
+use sp_core::crypto::CryptoTypeId;
 
 use crate::{
 	substrate::signature::{
@@ -21,7 +18,6 @@ use crate::{
 		SubstrateSignatureScheme,
 	},
 	suite::ed25519_mldsa44::{Ed25519MlDsa44, HYBRID_PK_LEN, HYBRID_SIG_LEN},
-	MASTER_SEED_LEN,
 };
 
 /// Unique identifier for the H1 hybrid crypto scheme.
@@ -35,14 +31,9 @@ impl SubstrateSignatureScheme for SubstrateH1 {
 	type Suite = Ed25519MlDsa44;
 	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
 
-	fn derive_seed<Iter: Iterator<Item = DeriveJunction>>(
-		seed: [u8; MASTER_SEED_LEN],
-		path: Iter,
-	) -> Result<[u8; MASTER_SEED_LEN], DeriveError> {
-		let ed25519_pair = ed25519::Pair::from_seed(&seed);
-		let (_derived_pair, derived_seed) = ed25519_pair.derive(path, Some(seed))?;
-		derived_seed.ok_or(DeriveError::SoftKeyInPath)
-	}
+	#[cfg(feature = "std")]
+	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
+		pqhybridsign::mnemonic::HybridSuite::EdMl44;
 }
 
 /// Substrate-style encoded H1 public key.
@@ -61,7 +52,8 @@ pub type Pair = SignaturePair<SubstrateH1, HYBRID_PK_LEN, HYBRID_SIG_LEN>;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{suite::ed25519_mldsa44::Ed25519MlDsa44, HybridSignatureScheme};
+	use crate::{suite::ed25519_mldsa44::Ed25519MlDsa44, HybridSignatureScheme, MASTER_SEED_LEN};
+	use sp_core::Pair as _;
 
 	mod app {
 		use crate::substrate::ed25519_mldsa44 as hybrid;
@@ -74,7 +66,8 @@ mod tests {
 	fn public_and_signature_roundtrip_to_suite_types() {
 		let seed = [5u8; MASTER_SEED_LEN];
 		let (secret, public) = Ed25519MlDsa44::from_seed_slice(&seed).unwrap();
-		let signature = Ed25519MlDsa44::sign_deterministic(&secret, b"hello", b"", b"");
+		let signature =
+			Ed25519MlDsa44::sign_deterministic(&secret, b"hello", b"", b"").expect("sign");
 
 		let wrapped_public = Public::from_suite_public(public.clone());
 		let wrapped_signature = Signature::from_suite_signature(signature.clone());
@@ -89,7 +82,7 @@ mod tests {
 	#[test]
 	fn pair_sign_and_verify_matches_suite_verification() {
 		let seed = [9u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature = pair.sign(b"hello grandpa");
 
 		assert!(Pair::verify(&signature, b"hello grandpa", &pair.public()));
@@ -99,7 +92,7 @@ mod tests {
 	#[test]
 	fn app_crypto_can_wrap_the_hybrid_types() {
 		let seed = [11u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature: app::Signature = pair.sign(b"quip").into();
 		let public: app::Public = pair.public().into();
 

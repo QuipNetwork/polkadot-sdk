@@ -1971,6 +1971,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -17896,19 +17897,24 @@ dependencies = [
 
 [[package]]
 name = "pqhybridsign"
-version = "0.1.0"
-source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=86a08bef278b21d96154db1d0c819d0ba154b7bd#86a08bef278b21d96154db1d0c819d0ba154b7bd"
+version = "0.2.0"
+source = "git+https://gitlab.com/quip.network/pqhybridsign.git?rev=85ba5855ac6964c92c229081a064d72296287388#85ba5855ac6964c92c229081a064d72296287388"
 dependencies = [
+ "bip39",
+ "blake2 0.10.6",
  "curve25519-dalek",
  "ed25519-zebra",
  "fips204",
  "fn-dsa",
  "hkdf",
+ "hmac 0.12.1",
  "merlin",
  "rand_core 0.6.4",
  "schnorrkel 0.11.5",
  "sha2 0.10.9",
+ "sha3",
  "subtle 2.6.1",
+ "unicode-normalization",
  "zeroize",
 ]
 
@@ -18524,6 +18530,7 @@ dependencies = [
 name = "quip-crypto-primitives"
 version = "0.1.0"
 dependencies = [
+ "array-bytes 6.2.3",
  "hkdf",
  "parity-scale-codec",
  "pqhybridsign",
@@ -18542,6 +18549,7 @@ dependencies = [
 name = "quip-crypto-primitives-core"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek",
  "ed25519-zebra",
  "fips204",
  "fn-dsa",

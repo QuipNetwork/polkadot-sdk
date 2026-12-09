@@ -7,7 +7,7 @@ use pqhybridsign::{composite_delta, suite::DeltaSuite};
 use rand_core::CryptoRngCore;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{HybridSignatureError, Result};
+use crate::{HybridSignatureError, Result, SigningError};
 
 /// Classical public-key length shared by H2 and H4.
 const CLASSICAL_PK_LEN: usize = 32;
@@ -212,6 +212,40 @@ pub fn from_seed_slice<C: Config>(seed: &[u8]) -> Result<(SecretKey<C>, PublicKe
 	Ok((secret, PublicKey::from_array(public)))
 }
 
+/// Splits a root seed into the component seeds the library derives from it.
+pub fn component_seeds_from_root<C: Config>(
+	root: &[u8; crate::MASTER_SEED_LEN],
+) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)> {
+	let mut classical = Zeroizing::new([0u8; 32]);
+	let mut pq = Zeroizing::new([0u8; 32]);
+	pqhybridsign::derive::derive_component_seeds(
+		root,
+		<C::LibrarySuite as pqhybridsign::suite::DeltaSuite>::LABEL,
+		&mut classical,
+		&mut pq[..],
+	)
+	.map_err(|_| HybridSignatureError::InvalidSecretKey)?;
+	Ok((classical, pq))
+}
+
+/// Derives a keypair from separate classical and post-quantum seeds, as a
+/// recovery phrase gives them.
+pub fn from_component_seeds<C: Config>(
+	classical: &[u8; 32],
+	pq: &[u8; 32],
+) -> Result<(SecretKey<C>, PublicKey<C>)> {
+	let mut secret = SecretKey::from_array([0u8; HYBRID_SK_LEN]);
+	let mut public = [0u8; HYBRID_PK_LEN];
+	composite_delta::keypair_from_component_seeds::<C::LibrarySuite>(
+		classical,
+		pq,
+		&mut secret.bytes,
+		&mut public,
+	)
+	.map_err(|_| HybridSignatureError::InvalidSecretKey)?;
+	Ok((secret, PublicKey::from_array(public)))
+}
+
 /// Derives the composite public key from a validated secret key.
 pub fn public<C: Config>(secret: &SecretKey<C>) -> PublicKey<C> {
 	let bytes = public_from_secret::<C>(&secret.bytes)
@@ -228,19 +262,31 @@ fn public_from_secret<C: Config>(secret: &[u8; HYBRID_SK_LEN]) -> Option<[u8; HY
 	Some(public)
 }
 
+/// Builds the library signing key, which commits to the complete public key.
+fn signing_key<C: Config>(
+	secret: &SecretKey<C>,
+) -> core::result::Result<pqhybridsign::composite::SigningKey<'_, C::LibrarySuite>, SigningError> {
+	composite_delta::signing_key_from_secret::<C::LibrarySuite>(
+		&secret.bytes,
+		&mut [0u8; HYBRID_PK_LEN],
+	)
+}
+
 /// Produces a hedged fixed-buffer signature.
+///
+/// The signature binds the complete composite public key. An RNG failure
+/// returns [`SigningError::EntropyFailure`].
 pub fn sign<C: Config>(
 	secret: &SecretKey<C>,
 	msg: &[u8],
 	ctx: &[u8],
 	rng: &mut impl CryptoRngCore,
-) -> Signature<C> {
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key(secret)?;
 	let mut bytes = [0u8; HYBRID_SIG_LEN];
-	let written =
-		composite_delta::sign::<C::LibrarySuite>(&secret.bytes, msg, ctx, rng, &mut bytes)
-			.expect("validated key, supported context, and maximum signature buffer cannot fail");
+	let written = composite_delta::sign::<C::LibrarySuite>(&key, msg, ctx, rng, &mut bytes)?;
 	debug_assert!(written <= HYBRID_SIG_LEN);
-	Signature::from_array(bytes)
+	Ok(Signature::from_array(bytes))
 }
 
 /// Produces a nonce-derived deterministic fixed-buffer signature.
@@ -249,18 +295,13 @@ pub fn sign_deterministic<C: Config>(
 	msg: &[u8],
 	ctx: &[u8],
 	nonce: &[u8],
-) -> Signature<C> {
+) -> core::result::Result<Signature<C>, SigningError> {
+	let key = signing_key(secret)?;
 	let mut bytes = [0u8; HYBRID_SIG_LEN];
-	let written = composite_delta::sign_deterministic::<C::LibrarySuite>(
-		&secret.bytes,
-		msg,
-		ctx,
-		nonce,
-		&mut bytes,
-	)
-	.expect("validated key, supported context, and maximum signature buffer cannot fail");
+	let written =
+		composite_delta::sign_deterministic::<C::LibrarySuite>(&key, msg, ctx, nonce, &mut bytes)?;
 	debug_assert!(written <= HYBRID_SIG_LEN);
-	Signature::from_array(bytes)
+	Ok(Signature::from_array(bytes))
 }
 
 /// Verifies the exact unpadded wire signature through pqhybridsign.
