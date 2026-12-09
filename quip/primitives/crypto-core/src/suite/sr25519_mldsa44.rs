@@ -5,8 +5,7 @@
 //! suite-separated HKDF includes the label's trailing NUL byte, so a master
 //! seed derives different H3 keys than the former in-tree fork engine.
 
-use pqhybridsign::{pq::MlDsa44, SrMl44};
-use pqhybridsign::{component::PqScheme, suite::Suite};
+use pqhybridsign::{component::PqScheme, pq::MlDsa44, suite::Suite, SrMl44};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 

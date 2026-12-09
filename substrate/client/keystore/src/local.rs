@@ -70,27 +70,25 @@ const KEYSTORE_FILENAME_BUDGET: usize = 240;
 /// (929 bytes) blow past `NAME_MAX` and must be hashed into the filename
 /// while preserving the full pubkey inside the file body.
 fn needs_hashed_filename(public: &[u8]) -> bool {
-    8usize.saturating_add(public.len().saturating_mul(2)) > KEYSTORE_FILENAME_BUDGET
+	8usize.saturating_add(public.len().saturating_mul(2)) > KEYSTORE_FILENAME_BUDGET
 }
 
 /// Read the secret URI back from a keystore file written by [`KeystoreInner::write_to_file`].
 ///
 /// Supports both:
 /// * legacy format: bare JSON string containing the URI/mnemonic
-/// * envelope format: `{"public":"0x…","suri":"<uri>"}` used when the pubkey
-///   wouldn't fit in the filename
+/// * envelope format: `{"public":"0x…","suri":"<uri>"}` used when the pubkey wouldn't fit in the
+///   filename
 fn read_suri_from_keystore_file(file: &File) -> Result<String> {
-    let raw: serde_json::Value = serde_json::from_reader(file)?;
-    match raw {
-        serde_json::Value::String(s) => Ok(s),
-        serde_json::Value::Object(obj) => match obj.get("suri") {
-            Some(serde_json::Value::String(s)) => Ok(s.clone()),
-            _ => Err(Error::Io(std::io::Error::other(
-                "keystore envelope missing 'suri' string",
-            ))),
-        },
-        _ => Err(Error::Io(std::io::Error::other("unexpected keystore file format"))),
-    }
+	let raw: serde_json::Value = serde_json::from_reader(file)?;
+	match raw {
+		serde_json::Value::String(s) => Ok(s),
+		serde_json::Value::Object(obj) => match obj.get("suri") {
+			Some(serde_json::Value::String(s)) => Ok(s.clone()),
+			_ => Err(Error::Io(std::io::Error::other("keystore envelope missing 'suri' string"))),
+		},
+		_ => Err(Error::Io(std::io::Error::other("unexpected keystore file format"))),
+	}
 }
 
 /// A local based keystore that is either memory-based or filesystem-based.
@@ -669,11 +667,11 @@ impl KeystoreInner {
 
 	/// Write `suri` to `file`, with format depending on public-key length:
 	///
-	/// * **Legacy** (≤ 32 bytes pubkey): JSON string `"<suri>"`. Filename encodes
-	///   the full pubkey hex so [`raw_public_keys`] can recover it.
+	/// * **Legacy** (≤ 32 bytes pubkey): JSON string `"<suri>"`. Filename encodes the full pubkey
+	///   hex so [`raw_public_keys`] can recover it.
 	/// * **Envelope** (long pubkey, e.g. hybrid post-quantum): JSON object
-	///   `{"public":"0x…","suri":"<suri>"}`. The filename is hash-based to fit
-	///   under `NAME_MAX`, so the full pubkey must travel inside the file.
+	///   `{"public":"0x…","suri":"<suri>"}`. The filename is hash-based to fit under `NAME_MAX`, so
+	///   the full pubkey must travel inside the file.
 	///
 	/// Both formats are recognised on read.
 	fn write_to_file(file: PathBuf, suri: &str, public: &[u8]) -> Result<()> {
@@ -1050,9 +1048,8 @@ mod tests {
 	fn h2_h4_dispatch_generates_signs_and_verifies_vrf() {
 		let store = LocalKeystore::in_memory();
 
-		let h2_public = store
-			.generate_new_with(TEST_KEY_TYPE, H244_CRYPTO_ID, Some("//Alice"))
-			.unwrap();
+		let h2_public =
+			store.generate_new_with(TEST_KEY_TYPE, H244_CRYPTO_ID, Some("//Alice")).unwrap();
 		assert_eq!(h2_public.len(), 929);
 		assert_eq!(
 			store.public_keys_with(TEST_KEY_TYPE, H244_CRYPTO_ID).unwrap(),
@@ -1066,9 +1063,8 @@ mod tests {
 		let h2_public = HybridGrandpaPublic::from_slice(&h2_public).unwrap();
 		assert!(HybridGrandpaPair::verify(&h2_signature, b"grandpa", &h2_public));
 
-		let h4_public = store
-			.generate_new_with(TEST_KEY_TYPE, H444_CRYPTO_ID, Some("//Bob"))
-			.unwrap();
+		let h4_public =
+			store.generate_new_with(TEST_KEY_TYPE, H444_CRYPTO_ID, Some("//Bob")).unwrap();
 		assert_eq!(h4_public.len(), 929);
 		let h4_signature = store
 			.sign_with(TEST_KEY_TYPE, H444_CRYPTO_ID, &h4_public, b"babe")
@@ -1080,12 +1076,7 @@ mod tests {
 
 		let transcript = BabeVrfSignData { randomness: [7u8; 32], slot: 3, epoch: 9 };
 		let vrf_signature = store
-			.vrf_sign_with(
-				TEST_KEY_TYPE,
-				H444_CRYPTO_ID,
-				h4_public.as_ref(),
-				&transcript,
-			)
+			.vrf_sign_with(TEST_KEY_TYPE, H444_CRYPTO_ID, h4_public.as_ref(), &transcript)
 			.unwrap()
 			.unwrap();
 		let vrf_signature = HybridVrfSignature::decode(&mut vrf_signature.as_slice()).unwrap();

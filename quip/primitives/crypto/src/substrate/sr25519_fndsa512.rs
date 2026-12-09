@@ -1,8 +1,7 @@
 //! Substrate-facing wrapper for the H4 `sr25519 + FN-DSA-512` suite.
 //!
 //! This module is intentionally split in two layers:
-//! - a shared Substrate/app-crypto signature wrapper core in
-//!   [`crate::substrate::signature`]
+//! - a shared Substrate/app-crypto signature wrapper core in [`crate::substrate::signature`]
 //! - H4-specific VRF and BABE helpers defined here
 //!
 //! The shared core is reusable by non-VRF suites such as H2
@@ -25,18 +24,21 @@ use scale_info::{build::Fields, Path, Type, TypeInfo};
 use sha2::{Digest, Sha256};
 #[cfg(any(feature = "std", feature = "full_crypto"))]
 use sp_core::crypto::VrfSecret;
-use sp_core::crypto::{CryptoTypeId, DeriveError, DeriveJunction, VrfCrypto, VrfPublic};
-use sp_core::sr25519;
-use sp_core::Pair as _;
-
-use crate::MASTER_SEED_LEN;
-use crate::substrate::signature::{
-	Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
-	SubstrateSignatureScheme,
+use sp_core::{
+	crypto::{CryptoTypeId, DeriveError, DeriveJunction, VrfCrypto, VrfPublic},
+	sr25519, Pair as _,
 };
-use crate::suite::sr25519_fndsa512::{Sr25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN};
+
 #[cfg(any(feature = "std", feature = "full_crypto"))]
 use crate::HybridVrf;
+use crate::{
+	substrate::signature::{
+		Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
+		SubstrateSignatureScheme,
+	},
+	suite::sr25519_fndsa512::{Sr25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN},
+	MASTER_SEED_LEN,
+};
 
 /// Unique identifier for the H4 hybrid crypto scheme.
 pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h444");
@@ -270,8 +272,8 @@ impl VrfSignature {
 fn library_proof(signature: &VrfSignature) -> Option<Vec<u8>> {
 	let binding_len = MIN_VRF_BINDING_LEN
 		.checked_add(usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]))?;
-	if binding_len > signature.pq_signature.len()
-		|| signature.pq_signature[binding_len..].iter().any(|byte| *byte != 0)
+	if binding_len > signature.pq_signature.len() ||
+		signature.pq_signature[binding_len..].iter().any(|byte| *byte != 0)
 	{
 		return None;
 	}
@@ -496,8 +498,7 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::suite::sr25519_fndsa512::Sr25519FnDsa512;
-	use crate::HybridSignatureScheme;
+	use crate::{suite::sr25519_fndsa512::Sr25519FnDsa512, HybridSignatureScheme};
 	use pqhybridsign::{
 		component::{ClassicalScheme, PqScheme},
 		encoding_delta,
@@ -634,8 +635,8 @@ mod tests {
 		let mut signature = VrfSecret::vrf_sign(&pair, &sign_data);
 		assert!(signature.pq_signature[VRF_BINDING_DELTA_OFFSET] > 0);
 		signature.pq_signature[VRF_BINDING_DELTA_OFFSET] -= 1;
-		let padding_offset = MIN_VRF_BINDING_LEN
-			+ usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]);
+		let padding_offset =
+			MIN_VRF_BINDING_LEN + usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]);
 		signature.pq_signature[padding_offset] = 1;
 
 		assert!(!VrfPublic::vrf_verify(&public, &sign_data, &signature));
@@ -659,11 +660,7 @@ mod tests {
 
 		let evaluate = || {
 			let proof = randomized_binding_proof(&pair, &input, &base);
-			assert!(vrf::verify_delta::<SrFn512>(
-				public.as_ref(),
-				input.binding_input(),
-				&proof
-			));
+			assert!(vrf::verify_delta::<SrFn512>(public.as_ref(), input.binding_input(), &proof));
 			(proof.clone(), signature_from_library_proof(&proof).expect("native proof"))
 		};
 
@@ -690,11 +687,7 @@ mod tests {
 
 		for _ in 0..ATTEMPTS {
 			let proof = randomized_binding_proof(&pair, &input, &base);
-			assert!(vrf::verify_delta::<SrFn512>(
-				public.as_ref(),
-				input.binding_input(),
-				&proof
-			));
+			assert!(vrf::verify_delta::<SrFn512>(public.as_ref(), input.binding_input(), &proof));
 			let signature = signature_from_library_proof(&proof).expect("native proof");
 			let output = signature.output();
 			match &expected_output {
@@ -727,8 +720,8 @@ mod tests {
 		ordinary_as_vrf.pq_signature.copy_from_slice(ordinary.as_ref());
 		assert!(!VrfPublic::vrf_verify(&public, &sign_data, &ordinary_as_vrf));
 
-		let binding_as_ordinary = Signature::try_from(vrf_signature.pq_signature.as_slice())
-			.expect("fixed-size wrapper");
+		let binding_as_ordinary =
+			Signature::try_from(vrf_signature.pq_signature.as_slice()).expect("fixed-size wrapper");
 		assert!(!Pair::verify(&binding_as_ordinary, binding_digest, &public));
 	}
 

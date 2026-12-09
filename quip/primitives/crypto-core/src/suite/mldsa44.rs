@@ -74,8 +74,8 @@ impl<C: Config> PublicKey<C> {
 
 		let pq_bytes: [u8; ML_DSA_PK_LEN] =
 			bytes[CLASSICAL_PK_LEN..].try_into().expect("total length checked; qed");
-		if !C::classical_public_is_valid(&bytes[..CLASSICAL_PK_LEN])
-			|| ml_dsa_44::PublicKey::try_from_bytes(pq_bytes).is_err()
+		if !C::classical_public_is_valid(&bytes[..CLASSICAL_PK_LEN]) ||
+			ml_dsa_44::PublicKey::try_from_bytes(pq_bytes).is_err()
 		{
 			return Err(HybridSignatureError::InvalidPublicKey);
 		}
@@ -220,7 +220,8 @@ pub fn public<C: Config>(secret: &SecretKey<C>) -> PublicKey<C> {
 
 fn public_from_secret<C: Config>(secret: &[u8; HYBRID_SK_LEN]) -> Option<[u8; HYBRID_PK_LEN]> {
 	let classical = C::classical_public_from_secret(&secret[..CLASSICAL_SK_LEN])?;
-	let pq_secret = Zeroizing::new(<[u8; ML_DSA_SK_LEN]>::try_from(&secret[CLASSICAL_SK_LEN..]).ok()?);
+	let pq_secret =
+		Zeroizing::new(<[u8; ML_DSA_SK_LEN]>::try_from(&secret[CLASSICAL_SK_LEN..]).ok()?);
 	let pq_public = ml_dsa_44::PrivateKey::try_from_bytes(*pq_secret)
 		.ok()?
 		.get_public_key()

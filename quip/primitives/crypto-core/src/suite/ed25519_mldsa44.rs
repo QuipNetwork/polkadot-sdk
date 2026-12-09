@@ -6,8 +6,7 @@
 //! seed derives different H1 keys than the former in-tree fork engine.
 
 use ed25519_zebra::VerificationKey;
-use pqhybridsign::{classical::Ed25519, EdMl44};
-use pqhybridsign::{component::ClassicalScheme, suite::Suite};
+use pqhybridsign::{classical::Ed25519, component::ClassicalScheme, suite::Suite, EdMl44};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 

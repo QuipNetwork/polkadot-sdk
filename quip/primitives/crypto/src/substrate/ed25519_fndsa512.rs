@@ -10,16 +10,19 @@
 //! GRANDPA does not need VRF support, so this module is intentionally thin and
 //! reuses the generic wrapper core in [`crate::substrate::signature`].
 
-use sp_core::crypto::{CryptoTypeId, DeriveError, DeriveJunction};
-use sp_core::ed25519;
-use sp_core::Pair as _;
-
-use crate::MASTER_SEED_LEN;
-use crate::substrate::signature::{
-	Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
-	SubstrateSignatureScheme,
+use sp_core::{
+	crypto::{CryptoTypeId, DeriveError, DeriveJunction},
+	ed25519, Pair as _,
 };
-use crate::suite::ed25519_fndsa512::{Ed25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN};
+
+use crate::{
+	substrate::signature::{
+		Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
+		SubstrateSignatureScheme,
+	},
+	suite::ed25519_fndsa512::{Ed25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN},
+	MASTER_SEED_LEN,
+};
 
 /// Unique identifier for the H2 hybrid crypto scheme.
 pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h244");
@@ -58,8 +61,7 @@ pub type Pair = SignaturePair<SubstrateH2, HYBRID_PK_LEN, HYBRID_SIG_LEN>;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::suite::ed25519_fndsa512::Ed25519FnDsa512;
-	use crate::HybridSignatureScheme;
+	use crate::{suite::ed25519_fndsa512::Ed25519FnDsa512, HybridSignatureScheme};
 
 	mod app {
 		use crate::substrate::ed25519_fndsa512 as hybrid;

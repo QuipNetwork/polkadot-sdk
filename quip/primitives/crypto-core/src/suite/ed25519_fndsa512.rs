@@ -1,8 +1,7 @@
 //! H2: ed25519 + FN-DSA-512 hybrid signature scheme.
 
 use ed25519_zebra::VerificationKey;
-use pqhybridsign::{classical::Ed25519, EdFn512};
-use pqhybridsign::{component::ClassicalScheme, suite::DeltaSuite};
+use pqhybridsign::{classical::Ed25519, component::ClassicalScheme, suite::DeltaSuite, EdFn512};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroizing;
 

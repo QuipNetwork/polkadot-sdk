@@ -68,8 +68,8 @@ impl<C: Config> PublicKey<C> {
 				actual: bytes.len(),
 			});
 		}
-		if !C::classical_public_is_valid(&bytes[..CLASSICAL_PK_LEN])
-			|| VerifyingKey512::decode(&bytes[CLASSICAL_PK_LEN..]).is_none()
+		if !C::classical_public_is_valid(&bytes[..CLASSICAL_PK_LEN]) ||
+			VerifyingKey512::decode(&bytes[CLASSICAL_PK_LEN..]).is_none()
 		{
 			return Err(HybridSignatureError::InvalidPublicKey);
 		}

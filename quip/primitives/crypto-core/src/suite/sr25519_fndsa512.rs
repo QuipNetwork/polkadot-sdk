@@ -1,7 +1,6 @@
 //! H4: sr25519 + FN-DSA-512 hybrid signature scheme.
 
-use pqhybridsign::SrFn512;
-use pqhybridsign::suite::DeltaSuite;
+use pqhybridsign::{suite::DeltaSuite, SrFn512};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
