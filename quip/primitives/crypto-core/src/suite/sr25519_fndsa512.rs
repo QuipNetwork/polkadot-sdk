@@ -1,7 +1,6 @@
 //! H4: sr25519 + FN-DSA-512 hybrid signature scheme.
 
-use pqhybridsign::SrFn512;
-use pqhybridsign::suite::DeltaSuite;
+use pqhybridsign::{suite::DeltaSuite, SrFn512};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
@@ -35,7 +34,9 @@ impl Config for Sr25519FnDsa512 {
 	type LibrarySuite = SrFn512;
 
 	fn classical_public_is_valid(bytes: &[u8]) -> bool {
-		schnorrkel::PublicKey::from_bytes(bytes).is_ok()
+		// The library's admission rule, which refuses the identity point
+		// (QPA-02).
+		<pqhybridsign::classical::Sr25519 as pqhybridsign::component::ClassicalScheme>::public_key_is_valid(bytes)
 	}
 
 	fn classical_public_from_secret(bytes: &[u8]) -> Option<[u8; 32]> {
@@ -71,6 +72,19 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		fndsa512::from_seed_slice::<Self>(seed)
 	}
 
+	fn component_seeds_from_root(
+		root: &[u8; crate::MASTER_SEED_LEN],
+	) -> Result<(zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>)> {
+		fndsa512::component_seeds_from_root::<Self>(root)
+	}
+
+	fn from_component_seeds(
+		classical: &[u8; 32],
+		pq: &[u8; 32],
+	) -> Result<(Self::SecretKey, Self::PublicKey)> {
+		fndsa512::from_component_seeds::<Self>(classical, pq)
+	}
+
 	fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey> {
 		PublicKey::from_bytes(bytes)
 	}
@@ -92,7 +106,7 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		msg: &[u8],
 		ctx: &[u8],
 		rng: &mut impl CryptoRngCore,
-	) -> Self::Signature {
+	) -> core::result::Result<Self::Signature, crate::SigningError> {
 		fndsa512::sign::<Self>(secret, msg, ctx, rng)
 	}
 
@@ -101,7 +115,7 @@ impl HybridSignatureScheme for Sr25519FnDsa512 {
 		msg: &[u8],
 		ctx: &[u8],
 		nonce: &[u8],
-	) -> Self::Signature {
+	) -> core::result::Result<Self::Signature, crate::SigningError> {
 		fndsa512::sign_deterministic::<Self>(secret, msg, ctx, nonce)
 	}
 
@@ -123,7 +137,7 @@ mod tests {
 
 	#[derive(Deserialize)]
 	struct Vector {
-		master_seed_hex: String,
+		root_seed_hex: String,
 		ctx_hex: String,
 		msg_hex: String,
 		nonce_hex: String,
@@ -134,7 +148,8 @@ mod tests {
 	#[test]
 	fn roundtrip_and_tamper_rejection() {
 		let (secret, public) = Sr25519FnDsa512::generate(&mut OsRng);
-		let signature = Sr25519FnDsa512::sign(&secret, b"hello quip", b"h4", &mut OsRng);
+		let signature =
+			Sr25519FnDsa512::sign(&secret, b"hello quip", b"h4", &mut OsRng).expect("sign");
 		assert!(Sr25519FnDsa512::verify(&public, b"hello quip", b"h4", &signature));
 
 		let mut tampered = signature.to_bytes();
@@ -146,8 +161,10 @@ mod tests {
 	#[test]
 	fn deterministic_signing_is_reproducible() {
 		let (secret, _) = Sr25519FnDsa512::from_seed_slice(&[7u8; 32]).expect("seed");
-		let first = Sr25519FnDsa512::sign_deterministic(&secret, b"message", b"context", b"nonce");
-		let second = Sr25519FnDsa512::sign_deterministic(&secret, b"message", b"context", b"nonce");
+		let first = Sr25519FnDsa512::sign_deterministic(&secret, b"message", b"context", b"nonce")
+			.expect("sign");
+		let second = Sr25519FnDsa512::sign_deterministic(&secret, b"message", b"context", b"nonce")
+			.expect("sign");
 		assert_eq!(first.as_ref(), second.as_ref());
 	}
 
@@ -162,12 +179,13 @@ mod tests {
 	fn matches_pqhybridsign_h4_golden_vector() {
 		let vector: Vector = serde_json::from_str(include_str!("../../tests/vectors/h4.json"))
 			.expect("valid H4 vector");
-		let seed = hex::decode(vector.master_seed_hex).expect("hex seed");
+		let seed = hex::decode(vector.root_seed_hex).expect("hex seed");
 		let ctx = hex::decode(vector.ctx_hex).expect("hex context");
 		let msg = hex::decode(vector.msg_hex).expect("hex message");
 		let nonce = hex::decode(vector.nonce_hex).expect("hex nonce");
 		let (secret, public) = Sr25519FnDsa512::from_seed_slice(&seed).expect("keygen");
-		let signature = Sr25519FnDsa512::sign_deterministic(&secret, &msg, &ctx, &nonce);
+		let signature =
+			Sr25519FnDsa512::sign_deterministic(&secret, &msg, &ctx, &nonce).expect("sign");
 
 		assert_eq!(hex::encode(public.as_ref()), vector.public_key_hex);
 		assert_eq!(hex::encode(signature.wire_bytes()), vector.signature_hex);
