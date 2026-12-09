@@ -580,6 +580,22 @@ mod tests {
 	}
 
 	#[test]
+	fn app_crypto_pair_parses_secret_uris_like_the_hybrid_pair() {
+		for uri in [
+			"//Alice",
+			"//Alice//stash",
+			"0x0707070707070707070707070707070707070707070707070707070707070707//1",
+		] {
+			let app = app::Pair::from_string(uri, None).expect("the hybrid pair accepts the URI");
+			let hybrid = Pair::from_string(uri, None).expect("the URI is valid");
+			let (app_public, hybrid_public) = (app.public(), hybrid.public());
+			let app_bytes: &[u8] = app_public.as_ref();
+			let hybrid_bytes: &[u8] = hybrid_public.as_ref();
+			assert_eq!(app_bytes, hybrid_bytes);
+		}
+	}
+
+	#[test]
 	fn hard_suri_derivation_is_supported() {
 		let pair = Pair::from_string("//Alice", None).unwrap();
 		let pair_again = Pair::from_string("//Alice", None).unwrap();
