@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 quip-crypto-primitives-core = { workspace = true, default-features = false }
-pqhybridsign = { version = "=0.1.0", default-features = false, features = ["vrf"] }
+pqhybridsign = { version = "=0.1.0", default-features = false, features = ["vrf", "quip-hd"] }
 codec = { workspace = true, default-features = false }
 scale-info = { workspace = true, default-features = false }
 sp-core = { workspace = true, default-features = false }
@@ -40,5 +40,7 @@ std = [
 full_crypto = ["sp-core/full_crypto"]
 
 [dev-dependencies]
+serde_json = { workspace = true, default-features = true }
+curve25519-dalek = { workspace = true }
 rand_core = { workspace = true, features = ["getrandom"] }
 sp-consensus-babe = { workspace = true, default-features = false, features = ["std"] }
