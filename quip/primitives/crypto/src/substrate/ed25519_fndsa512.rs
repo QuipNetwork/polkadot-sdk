@@ -31,7 +31,6 @@ impl SubstrateSignatureScheme for SubstrateH2 {
 	type Suite = Ed25519FnDsa512;
 	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
 
-	#[cfg(feature = "std")]
 	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
 		pqhybridsign::mnemonic::HybridSuite::EdFn512;
 }
