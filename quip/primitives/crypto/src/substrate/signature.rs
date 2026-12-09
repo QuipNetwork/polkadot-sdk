@@ -11,8 +11,7 @@
 //!
 //! BABE-specific VRF types and helpers stay in the concrete H3 wrapper.
 
-#[cfg(feature = "std")]
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::{fmt, marker::PhantomData};
 
@@ -49,7 +48,6 @@ pub trait SubstrateSignatureScheme {
 
 	/// The suite whose QUIP HD level and classical scheme a recovery phrase
 	/// uses.
-	#[cfg(feature = "std")]
 	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite;
 }
 
@@ -88,7 +86,6 @@ impl AsMut<[u8]> for ComponentSeeds {
 /// `//1` with the post-quantum leaf at index 1. Any other path, such as
 /// `//Alice` or `//polkadot//0`, is the low 31 bits of the little-endian
 /// `blake2_256` of its junction chain codes.
-#[cfg(feature = "std")]
 fn quip_hd_index(paths: &[&str]) -> u32 {
 	const HARDENED: u32 = 1 << 31;
 	match paths {
@@ -104,7 +101,6 @@ fn quip_hd_index(paths: &[&str]) -> u32 {
 	}
 }
 
-#[cfg(feature = "std")]
 fn hashed_index(paths: &[&str]) -> u32 {
 	let mut codes = Vec::with_capacity(paths.len() * 32);
 	for path in paths {
@@ -119,7 +115,6 @@ fn hashed_index(paths: &[&str]) -> u32 {
 /// `subkey` and polkadot.js derive it. The post-quantum seed is the QUIP HD
 /// leaf at account 0 and [`quip_hd_index`]. `password` is both the Substrate
 /// password and the BIP-39 passphrase.
-#[cfg(feature = "std")]
 fn phrase_component_seeds<W: SubstrateSignatureScheme>(
 	phrase: &str,
 	password: &str,
@@ -727,7 +722,6 @@ where
 	/// The key for an English BIP-39 phrase: the classical half as the
 	/// Substrate account of the bare phrase, and the post-quantum half as
 	/// QUIP HD account 0, index 0.
-	#[cfg(feature = "std")]
 	fn from_phrase(
 		phrase: &str,
 		password: Option<&str>,
@@ -745,7 +739,6 @@ where
 	/// - `0x` and 64 hex digits is a root seed, and its hard junctions apply pqhybridsign's HKDF
 	///   junction.
 	/// - `0x` and 128 hex digits is the two component seeds, with no junctions.
-	#[cfg(feature = "std")]
 	fn from_string_with_seed(
 		s: &str,
 		password_override: Option<&str>,

@@ -58,7 +58,6 @@ impl SubstrateSignatureScheme for SubstrateH4 {
 	type Suite = Sr25519FnDsa512;
 	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
 
-	#[cfg(feature = "std")]
 	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
 		pqhybridsign::mnemonic::HybridSuite::SrFn512;
 }
