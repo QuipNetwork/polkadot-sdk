@@ -1879,6 +1879,19 @@ impl<T: Config> Pallet<T> {
 						)));
 					};
 
+					// The call's declared weight is all that bounds this dispatch: refuse
+					// one heavier than an Ethereum extrinsic may be before running it,
+					// as a `Revive::call` with a huge `weight_limit` would otherwise run
+					// unbounded on the node serving the dry run (QUI-2541).
+					let call_weight = dispatch_call.get_dispatch_info().total_weight();
+					let max_weight = Self::evm_max_extrinsic_weight();
+					if call_weight.any_gt(max_weight) {
+						return Err(EthTransactError::Message(format!(
+							"pallet-call weight {call_weight:?} exceeds the maximum extrinsic \
+							 weight {max_weight:?}"
+						)));
+					}
+
 					if let Err(result) =
 						dispatch_call.clone().dispatch(RawOrigin::Signed(origin).into())
 					{
@@ -2824,7 +2837,11 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						dest,
 						$crate::Pallet::<Self>::convert_native_to_evm(value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: weight_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: weight_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						input_data,
@@ -2850,7 +2867,11 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						<Self as $crate::frame_system::Config>::RuntimeOrigin::signed(origin),
 						$crate::Pallet::<Self>::convert_native_to_evm(value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: weight_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: weight_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						code,
