@@ -15,7 +15,7 @@ signatures and VRFs that the original fixes for QPA-05 and QPA-06 added.
 |---|---|
 | Remediation base | `a15450c`, the head of `aeon-audit-October2026-remediation` |
 | Remediation branch | `certik-audit-October2026-remediation` |
-| Remediation merges | `752b2c1`, `9c04ef2` and `2d832ce`, which merge `certik/audit/fixes-sdk-port` up to head `ca0eba5` |
+| Remediation merges | `752b2c1`, `9c04ef2`, `2d832ce` and `bc10c67`, which merge `certik/audit/fixes-sdk-port` up to head `8334e32` |
 | Original fixes | `audit/certik/01-weak-ed25519-pubkeys` to `audit/certik/12-verifier-msg-length-disagreement` |
 | Library pin | `pqhybridsign` `85ba585` (0.2.0) |
 
@@ -58,7 +58,7 @@ Commit `9951465` moves the pin and changes key handling in the SDK:
   The SDK refuses soft junctions.
 - The commit regenerates the H1 to H4 test vectors for the 0.2.0 transcript.
 
-Two later commits finish the port:
+Three later commits finish the port:
 
 - `6f471ae` builds the remaining BABE and GRANDPA test authorities from a
   32-byte root seed, because a hybrid pair no longer takes a 32-byte seed as
@@ -68,6 +68,11 @@ Two later commits finish the port:
   such as a GRANDPA key read `//Alice` with the classical path rules and
   failed with `InvalidPath`. A test checks that the app pair and the hybrid
   pair give the same public key for the same secret URI.
+- `8334e32` builds the phrase and secret URI path of the hybrid pair without
+  `std`. Before this change, a wasm runtime that built a genesis preset from
+  `//Alice` used the trait default, which failed with `InvalidPath`. The
+  `pqhybridsign` `mnemonic` feature needs `alloc` and not `std`, so every build now
+  enables it.
 
 Commit `6181f2d` reformats the quip crypto files and
 `substrate/client/keystore/src/local.rs` with the workspace `rustfmt` settings.
@@ -78,6 +83,8 @@ It changes no code.
 - `cargo test -p quip-crypto-primitives-core -p quip-crypto-primitives`
   passes.
 - `cargo test -p sp-application-crypto` passes.
+- The `quip-validator` node builds against `8334e32`, and
+  `build-spec --chain dev` builds the development genesis in the wasm runtime.
 - `cargo clippy --all-targets` on the two quip crates, `sc-keystore`, and
   `pallet-babe` gives no warning in the changed code.
 - `cargo check --tests` passes on `pallet-babe`, `sp-consensus-babe`,
@@ -86,5 +93,5 @@ It changes no code.
 ## Open work before a release
 
 1. Merge the `quip-validator` CertiK remediation, which pins this fork at
-   `ca0eba5` and ports the genesis presets and signers to the 64-byte seeds.
+   `8334e32` and ports the genesis presets and signers to the 64-byte seeds.
 2. Tag or release `pqhybridsign` 0.2.0, and replace the git revision pin.
