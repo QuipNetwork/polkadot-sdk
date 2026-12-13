@@ -3735,7 +3735,7 @@ mod benchmarks {
 	// i: size of the input data
 	#[benchmark(pov_mode = Measured)]
 	fn seal_call_precompile(d: Linear<0, 1>, i: Linear<0, { limits::CALLDATA_BYTES - 100 }>) {
-		use alloy_core::sol_types::SolInterface;
+		use alloy_core::sol_types::SolCall;
 		use precompiles::{BenchmarkNoInfo, BenchmarkWithInfo, BuiltinPrecompile, IBenchmarking};
 
 		let callee_bytes = if d == 1 {
@@ -3753,10 +3753,17 @@ mod benchmarks {
 		let value_bytes = Into::<U256>::into(value).encode();
 		let value_len = value_bytes.len() as u32;
 
-		let input_bytes = IBenchmarking::IBenchmarkingCalls::bench(IBenchmarking::benchCall {
-			input: vec![42_u8; i as usize].into(),
-		})
-		.abi_encode();
+		let elements = i / 32;
+		let word = |value: u32| U256::from(value).to_big_endian();
+		let input_bytes = [
+			&IBenchmarking::benchCall::SELECTOR[..],
+			&word(32),
+			&word(elements),
+			&word(elements * 32).repeat(elements as usize),
+			&word(1),
+			&[42_u8],
+		]
+		.concat();
 		let input_len = input_bytes.len() as u32;
 
 		let mut setup = CallSetup::<T>::default();

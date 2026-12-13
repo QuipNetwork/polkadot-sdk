@@ -25,7 +25,7 @@ use core::{marker::PhantomData, num::NonZero};
 
 sol! {
 	interface IBenchmarking {
-		function bench(bytes calldata input) external;
+		function bench(bytes[] calldata input) external;
 	}
 }
 

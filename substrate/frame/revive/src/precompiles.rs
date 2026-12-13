@@ -48,7 +48,7 @@ use crate::{
 	primitives::ExecReturnValue,
 };
 use alloc::vec::Vec;
-use alloy::sol_types::{Panic, PanicKind, Revert, SolError, SolInterface};
+use alloy::sol_types::{Panic, PanicKind, Revert, SolError, SolInterface, abi::AbiDecoderConfig};
 use core::num::NonZero;
 use pallet_revive_uapi::ReturnFlags;
 use sp_runtime::DispatchError;
@@ -395,8 +395,7 @@ impl<P: BuiltinPrecompile> PrimitivePrecompile for P {
 		env: &mut impl BuiltinPrecompileExt<T = Self::T>,
 	) -> Result<Vec<u8>, Error> {
 		log::trace!(target: crate::LOG_TARGET, "pre-compile call at {:?} with {:x?}", address, input);
-		let call = <Self as BuiltinPrecompile>::Interface::abi_decode_validate(&input)
-			.map_err(|_| Error::Panic(PanicKind::ResourceError))?;
+		let call = decode_input::<<Self as BuiltinPrecompile>::Interface>(&input)?;
 		let res = <Self as BuiltinPrecompile>::call(address, &call, env);
 		log::trace!(target: crate::LOG_TARGET, "pre-compile call at {:?} result: {:x?}", address, res);
 		res
@@ -408,12 +407,17 @@ impl<P: BuiltinPrecompile> PrimitivePrecompile for P {
 		env: &mut (impl ExtWithInfo<T = Self::T> + BuiltinPrecompileExt),
 	) -> Result<Vec<u8>, Error> {
 		log::trace!(target: crate::LOG_TARGET, "pre-compile call_with_info at {:?} with {:x?}", address, input);
-		let call = <Self as BuiltinPrecompile>::Interface::abi_decode_validate(&input)
-			.map_err(|_| Error::Panic(PanicKind::ResourceError))?;
+		let call = decode_input::<<Self as BuiltinPrecompile>::Interface>(&input)?;
 		let res = <Self as BuiltinPrecompile>::call_with_info(address, &call, env);
 		log::trace!(target: crate::LOG_TARGET, "pre-compile call_with_info at {:?} result: {:x?}", address, res);
 		res
 	}
+}
+
+/// Decode the ABI encoded `input` of a pre-compile call.
+fn decode_input<I: SolInterface>(input: &[u8]) -> Result<I, Error> {
+	let config = AbiDecoderConfig::new().validate(true).memory_limit(input.len());
+	I::abi_decode_with_config(input, config).map_err(|_| Error::Panic(PanicKind::ResourceError))
 }
 
 /// The collision check is verified by a trybuild test in `ui-tests/src/ui/precompiles_ui.rs`.
