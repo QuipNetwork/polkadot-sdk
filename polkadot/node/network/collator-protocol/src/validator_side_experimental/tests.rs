@@ -3108,7 +3108,7 @@ async fn test_blocked_from_seconding_by_parent(#[case] valid_parent: bool) {
 	let third_peer = peer_id(3);
 	state.handle_peer_connected(&mut sender, third_peer, CollationVersion::V2).await;
 	state.handle_declare(&mut sender, third_peer, para_id).await;
-	let (_, pending_adv_1) = dummy_candidate(
+	let (pending_ccr_1, pending_adv_1) = dummy_candidate(
 		active_leaf,
 		para_id,
 		third_peer,
@@ -3116,7 +3116,7 @@ async fn test_blocked_from_seconding_by_parent(#[case] valid_parent: bool) {
 		leaf_info.session_index,
 		Hash::from_low_u64_be(0),
 	);
-	let (_, pending_adv_2) = dummy_candidate(
+	let (pending_ccr_2, pending_adv_2) = dummy_candidate(
 		active_leaf,
 		para_id,
 		third_peer,
@@ -3195,6 +3195,31 @@ async fn test_blocked_from_seconding_by_parent(#[case] valid_parent: bool) {
 		test_state
 			.assert_collation_requests([pending_adv_1, pending_adv_2].into())
 			.await;
+
+		// The second collation is dropped.
+		for (ccr, adv) in [(pending_ccr_1, pending_adv_1), (pending_ccr_2, pending_adv_2)] {
+			let res = Ok(CollationFetchingResponse::Collation(ccr.to_plain(), dummy_pov()));
+			futures::join!(
+				state.handle_fetched_collation(&mut sender, (adv, res)),
+				test_state.assert_pvd_request(adv, None, adv.scheduling_parent)
+			);
+		}
+		assert!(db.witnessed_slash().is_none());
+
+		let (_, pending_adv_3) = dummy_candidate(
+			active_leaf,
+			para_id,
+			second_peer,
+			leaf_info.assigned_core,
+			leaf_info.session_index,
+			Hash::from_low_u64_be(2),
+		);
+		test_state.handle_advertisement(&mut state, pending_adv_3).await;
+		state
+			.try_launch_new_fetch_requests(&mut sender, &test_state.pp_known_output_heads)
+			.await;
+		test_state.assert_collation_requests([pending_adv_3].into()).await;
+		test_state.assert_no_messages().await;
 	}
 }
 
@@ -3318,6 +3343,99 @@ async fn test_outdated_blocked_collations_are_pruned() {
 	let statement = make_seconded_statement(&test_state.keystore, ccr);
 	state.handle_seconded_collation(&mut sender, statement, parent).await;
 
+	test_state.assert_no_messages().await;
+}
+
+#[tokio::test]
+async fn test_collation_is_dropped_if_another_one_is_blocked() {
+	let mut test_state = TestState::default();
+	let active_leaf = get_hash(10);
+	let leaf_info = test_state.rp_info.get(&active_leaf).unwrap().clone();
+	let para_id = ParaId::from(100);
+
+	let db = MockDb::default();
+	let mut state = make_state(db.clone(), &mut test_state, active_leaf).await;
+	let mut sender = test_state.sender.clone();
+
+	let first_peer = peer_id(1);
+	let second_peer = peer_id(2);
+	state.handle_peer_connected(&mut sender, first_peer, CollationVersion::V2).await;
+	state
+		.handle_peer_connected(&mut sender, second_peer, CollationVersion::V2)
+		.await;
+	state.handle_declare(&mut sender, first_peer, para_id).await;
+	state.handle_declare(&mut sender, second_peer, para_id).await;
+
+	let candidate = |peer, pvd_hash| {
+		dummy_candidate(
+			active_leaf,
+			para_id,
+			peer,
+			leaf_info.assigned_core,
+			leaf_info.session_index,
+			pvd_hash,
+		)
+	};
+	let (blocked_ccr, blocked_adv) = candidate(first_peer, dummy_pvd().hash());
+	let (dropped_ccr, dropped_adv) = candidate(first_peer, Hash::from_low_u64_be(1));
+
+	test_state.handle_advertisement(&mut state, blocked_adv).await;
+	test_state.handle_advertisement(&mut state, dropped_adv).await;
+	state
+		.try_launch_new_fetch_requests(&mut sender, &test_state.pp_known_output_heads)
+		.await;
+	test_state.assert_collation_requests([blocked_adv, dropped_adv].into()).await;
+
+	// Both are served without the parent head and their parent is not known.
+	for (ccr, adv) in [(&blocked_ccr, blocked_adv), (&dropped_ccr, dropped_adv)] {
+		let res = Ok(CollationFetchingResponse::Collation(ccr.to_plain(), dummy_pov()));
+		futures::join!(
+			state.handle_fetched_collation(&mut sender, (adv, res)),
+			test_state.assert_pvd_request(adv, None, active_leaf)
+		);
+	}
+	assert!(db.witnessed_slash().is_none());
+	test_state.assert_no_messages().await;
+
+	// Only the first one is seconded after the parent.
+	let parent_ccr = CommittedCandidateReceipt {
+		descriptor: make_valid_candidate_descriptor_v2(
+			para_id,
+			active_leaf,
+			leaf_info.assigned_core,
+			leaf_info.session_index,
+			Hash::zero(),
+			dummy_pov().hash(),
+			Hash::zero(),
+			dummy_pvd().parent_head.hash(),
+			Hash::zero(),
+		),
+		commitments: dummy_candidate_commitments(dummy_pvd().parent_head),
+	};
+	let statement = make_seconded_statement(&test_state.keystore, parent_ccr);
+	futures::join!(
+		state.handle_seconded_collation(&mut sender, statement, active_leaf),
+		test_state.assert_pvd_request(blocked_adv, Some(dummy_pvd()), active_leaf)
+	);
+	test_state
+		.assert_seconding_kickoff(blocked_ccr.to_plain(), dummy_pvd(), dummy_pov(), active_leaf)
+		.await;
+	test_state.assert_no_messages().await;
+
+	// Only the claim of the dropped one is free.
+	let (_, first_adv) = candidate(second_peer, Hash::from_low_u64_be(2));
+	let (_, second_adv) = candidate(second_peer, Hash::from_low_u64_be(3));
+	test_state.handle_advertisement(&mut state, first_adv).await;
+	test_state.handle_advertisement(&mut state, second_adv).await;
+	state
+		.try_launch_new_fetch_requests(&mut sender, &test_state.pp_known_output_heads)
+		.await;
+	assert_matches!(
+		test_state.timeout_recv().await,
+		AllMessages::NetworkBridgeTx(NetworkBridgeTxMessage::SendRequests(reqs, _)) => {
+			assert_eq!(reqs.len(), 1);
+		}
+	);
 	test_state.assert_no_messages().await;
 }
 

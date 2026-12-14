@@ -132,7 +132,7 @@ pub struct CollationManager {
 	// prospective-parachains. Mapped from the para_id and parent_head_hash to the fetched
 	// collation data. Only needed for async backing. For elastic scaling, the fetched collation
 	// must contain the full parent head data.
-	blocked_from_seconding: HashMap<BlockedCollationId, Vec<FetchedCollation>>,
+	blocked_from_seconding: HashMap<BlockedCollationId, FetchedCollation>,
 
 	// Information kept per scheduling parent.
 	per_scheduling_parent: HashMap<Hash, PerSchedulingParent>,
@@ -273,9 +273,8 @@ impl CollationManager {
 			.collect();
 
 		// Remove blocked seconding requests whose scheduling parent is no longer tracked.
-		self.blocked_from_seconding.retain(|_, collations| {
-			collations.retain(|c| self.per_scheduling_parent.contains_key(&c.scheduling_parent()));
-			!collations.is_empty()
+		self.blocked_from_seconding.retain(|_, collation| {
+			self.per_scheduling_parent.contains_key(&collation.scheduling_parent())
 		});
 
 		for leaf in added.iter() {
@@ -860,8 +859,8 @@ impl CollationManager {
 		});
 
 		if let Some(output_head_hash) = maybe_output_head_hash {
-			// Remove any collations that were blocked on this parent.
-			self.remove_blocked_collations(BlockedCollationId {
+			// Remove the collation that was blocked on this parent.
+			self.remove_blocked_collation(BlockedCollationId {
 				para_id,
 				parent_head_data_hash: output_head_hash,
 			});
@@ -880,49 +879,44 @@ impl CollationManager {
 		para_id: &ParaId,
 		candidate_hash: &CandidateHash,
 		output_head_hash: Hash,
-	) -> (Option<PeerId>, Vec<CanSecond>) {
+	) -> (Option<PeerId>, Option<CanSecond>) {
 		let peer_id = self
 			.per_scheduling_parent
 			.get(scheduling_parent)
 			.and_then(|per_sp| per_sp.fetched_collations.get(candidate_hash))
 			.map(|info| info.peer_id);
 
-		let Some(unblocked) = self.blocked_from_seconding.remove(&BlockedCollationId {
+		let Some(fetched_collation) = self.blocked_from_seconding.remove(&BlockedCollationId {
 			para_id: *para_id,
 			parent_head_data_hash: output_head_hash,
 		}) else {
-			return (peer_id, vec![]);
+			return (peer_id, None);
 		};
 
-		let mut unblocked_can_second = Vec::with_capacity(unblocked.len());
-		for fetched_collation in unblocked {
-			let reject_info = SecondingRejectionInfo {
-				scheduling_parent: fetched_collation.scheduling_parent(),
-				peer_id: fetched_collation.peer_id,
-				para_id: fetched_collation.candidate_receipt.descriptor.para_id(),
-				maybe_output_head_hash: Some(
-					fetched_collation.candidate_receipt.descriptor.para_head(),
-				),
-				maybe_candidate_hash: Some(fetched_collation.candidate_receipt.hash()),
-			};
-			let Some(per_sp) =
-				self.per_scheduling_parent.get(&fetched_collation.scheduling_parent())
-			else {
-				continue;
-			};
-			let can_second = self
-				.can_begin_seconding(
-					sender,
-					per_sp.session_index,
-					fetched_collation,
-					false,
-					reject_info,
-				)
-				.await;
-			unblocked_can_second.push(can_second)
-		}
+		let reject_info = SecondingRejectionInfo {
+			scheduling_parent: fetched_collation.scheduling_parent(),
+			peer_id: fetched_collation.peer_id,
+			para_id: fetched_collation.candidate_receipt.descriptor.para_id(),
+			maybe_output_head_hash: Some(
+				fetched_collation.candidate_receipt.descriptor.para_head(),
+			),
+			maybe_candidate_hash: Some(fetched_collation.candidate_receipt.hash()),
+		};
+		let Some(per_sp) = self.per_scheduling_parent.get(&fetched_collation.scheduling_parent())
+		else {
+			return (peer_id, None);
+		};
+		let can_second = self
+			.can_begin_seconding(
+				sender,
+				per_sp.session_index,
+				fetched_collation,
+				false,
+				reject_info,
+			)
+			.await;
 
-		(peer_id, unblocked_can_second)
+		(peer_id, Some(can_second))
 	}
 
 	// Returns max delay for unknown collators and zero delay if the collator has provided at least
@@ -1286,6 +1280,21 @@ impl CollationManager {
 				CanSecond::Yes(fetched_collation.candidate_receipt, fetched_collation.pov, pvd)
 			},
 			Err(SecondingError::BlockedOnParent(parent)) => {
+				if queue_blocked_collations &&
+					self.blocked_from_seconding.keys().any(|id| id.para_id == para_id)
+				{
+					gum::debug!(
+						target: LOG_TARGET,
+						?candidate_hash,
+						?scheduling_parent,
+						?para_id,
+						"Para already has a collation blocked from seconding, dropping collation \
+						 with parent head data hash {}",
+						parent,
+					);
+					return CanSecond::No(None, reject_info);
+				}
+
 				gum::debug!(
 					target: LOG_TARGET,
 					?candidate_hash,
@@ -1297,10 +1306,10 @@ impl CollationManager {
 				);
 
 				if queue_blocked_collations {
-					self.blocked_from_seconding
-						.entry(BlockedCollationId { para_id, parent_head_data_hash: parent })
-						.or_default()
-						.push(fetched_collation);
+					self.blocked_from_seconding.insert(
+						BlockedCollationId { para_id, parent_head_data_hash: parent },
+						fetched_collation,
+					);
 				}
 
 				CanSecond::BlockedOnParent(parent, reject_info)
@@ -1321,24 +1330,22 @@ impl CollationManager {
 		}
 	}
 
-	fn remove_blocked_collations(&mut self, id: BlockedCollationId) {
-		let Some(blocked) = self.blocked_from_seconding.remove(&id) else { return };
+	fn remove_blocked_collation(&mut self, id: BlockedCollationId) {
+		let Some(collation) = self.blocked_from_seconding.remove(&id) else { return };
 		self.mark_replan();
 
-		for collation in blocked {
-			let candidate_hash = collation.candidate_receipt.hash();
-			let scheduling_parent = collation.scheduling_parent();
-			gum::debug!(
-				target: LOG_TARGET,
-				?scheduling_parent,
-				?candidate_hash,
-				para_id = ?id.para_id,
-				parent_head_hash = ?id.parent_head_data_hash,
-				"Dropping blocked collation because its parent was released",
-			);
-			if let Some(per_sp) = self.per_scheduling_parent.get_mut(&scheduling_parent) {
-				per_sp.fetched_collations.remove(&candidate_hash);
-			}
+		let candidate_hash = collation.candidate_receipt.hash();
+		let scheduling_parent = collation.scheduling_parent();
+		gum::debug!(
+			target: LOG_TARGET,
+			?scheduling_parent,
+			?candidate_hash,
+			para_id = ?id.para_id,
+			parent_head_hash = ?id.parent_head_data_hash,
+			"Dropping blocked collation because its parent was released",
+		);
+		if let Some(per_sp) = self.per_scheduling_parent.get_mut(&scheduling_parent) {
+			per_sp.fetched_collations.remove(&candidate_hash);
 		}
 	}
 
@@ -1940,6 +1947,8 @@ mod tests {
 	use crate::validator_side_experimental::common::MAX_SCORE;
 
 	use super::*;
+	use polkadot_node_primitives::BlockData;
+	use polkadot_primitives_test_helpers::dummy_candidate_receipt_v2;
 	use std::sync::Arc;
 
 	#[test]
@@ -2824,11 +2833,18 @@ mod tests {
 		manager.release_slot(&sp, para_id, Some(&candidate_hash), None);
 		assert!(manager.take_replan());
 
-		//(blocked children, no fetched entry) must also re-arm.
+		//(blocked child, no fetched entry) must also re-arm.
 		let parent_head = Hash::repeat_byte(4);
-		manager
-			.blocked_from_seconding
-			.insert(BlockedCollationId { para_id, parent_head_data_hash: parent_head }, vec![]);
+		manager.blocked_from_seconding.insert(
+			BlockedCollationId { para_id, parent_head_data_hash: parent_head },
+			FetchedCollation::new(
+				dummy_candidate_receipt_v2(sp),
+				PoV { block_data: BlockData(vec![]) },
+				None,
+				Some(parent_head),
+				PeerId::random(),
+			),
+		);
 		manager.release_slot(&sp, para_id, None, Some(parent_head));
 		assert!(manager.take_replan());
 
