@@ -405,6 +405,42 @@ pub struct AdmittedBatch {
 	pub done: bool,
 }
 
+/// The first bytes of a statement hash, which a peer announces in place of the whole hash.
+pub type ShortHash = [u8; 12];
+
+/// The short form of `hash`.
+pub fn short_hash(hash: &Hash) -> ShortHash {
+	let mut short = ShortHash::default();
+	short.copy_from_slice(&hash[..size_of::<ShortHash>()]);
+	short
+}
+
+/// A position in a walk of [`StatementStore::hashes_by_topic`]. Only the store that returned it
+/// reads the bytes. The default is the start of a walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashWalkCursor(Vec<u8>);
+
+impl HashWalkCursor {
+	/// A position in the encoding of the store that creates it.
+	pub fn new(position: Vec<u8>) -> Self {
+		Self(position)
+	}
+
+	/// The position as the store encoded it.
+	pub fn as_bytes(&self) -> &[u8] {
+		&self.0
+	}
+}
+
+/// A batch of hashes from [`StatementStore::hashes_by_topic`].
+#[derive(Debug)]
+pub struct HashesBatch {
+	/// The hashes in walk order, each at most once.
+	pub hashes: Vec<Hash>,
+	/// The position to resume from, `None` once the walk has reached its end.
+	pub next: Option<HashWalkCursor>,
+}
+
 /// Statement store API.
 pub trait StatementStore: Send + Sync {
 	/// Return all statements.
@@ -481,6 +517,28 @@ pub trait StatementStore: Send + Sync {
 		scan_limit: usize,
 		filter: &mut dyn FnMut(&Hash, &[u8], &Statement) -> FilterDecision,
 	) -> Result<AdmittedBatch>;
+
+	/// Walk the statements by topic from `from`, collecting the hashes under every topic that
+	/// `wanted` accepts.
+	///
+	/// `wanted` is asked once for each run of rows that share a topic, and the walk jumps over
+	/// the rows of a topic it declines. A call visits at most `scan_limit` rows, a jump counting
+	/// as one, so its cost stays bounded. `scan_limit` must be positive.
+	///
+	/// A statement under several wanted topics appears once in a batch, but may appear again in a
+	/// later one. The walk follows no snapshot: it may return a statement admitted after the walk
+	/// began and a statement removed since.
+	fn hashes_by_topic(
+		&self,
+		from: &HashWalkCursor,
+		scan_limit: usize,
+		wanted: &mut dyn FnMut(&Topic) -> bool,
+	) -> Result<HashesBatch>;
+
+	/// For each short hash, whether the store holds a statement with it, or has removed one and
+	/// still refuses it. A peer has no reason to send such a statement. Answers from memory,
+	/// without a database read.
+	fn known_short_hashes(&self, short_hashes: &[ShortHash]) -> Vec<bool>;
 
 	/// Return the data of all known statements which include all topics and have no `DecryptionKey`
 	/// field.

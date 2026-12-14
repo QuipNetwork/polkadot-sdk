@@ -175,7 +175,8 @@ use sp_runtime::{
 	BoundedVec,
 };
 use sp_statement_store::{
-	AdmittedBatch, FilterDecision, Hash, Statement, StatementSource, StatementStore, SubmitResult,
+	AdmittedBatch, FilterDecision, Hash, ShortHash, Statement, StatementSource, StatementStore,
+	SubmitResult,
 };
 use std::{
 	collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
@@ -198,9 +199,6 @@ mod test_helpers;
 pub type Statements = Vec<Statement>;
 
 type StatementBatch = BoundedVec<Statement, ConstU32<{ MAX_STATEMENTS_PER_NOTIFICATION as u32 }>>;
-
-/// The first bytes of a statement hash.
-type ShortHash = [u8; 12];
 
 type AnnouncedHashes = BoundedVec<ShortHash, ConstU32<{ MAX_ANNOUNCED_HASHES as u32 }>>;
 
@@ -3353,7 +3351,7 @@ mod tests {
 	use super::*;
 	use crate::test_helpers::{filter_over, topic, topology_config};
 	use governor::clock::FakeRelativeClock;
-	use sp_statement_store::Topic;
+	use sp_statement_store::{HashWalkCursor, HashesBatch, Topic};
 	use std::{
 		sync::{
 			atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -3978,6 +3976,49 @@ mod tests {
 
 		fn remove_by(&self, _who: [u8; 32]) -> sp_statement_store::Result<()> {
 			unimplemented!()
+		}
+
+		fn hashes_by_topic(
+			&self,
+			from: &sp_statement_store::HashWalkCursor,
+			scan_limit: usize,
+			wanted: &mut dyn FnMut(&Topic) -> bool,
+		) -> sp_statement_store::Result<sp_statement_store::HashesBatch> {
+			let mut rows: Vec<Vec<u8>> = self
+				.statements
+				.lock()
+				.unwrap()
+				.iter()
+				.flat_map(|(hash, statement)| {
+					statement.topics().iter().map(move |topic| [&topic.0[..], &hash[..]].concat())
+				})
+				.filter(|row| row.as_slice() >= from.as_bytes())
+				.collect();
+			rows.sort_unstable();
+			let mut hashes = Vec::new();
+			let mut verdict = None;
+			for (scanned, row) in rows.into_iter().enumerate() {
+				if scanned == scan_limit {
+					return Ok(HashesBatch { hashes, next: Some(HashWalkCursor::new(row)) });
+				}
+				let topic = Topic(row[..32].try_into().unwrap());
+				let hash: Hash = row[32..].try_into().unwrap();
+				if verdict.map(|(asked, _)| asked) != Some(topic) {
+					verdict = Some((topic, wanted(&topic)));
+				}
+				if verdict.is_some_and(|(_, wanted)| wanted) && !hashes.contains(&hash) {
+					hashes.push(hash);
+				}
+			}
+			Ok(HashesBatch { hashes, next: None })
+		}
+
+		fn known_short_hashes(&self, short_hashes: &[ShortHash]) -> Vec<bool> {
+			let statements = self.statements.lock().unwrap();
+			short_hashes
+				.iter()
+				.map(|short| statements.keys().any(|hash| hash.starts_with(short)))
+				.collect()
 		}
 	}
 

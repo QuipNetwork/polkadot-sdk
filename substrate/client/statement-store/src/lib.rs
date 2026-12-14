@@ -72,9 +72,10 @@ use sp_core::{crypto::UncheckedFrom, hexdisplay::HexDisplay, traits::SpawnNamed,
 use sp_runtime::traits::Block as BlockT;
 use sp_statement_store::{
 	runtime_api::{StatementSource, StatementStoreExt},
-	AccountId, AdmittedBatch, BlockHash, Channel, DecryptionKey, FilterDecision, Hash,
-	InvalidReason, OptimizedTopicFilter, RejectionReason, Result, SignatureVerificationResult,
-	Statement, StatementAllowance, StatementEvent, SubmitResult,
+	short_hash, AccountId, AdmittedBatch, BlockHash, Channel, DecryptionKey, FilterDecision, Hash,
+	HashWalkCursor, HashesBatch, InvalidReason, OptimizedTopicFilter, RejectionReason, Result,
+	ShortHash, SignatureVerificationResult, Statement, StatementAllowance, StatementEvent,
+	SubmitResult,
 };
 pub use sp_statement_store::{Error, StatementStore, Topic, MAX_TOPICS};
 use std::{
@@ -707,6 +708,10 @@ struct QueryIndex {
 	/// skips held statements. A removal keeps the count, as its holders release it even after a
 	/// re-admission.
 	held: HashMap<Hash, usize>,
+	/// Number of stored and banned statements per short hash, so that an announce is answered
+	/// without a database read. A count, as two statements may share a short hash: unlikely, but
+	/// the entry must stay until the last of them leaves.
+	known_short: HashMap<ShortHash, u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
@@ -773,6 +778,24 @@ impl QueryIndex {
 			recent: HashMap::new(),
 			retention_tracks: HashMap::new(),
 			held: HashMap::new(),
+			known_short: HashMap::new(),
+		}
+	}
+
+	/// Counts one more stored or banned statement under the short hash of `hash`.
+	fn note_known(&mut self, hash: &Hash) {
+		let count = self.known_short.entry(short_hash(hash)).or_insert(0);
+		*count = count.saturating_add(1);
+	}
+
+	/// Counts one less stored or banned statement under the short hash of `hash`.
+	fn note_forgotten(&mut self, hash: &Hash) {
+		let short = short_hash(hash);
+		if let Some(count) = self.known_short.get_mut(&short) {
+			*count = count.saturating_sub(1);
+			if *count == 0 {
+				self.known_short.remove(&short);
+			}
 		}
 	}
 
@@ -787,6 +810,7 @@ impl QueryIndex {
 		let dec_key = statement.decryption_key();
 		*self.dec_key_counts.entry(dec_key).or_insert(0) += 1;
 		self.recent.insert(hash, seq);
+		self.note_known(&hash);
 		if !track.is_persistent() {
 			self.retention_tracks.insert(hash, track);
 		}
@@ -794,6 +818,7 @@ impl QueryIndex {
 
 	/// Records a removed statement: decrements cardinalities and drops the hash from `recent`.
 	fn note_remove(&mut self, hash: &Hash, statement: &Statement) {
+		self.note_forgotten(hash);
 		let mut nt = 0;
 		while let Some(topic) = statement.topic(nt) {
 			if let Some(count) = self.topic_counts.get_mut(&topic) {
@@ -1698,12 +1723,25 @@ impl Store {
 
 			let mut evicted_count = 0usize;
 			self.db
-				.iter_column_while(col::EXPIRED, |_| {
+				.iter_column_while(col::EXPIRED, |item| {
 					evicted_count += 1;
+					match <(Hash, u64)>::decode(&mut item.value.as_slice()) {
+						Ok((hash, _)) => query_index.note_known(&hash),
+						Err(_) => log::error!(target: LOG_TARGET, "Corrupt evicted journal entry"),
+					}
 					true
 				})
 				.map_err(|e| Error::Db(e.to_string()))?;
 			submit_index.evicted_count = evicted_count;
+			// Every stored statement has one row in the index by decryption key.
+			let mut iter =
+				self.db.iter(col::INDEX_BY_DEC_KEY).map_err(|e| Error::Db(e.to_string()))?;
+			iter.seek_to_first().map_err(|e| Error::Db(e.to_string()))?;
+			while let Some((key, _)) = iter.next().map_err(|e| Error::Db(e.to_string()))? {
+				if let Some(hash) = hash_from_index_key(&key) {
+					query_index.note_known(&hash);
+				}
+			}
 
 			// Read-side cardinality counters, rebuilt from the index keys alone.
 			for (prefix, count) in self.count_index_prefixes(col::INDEX_BY_TOPIC)? {
@@ -2514,7 +2552,9 @@ impl Store {
 	/// many entries were drained.
 	fn drain_due_evicted(&self, current_time: u64) -> Result<usize> {
 		let mut commit: Vec<(u8, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-		let mut drained = 0usize;
+		let mut drained = Vec::new();
+		// Blocks resubmissions, which lift a ban themselves, so a ban is not forgotten twice.
+		let _submit_index = self.submit_index.read();
 		{
 			let mut iter =
 				self.db.iter(col::INDEX_EVICTED).map_err(|e| Error::Db(e.to_string()))?;
@@ -2530,13 +2570,17 @@ impl Store {
 				}
 				commit.push((col::EXPIRED, hash.to_vec(), None));
 				commit.push((col::INDEX_EVICTED, key, None));
-				drained += 1;
+				drained.push(hash);
 			}
 		}
 		if !commit.is_empty() {
 			self.db.commit(commit).map_err(|e| Error::Db(e.to_string()))?;
+			let mut query_index = self.query_index.write();
+			for hash in &drained {
+				query_index.note_forgotten(hash);
+			}
 		}
-		Ok(drained)
+		Ok(drained.len())
 	}
 
 	/// Re-check the retention of the tracked statements once they are propagated: the
@@ -3031,6 +3075,61 @@ impl StatementStore for Store {
 		Ok((result, processed))
 	}
 
+	fn hashes_by_topic(
+		&self,
+		from: &HashWalkCursor,
+		scan_limit: usize,
+		wanted: &mut dyn FnMut(&Topic) -> bool,
+	) -> Result<HashesBatch> {
+		// A zero limit would never advance the walk.
+		let scan_limit = scan_limit.max(1);
+		let mut hashes = Vec::new();
+		let mut taken = HashSet::new();
+		let mut scanned = 0usize;
+		let mut wanted_topic = None;
+		let mut iter = self.db.iter(col::INDEX_BY_TOPIC).map_err(|e| Error::Db(e.to_string()))?;
+		iter.seek(from.as_bytes()).map_err(|e| Error::Db(e.to_string()))?;
+		while let Some((key, _)) = iter.next().map_err(|e| Error::Db(e.to_string()))? {
+			if scanned == scan_limit {
+				return Ok(HashesBatch { hashes, next: Some(HashWalkCursor::new(key)) });
+			}
+			scanned += 1;
+			let (Some(prefix), Some(hash)) =
+				(prefix_from_index_key(&key), hash_from_index_key(&key))
+			else {
+				continue;
+			};
+			let Ok(topic) = <[u8; 32]>::try_from(prefix).map(Topic::from) else {
+				log::error!(
+					target: LOG_TARGET,
+					"Corrupt topic index prefix: {:?}",
+					HexDisplay::from(&prefix)
+				);
+				continue;
+			};
+			if wanted_topic != Some(topic) {
+				if !wanted(&topic) {
+					let Some(next_topic) = next_account_id(topic.0) else { break };
+					iter.seek(&next_topic).map_err(|e| Error::Db(e.to_string()))?;
+					continue;
+				}
+				wanted_topic = Some(topic);
+			}
+			if taken.insert(hash) {
+				hashes.push(hash);
+			}
+		}
+		Ok(HashesBatch { hashes, next: None })
+	}
+
+	fn known_short_hashes(&self, short_hashes: &[ShortHash]) -> Vec<bool> {
+		let query_index = self.query_index.read();
+		short_hashes
+			.iter()
+			.map(|short| query_index.known_short.contains_key(short))
+			.collect()
+	}
+
 	/// Return the `data` of all statements matching all of `match_all_topics` that have no
 	/// decryption key (i.e. public broadcasts).
 	///
@@ -3515,6 +3614,12 @@ impl StatementStore for Store {
 					query_index.note_remove(&evicted_statement.hash(), evicted_statement);
 				}
 				query_index.forget_retention_tracking(plan.evicted.iter().map(|(key, _)| key));
+				for (banned, _) in &plan.banned {
+					query_index.note_known(banned);
+				}
+				if stale_banned_at.is_some() {
+					query_index.note_forgotten(&hash);
+				}
 				query_index.note_insert(hash, &statement, plan.seq, track);
 			}
 			seq
@@ -3555,7 +3660,7 @@ impl StatementStore for Store {
 
 			let mut commit = Vec::new();
 			let mut removed_statements = Vec::new();
-			let mut banned_count = 0usize;
+			let mut banned = Vec::new();
 			for (key, details) in &entries {
 				commit.push((col::STATEMENTS, key.hash.to_vec(), None));
 				commit.push((
@@ -3579,7 +3684,7 @@ impl StatementStore for Store {
 						evicted_index_key(purge_at, &key.hash),
 						Some(INDEX_EMPTY_VALUE.to_vec()),
 					));
-					banned_count += 1;
+					banned.push(key.hash);
 				}
 				match self.db.get(col::STATEMENTS, &key.hash) {
 					Ok(Some(encoded)) => match Statement::decode(&mut encoded.as_slice()) {
@@ -3621,11 +3726,14 @@ impl StatementStore for Store {
 
 				Error::Db(e.to_string())
 			})?;
-			submit_index.apply_account_removal(&who, totals, banned_count);
+			submit_index.apply_account_removal(&who, totals, banned.len());
 			// Applied under the same lock that ordered the commit (#12624).
 			let mut query_index = self.query_index.write();
 			for (hash, statement) in &removed_statements {
 				query_index.note_remove(hash, statement);
+			}
+			for hash in &banned {
+				query_index.note_known(hash);
 			}
 			query_index.forget_retention_tracking(entries.iter().map(|(key, _)| key));
 		}
@@ -3806,7 +3914,13 @@ impl Store {
 				data_len,
 				banned,
 			);
-			self.query_index.write().note_remove(hash, &statement);
+			{
+				let mut query_index = self.query_index.write();
+				query_index.note_remove(hash, &statement);
+				if banned {
+					query_index.note_known(hash);
+				}
+			}
 			log::trace!(target: LOG_TARGET, "Expired statement {:?}", HexDisplay::from(hash));
 		}
 		Ok(true)
@@ -4057,9 +4171,9 @@ mod tests {
 	use sc_keystore::Keystore;
 	use sp_core::{Decode, Encode, Pair};
 	use sp_statement_store::{
-		AccountId, Channel, DecryptionKey, FilterDecision, InvalidReason, OptimizedTopicFilter,
-		Proof, RejectionReason, Statement, StatementAllowance, StatementSource, StatementStore,
-		SubmitResult, Topic,
+		short_hash, AccountId, Channel, DecryptionKey, FilterDecision, HashWalkCursor,
+		InvalidReason, OptimizedTopicFilter, Proof, RejectionReason, Statement, StatementAllowance,
+		StatementSource, StatementStore, SubmitResult, Topic,
 	};
 	use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -7585,5 +7699,109 @@ mod tests {
 			assert_eq!(snapshot_hashes, expected_replayed);
 			assert_eq!(live_with_filter, expected_live);
 		}
+	}
+
+	#[test]
+	fn hashes_by_topic_walks_the_wanted_topics_and_resumes() {
+		let (store, _temp) = test_store();
+		let statements = [
+			signed_statement_with_topics(1, &[topic(1)], None),
+			signed_statement_with_topics(2, &[topic(1), topic(3)], None),
+			signed_statement_with_topics(3, &[topic(2)], None),
+			signed_statement_with_topics(4, &[topic(3)], None),
+		];
+		for statement in &statements {
+			assert_eq!(
+				store.submit(statement.clone(), StatementSource::Network),
+				SubmitResult::New
+			);
+		}
+		let hashes: Vec<[u8; 32]> = statements.iter().map(Statement::hash).collect();
+		let sorted = |mut hashes: Vec<[u8; 32]>| {
+			hashes.sort_unstable();
+			hashes
+		};
+		let under_topic_1 = sorted(vec![hashes[0], hashes[1]]);
+		let start = HashWalkCursor::default();
+
+		let mut asked = Vec::new();
+		let batch = store
+			.hashes_by_topic(&start, usize::MAX, &mut |asked_topic| {
+				asked.push(*asked_topic);
+				*asked_topic != topic(2)
+			})
+			.unwrap();
+		// The statement under both wanted topics appears once.
+		assert_eq!(batch.hashes, [under_topic_1.clone(), vec![hashes[3]]].concat());
+		assert_eq!(batch.next, None);
+		assert_eq!(asked, vec![topic(1), topic(2), topic(3)], "one question for each topic");
+
+		// A walk stopped by the limit resumes from the first row it left unvisited.
+		let batch = store.hashes_by_topic(&start, 2, &mut |_| true).unwrap();
+		assert_eq!(batch.hashes, under_topic_1);
+		let mut resumed = Vec::new();
+		let mut next = batch.next;
+		while let Some(from) = next {
+			let batch = store.hashes_by_topic(&from, 2, &mut |asked| *asked != topic(2)).unwrap();
+			resumed.extend(batch.hashes);
+			next = batch.next;
+		}
+		assert_eq!(resumed, sorted(vec![hashes[1], hashes[3]]));
+
+		// Declining the last possible topic ends the walk.
+		assert_eq!(store.submit(signed_statement(5), StatementSource::Network), SubmitResult::New);
+		let batch = store.hashes_by_topic(&start, usize::MAX, &mut |_| false).unwrap();
+		assert!(batch.hashes.is_empty());
+		assert_eq!(batch.next, None);
+	}
+
+	#[test]
+	fn known_short_hashes_cover_stored_and_banned_statements() {
+		use super::DEFAULT_PURGE_AFTER_SEC;
+		let (store, temp) = test_store();
+		let (stored, banned) = (signed_statement(1), signed_statement(2));
+		for statement in [&stored, &banned] {
+			assert_eq!(
+				store.submit(statement.clone(), StatementSource::Network),
+				SubmitResult::New
+			);
+		}
+		store.remove(&banned.hash()).unwrap();
+		let shorts = [
+			short_hash(&stored.hash()),
+			short_hash(&banned.hash()),
+			short_hash(&signed_statement(3).hash()),
+		];
+		assert_eq!(store.known_short_hashes(&shorts), [true, true, false]);
+
+		let mut store = reopen(store, &temp);
+		assert_eq!(store.known_short_hashes(&shorts), [true, true, false], "restored at startup");
+
+		// A local resubmission lifts the ban, and the statement stays known as stored.
+		assert_eq!(store.submit(banned.clone(), StatementSource::Local), SubmitResult::New);
+		assert_eq!(store.query_index.read().known_short[&shorts[1]], 1);
+		store.set_time(store.timestamp() + DEFAULT_PURGE_AFTER_SEC + 1);
+		store.maintain();
+		assert_eq!(store.known_short_hashes(&shorts), [true, true, false]);
+
+		store.remove(&banned.hash()).unwrap();
+		assert_eq!(store.known_short_hashes(&shorts), [true, true, false], "banned again");
+		store.set_time(store.timestamp() + DEFAULT_PURGE_AFTER_SEC + 1);
+		store.maintain();
+		assert_eq!(store.known_short_hashes(&shorts), [true, false, false], "the ban has ended");
+	}
+
+	#[test]
+	fn a_shared_short_hash_stays_known_until_its_last_statement_leaves() {
+		let mut query_index = QueryIndex::new();
+		let (first, mut second) = ([1u8; 32], [1u8; 32]);
+		second[31] = 2;
+		query_index.note_known(&first);
+		query_index.note_known(&second);
+
+		query_index.note_forgotten(&first);
+		assert!(query_index.known_short.contains_key(&short_hash(&second)));
+		query_index.note_forgotten(&second);
+		assert!(query_index.known_short.is_empty());
 	}
 }
