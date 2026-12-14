@@ -189,8 +189,9 @@ impl<Call> XcmWeightInfo<Call> for BulletinWestendXcmWeight<Call> {
 		}
 		weight
 	}
-	fn claim_asset(_assets: &Assets, _ticket: &Location) -> Weight {
-		XcmGeneric::<Runtime>::claim_asset()
+	fn claim_asset(assets: &Assets, _ticket: &Location) -> Weight {
+		let single_asset_weight = XcmGeneric::<Runtime>::claim_asset();
+		assets.weigh_assets(single_asset_weight).max(single_asset_weight)
 	}
 	fn trap(_code: &u64) -> Weight {
 		XcmGeneric::<Runtime>::trap()
