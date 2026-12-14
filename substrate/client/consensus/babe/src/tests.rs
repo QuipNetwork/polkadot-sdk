@@ -1131,6 +1131,92 @@ async fn obsolete_blocks_aux_data_cleanup() {
 	assert!(aux_data_check(&fork3_hashes, false));
 }
 
+// https://github.com/paritytech/polkadot-sdk/issues/14301
+#[tokio::test]
+async fn importing_block_works_when_best_block_weight_is_pruned_during_import() {
+	sp_tracing::try_init_simple();
+	let mut net = BabeTestNet::new(1);
+	let client = net.peer(0).client().as_client();
+
+	// Block to finalize while the next import is in flight, after it read the best block.
+	let finalize_during_import = Arc::new(Mutex::new(None::<Hash>));
+	let (_, longest_chain) = TestClientBuilder::new().build_with_longest_chain();
+	let cidp_client = client.clone();
+	let cidp_finalize = finalize_during_import.clone();
+	let (block_import, link) = crate::block_import(
+		crate::configuration(&*client).expect("config available"),
+		client.clone(),
+		client.clone(),
+		Arc::new(move |_, _| {
+			if let Some(hash) = cidp_finalize.lock().take() {
+				cidp_client.finalize_block(hash, None, true).unwrap();
+			}
+			async {
+				let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
+				let slot = InherentDataProvider::from_timestamp_and_slot_duration(
+					*timestamp,
+					SlotDuration::from_millis(SLOT_DURATION_MS),
+				);
+				Ok((slot, timestamp))
+			}
+		}) as BabeCreateInherentDataProviders<TestBlock>,
+		longest_chain,
+		OffchainTransactionPoolFactory::new(RejectAllTxPool::default()),
+	)
+	.expect("can initialize block-import");
+	let mut block_import: BoxBlockImport<TestBlock> = Box::new(block_import);
+
+	let mut proposer_factory = DummyFactory {
+		client: client.clone(),
+		epoch_changes: link.epoch_changes.clone(),
+		mutator: Arc::new(|_, _| ()),
+	};
+
+	// The block tree, with the slot of each block in brackets:
+	//
+	//                           *--- losing #6 [7]                    < epoch change
+	//                          /
+	// genesis --- #1 .. #5 ---*
+	//                          \
+	//                           *--- fork #6 [6] --- winning #7 [8]   < epoch change
+	//
+	// Epoch 1 starts at slot 7, so `losing` and `winning` carry the epoch change on their fork.
+	// `losing` is imported first and becomes the best block. `fork` gets finalized while
+	// `winning` is imported.
+	let canon = propose_and_import_blocks(
+		&client,
+		&mut proposer_factory,
+		&mut block_import,
+		client.chain_info().genesis_hash,
+		5,
+	)
+	.await;
+	let parent = client.expect_header(canon[4]).unwrap();
+	let losing =
+		propose_and_import_block(&parent, Some(7.into()), &mut proposer_factory, &mut block_import)
+			.await;
+	let fork =
+		propose_and_import_block(&parent, Some(6.into()), &mut proposer_factory, &mut block_import)
+			.await;
+	assert_eq!(client.chain_info().best_hash, losing);
+
+	// Import `winning` while `fork` gets finalized, which removes the weight of `losing`.
+	let fork_header = client.expect_header(fork).unwrap();
+	*finalize_during_import.lock() = Some(fork);
+	let winning = propose_and_import_block(
+		&fork_header,
+		Some(8.into()),
+		&mut proposer_factory,
+		&mut block_import,
+	)
+	.await;
+
+	assert_eq!(client.chain_info().finalized_hash, fork);
+	assert!(aux_schema::load_block_weight(&*client, losing).unwrap().is_none());
+	assert!(link.epoch_changes.shared_data().tree().iter().any(|(h, _, _)| *h == winning));
+	assert_eq!(client.chain_info().best_hash, winning);
+}
+
 #[tokio::test]
 async fn allows_skipping_epochs() {
 	let mut net = BabeTestNet::new(1);

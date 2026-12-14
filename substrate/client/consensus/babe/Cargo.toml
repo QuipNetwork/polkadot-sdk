@@ -21,6 +21,7 @@ async-trait = { workspace = true }
 codec = { features = ["derive"], workspace = true, default-features = true }
 fork-tree = { workspace = true, default-features = true }
 futures = { workspace = true }
+futures-timer = { workspace = true }
 log = { workspace = true, default-features = true }
 num-bigint = { workspace = true }
 num-rational = { workspace = true }

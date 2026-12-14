@@ -1,0 +1,10 @@
+title: 'BABE: Fix bug when best block weight is deleted while importing another block'
+doc:
+- audience: Node Operator
+  description: |-
+    This fixes a bug in BABE that could happen when importing a block while the current best block
+    weight was changed due to finalizing a different fork. In the future, BABE will retry to get the
+    new best block weight. Also epoch changes are not written before this check has succeeded.
+crates:
+- name: sc-consensus-babe
+  bump: patch
