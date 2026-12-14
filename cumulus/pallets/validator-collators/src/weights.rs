@@ -104,6 +104,9 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	fn set_report_margin() -> Weight {
 		Weight::from_parts(5_761_000, 0).saturating_add(T::DbWeight::get().writes(1_u64))
 	}
+	/// Storage: `ValidatorCollators::DrawnCollators` (r:1 w:0)
+	/// Proof: `ValidatorCollators::DrawnCollators` (`max_values`: Some(1), `max_size`:
+	/// Some(32006), added: 32501, mode: `MaxEncodedLen`)
 	/// Storage: `ValidatorCollators::AuthoredBlocks` (r:1 w:1)
 	/// Proof: `ValidatorCollators::AuthoredBlocks` (`max_values`: None, `max_size`: Some(44),
 	/// added: 2519, mode: `MaxEncodedLen`)
@@ -111,8 +114,8 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 	/// Proof: `ValidatorCollators::CounterForAuthoredBlocks` (`max_values`: Some(1),
 	/// `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	fn note_author() -> Weight {
-		Weight::from_parts(5_651_000, 3_509)
-			.saturating_add(T::DbWeight::get().reads(2_u64))
+		Weight::from_parts(28_021_000, 33_491)
+			.saturating_add(T::DbWeight::get().reads(3_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
 	/// Storage: `ValidatorCollators::CounterForAuthoredBlocks` (r:1 w:1)
@@ -230,6 +233,9 @@ impl WeightInfo for () {
 	fn set_report_margin() -> Weight {
 		Weight::from_parts(5_761_000, 0).saturating_add(RocksDbWeight::get().writes(1_u64))
 	}
+	/// Storage: `ValidatorCollators::DrawnCollators` (r:1 w:0)
+	/// Proof: `ValidatorCollators::DrawnCollators` (`max_values`: Some(1), `max_size`:
+	/// Some(32006), added: 32501, mode: `MaxEncodedLen`)
 	/// Storage: `ValidatorCollators::AuthoredBlocks` (r:1 w:1)
 	/// Proof: `ValidatorCollators::AuthoredBlocks` (`max_values`: None, `max_size`: Some(44),
 	/// added: 2519, mode: `MaxEncodedLen`)
@@ -237,8 +243,8 @@ impl WeightInfo for () {
 	/// Proof: `ValidatorCollators::CounterForAuthoredBlocks` (`max_values`: Some(1),
 	/// `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
 	fn note_author() -> Weight {
-		Weight::from_parts(5_651_000, 3_509)
-			.saturating_add(RocksDbWeight::get().reads(2_u64))
+		Weight::from_parts(28_021_000, 33_491)
+			.saturating_add(RocksDbWeight::get().reads(3_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
 	/// Storage: `ValidatorCollators::CounterForAuthoredBlocks` (r:1 w:1)

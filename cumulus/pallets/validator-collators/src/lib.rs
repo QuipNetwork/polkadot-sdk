@@ -77,16 +77,30 @@
 //! The returned validators author blocks like any collator, so a `pallet-collator-selection` event
 //! handler pays them from its pot and records them in `LastAuthoredBlock`.
 //!
-//! The pallet is also a `pallet_authorship::EventHandler` and counts the blocks each author
-//! produces in [`AuthoredBlocks`]. At a report-time, it removes the counts of the authors outside
-//! the stored set, and hands the counts of the others to [`Config::BlockReporter`] in one call. The
-//! reporter delivers them to the chain that runs `pallet-staking-async` + `points-convertor`, where
-//! they become era points. A report has at most one entry per validator of the stored set, and the
-//! pallet's `integrity_test` checks that [`Config::MaxValidators`] entries fit the reporter's
+//! The pallet is also a `pallet_authorship::EventHandler` and counts in [`AuthoredBlocks`] the
+//! blocks of each author that is in [`DrawnCollators`] when the block is authored. Blocks of other
+//! authors, such as invulnerables, candidates and validators that are not drawn, are not counted.
+//! Each block is checked against [`DrawnCollators`] as stored when the block is authored, so a
+//! later draw does not change which counts are reported. The runtime must initialize
+//! pallet-authorship before pallet-session, so the author of a block that draws again is checked
+//! against the previous draw.
+//!
+//! [`DrawnCollators`] is written when pallet-session queues the list, one rotation before it is
+//! enacted. So the block between the two forced rotations of a new draw is checked against the new
+//! draw, although the previous session validators author it. A drawn validator that removes its
+//! keys leaves [`DrawnCollators`] at the next rotation, and the blocks it authors in the session
+//! until its removal is enacted are not counted.
+//!
+//! At report time, the pallet removes the counts of the authors outside the stored set, which are
+//! drawn validators that are not in the latest set, and hands the counts of the others to
+//! [`Config::BlockReporter`] in one call. The reporter delivers them to the chain that runs
+//! `pallet-staking-async` + `points-convertor`, where they become era points. A report has at most
+//! one entry per validator of the stored set, and the pallet's `integrity_test` checks that
+//! [`Config::MaxValidators`] entries fit the reporter's
 //! [`ReportAuthoredBlocks::max_message_size`], so a full report is never too large to send and is
 //! not split. If the reporter rejects it, the counts of ONLY the _currently stored validators_ are
 //! kept for the next report, so [`AuthoredBlocks`] never holds more than the stored set plus the
-//! authors since the last report. Without a stored set every count is dropped.
+//! drawn authors since the last report. Without a stored set every count is dropped.
 //!
 //! A report runs in every block whose number is a multiple of [`ReportPeriod`], and once per
 //! stored set shortly before the expected end of its era. The pallet records the arrival time of
@@ -294,12 +308,11 @@ pub mod pallet {
 
 		/// Maximum number of entries of [`AuthoredBlocks`] that one report reads.
 		///
-		/// Authors are counted between two reports: the validators of the stored set, and the
-		/// other collators of the chain, such as invulnerables and candidates. A sensible value is
-		/// [`Config::MaxValidators`], plus the maximum number of other collators the chain may
-		/// have, plus a small buffer for the authors that leave the collators before the next
-		/// report. Entries beyond it wait for the next report. The `integrity_test` checks that a
-		/// report of this many entries fits a block.
+		/// Only drawn validators are counted between two reports, see [`DrawnCollators`]. A
+		/// sensible value is [`Config::MaxValidators`], plus a small buffer for the validators of
+		/// an earlier draw that are counted before the next report. Entries beyond it wait for the
+		/// next report. The `integrity_test` checks that a report of this many entries fits a
+		/// block.
 		#[pallet::constant]
 		type MaxEntriesPerReport: Get<u32>;
 
@@ -390,6 +403,8 @@ pub mod pallet {
 	/// previous set or cap: it can be of an older era, missing before the first draw, and not a
 	/// subset of [`ExternalValidatorSet`]. Otherwise it belongs to the era of
 	/// [`ExternalValidatorSet`] and is a subset of it, of at most [`MaxCollators`] validators.
+	///
+	/// Only the blocks of authors in it are counted in [`AuthoredBlocks`].
 	#[pallet::storage]
 	pub type DrawnCollators<T: Config> =
 		StorageValue<_, EraCollators<T::AccountId, T::MaxValidators>, OptionQuery>;
@@ -409,7 +424,7 @@ pub mod pallet {
 	pub type ReportPeriod<T: Config> =
 		StorageValue<_, BlockNumberFor<T>, ValueQuery, T::DefaultReportPeriod>;
 
-	/// Blocks authored since the last report, per author.
+	/// Blocks authored since the last report, per drawn author.
 	#[pallet::storage]
 	pub type AuthoredBlocks<T: Config> =
 		CountedStorageMap<_, Twox64Concat, T::AccountId, u32, ValueQuery>;
@@ -442,12 +457,13 @@ pub mod pallet {
 		CollatorsDrawn { era: EraIndex, external_len: u32, drawn_len: u32, new_external: bool },
 		/// The number of blocks between two reports was changed.
 		ReportPeriodSet { period: BlockNumberFor<T> },
-		/// The block counts of `authors` authors were removed. The `reported` of them in the
-		/// stored set were handed to the reporter and the others were dropped.
+		/// The block counts of `authors` drawn authors were removed. The `reported` of them in the
+		/// stored set were handed to the reporter, and the others, which are not in the stored
+		/// set, were dropped.
 		BlocksReported { authors: u32, reported: u32 },
 		/// The reporter rejected the block counts. The counts of the `kept` authors in the stored
-		/// set are kept for the next report, and those of the `dropped` other authors were
-		/// removed.
+		/// set are kept for the next report, and those of the `dropped` authors that are not in
+		/// the stored set were removed.
 		BlocksReportFailed { kept: u32, dropped: u32 },
 		/// The expected time from the arrival of a set to the end of its era was changed.
 		ExpectedEraDurationSet { duration: u64 },
@@ -758,8 +774,8 @@ pub mod pallet {
 		/// Weight of [`Self::report_blocks`] with `authors` entries read from [`AuthoredBlocks`].
 		///
 		/// An entry of a validator in the stored set is handed to the reporter and removed, while
-		/// an entry of another author is only removed, which costs less. So the weight assumes as
-		/// many validators as the set holds, and the other authors beyond them.
+		/// an entry of an author outside the stored set is only removed, which costs less. So the
+		/// weight assumes as many validators as the set holds, and the other authors beyond them.
 		pub(crate) fn report_weight(authors: u32) -> Weight {
 			let validators = authors.min(T::MaxValidators::get());
 			T::WeightInfo::report_blocks(validators, authors.saturating_sub(validators))
@@ -768,9 +784,9 @@ pub mod pallet {
 		/// Hand the counted blocks of the stored validators to [`Config::BlockReporter`].
 		///
 		/// Hands the counts of every author in [`ExternalValidatorSet`] to the reporter in one
-		/// call, and removes the counts of the other authors. The filter is the latest set, so
-		/// once a new set arrives, the counts of a [`DrawnCollators`] validator that is not in it
-		/// are dropped. The counts handed over are removed only if the reporter accepts them, and
+		/// call, and removes the counts of the other authors. Only drawn validators are counted,
+		/// so the other authors are validators of an earlier draw that are not in the latest set.
+		/// The counts handed over are removed only if the reporter accepts them, and
 		/// the reporter's storage changes are rolled back if it rejects them. Without a stored
 		/// set every count is removed.
 		///
@@ -986,12 +1002,16 @@ pub mod pallet {
 	}
 
 	impl<T: Config> pallet_authorship::EventHandler<T::AccountId, BlockNumberFor<T>> for Pallet<T> {
-		/// Counts the block for `author` in [`AuthoredBlocks`].
+		/// Counts the block for `author` in [`AuthoredBlocks`] if `author` is in
+		/// [`DrawnCollators`].
 		fn note_author(author: T::AccountId) {
 			frame_system::Pallet::<T>::register_extra_weight_unchecked(
 				T::WeightInfo::note_author(),
 				DispatchClass::Mandatory,
 			);
+			if !DrawnCollators::<T>::get().is_some_and(|drawn| drawn.collators.contains(&author)) {
+				return;
+			}
 			AuthoredBlocks::<T>::mutate(author, |blocks| blocks.saturating_inc());
 		}
 	}

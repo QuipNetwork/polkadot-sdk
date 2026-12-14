@@ -395,7 +395,9 @@ fn drawn_validator_that_removes_its_keys_is_dropped_at_the_next_rotation() {
 			initialize_to_block(9);
 			assert_eq!(drawn(), Some(before.clone()), "cap {cap:?}");
 
-			// WHEN the periodic rotation of block 10 happens
+			// WHEN the leaver authors block 10
+			// AND the periodic rotation at block 10 draws again
+			note_blocks(leaver, 1);
 			initialize_to_block(10);
 			// THEN it is dropped from the drawn collators and not queued, and under a cap the
 			// validator that was not drawn does not take its place
@@ -411,6 +413,14 @@ fn drawn_validator_that_removes_its_keys_is_dropped_at_the_next_rotation() {
 				}
 				.into(),
 			);
+			// AND its block is counted and reported, since it was authored before the rotation
+			assert_eq!(reported_entries(), vec![(leaver, 1)]);
+
+			// WHEN the leaver authors a block while it is still a session validator
+			assert!(Session::validators().contains(&leaver));
+			note_blocks(leaver, 1);
+			// THEN the block is not counted
+			assert_eq!(counts(), vec![]);
 		});
 	}
 }
@@ -1269,6 +1279,15 @@ fn try_state_detects_drawn_collators_that_break_the_invariants() {
 			);
 		});
 
+		// WHEN an author is counted with zero blocks THEN try_state fails
+		frame_support::hypothetically!({
+			AuthoredBlocks::<Test>::insert(10, 0);
+			assert_eq!(
+				ValidatorCollators::do_try_state(),
+				Err("an author is counted with zero blocks".into())
+			);
+		});
+
 		// WHEN a rotation is pending with drawn collators of an older era THEN try_state holds
 		PendingRotation::<Test>::put(RotationState::AwaitingQueue);
 		DrawnCollators::<Test>::put(collators_of(0, vec![10]));
@@ -1301,60 +1320,254 @@ fn reported_entries() -> Vec<(u64, u32)> {
 	entries
 }
 
+/// Give `validators` keys, receive them as the set of `era` and run the two forced rotations
+/// that draw and enact it.
+fn draw_with_keys(era: EraIndex, validators: Vec<u64>) {
+	validators.iter().copied().for_each(set_keys);
+	assert_ok!(receive(era, validators));
+	initialize_to_block(System::block_number() + 2);
+}
+
 #[test]
-fn report_sends_counts_of_stored_validators_only() {
+fn blocks_are_counted_if_the_author_is_drawn_when_authored() {
 	build_and_execute(|| {
-		// GIVEN the set of 10 and 11 is stored, and 10, 11 and invulnerable 1 authored blocks
+		// GIVEN reports every 10 blocks and a cap of one
+		// AND the set of era 1 of 10, 11 and 12, where only 10 has keys
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10, 11]));
-		note_blocks(10, 3);
-		note_blocks(11, 1);
-		note_blocks(1, 2);
-		assert_eq!(AuthoredBlocks::<Test>::count(), 3);
-		assert_ok!(ValidatorCollators::do_try_state());
-		// AND the invariants reject an author counted with zero blocks
-		frame_support::hypothetically!({
-			AuthoredBlocks::<Test>::insert(12, 0);
-			assert_eq!(
-				ValidatorCollators::do_try_state(),
-				Err("an author is counted with zero blocks".into())
-			);
-		});
+		assert_ok!(ValidatorCollators::set_report_period(root(), 10));
+		set_cap(CollatorDraw::UpTo(1));
+		set_keys(10);
+		assert_ok!(receive(1, vec![10, 11, 12]));
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::ReportPeriodSet { period: 10 },
+				Event::MaxCollatorsSet { max: CollatorDraw::UpTo(1) },
+				Event::ValidatorSetReceived { era: 1, count: 3 },
+			]
+		);
 
-		// WHEN the report block comes without a stored set
-		// THEN nothing reaches the reporter and every count is dropped
-		frame_support::hypothetically!({
-			ExternalValidatorSet::<Test>::kill();
-			PendingRotation::<Test>::kill();
-			DrawnCollators::<Test>::kill();
-			initialize_to_block(5);
-			assert_eq!(reported(), Vec::<Vec<(u64, u32)>>::new());
-			assert_eq!(counts(), vec![]);
-			System::assert_has_event(Event::BlocksReported { authors: 3, reported: 0 }.into());
-		});
-
-		// WHEN the report block comes with the stored set
-		initialize_to_block(4);
-		assert!(reported().is_empty());
-		initialize_to_block(5);
-
-		// THEN the reporter got the counts of the validators only, and the map is empty, so
-		// a non-validator never reaches the chain that credits the counts
-		assert_eq!(reported_entries(), vec![(10, 3), (11, 1)]);
+		// WHEN 10 authors block 2, before the first draw
+		note_blocks(10, 1);
+		// THEN the block is not counted
 		assert_eq!(counts(), vec![]);
-		assert_eq!(AuthoredBlocks::<Test>::count(), 0);
-		System::assert_has_event(Event::BlocksReported { authors: 3, reported: 2 }.into());
+
+		// WHEN the set is drawn and enacted
+		// AND 12 registers keys and becomes a candidate
+		// AND 10, 11, 12 and invulnerable 1 author blocks
+		initialize_to_block(3);
+		assert_eq!(drawn(), Some(vec![10]));
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::CollatorsDrawn { era: 1, external_len: 3, drawn_len: 1, new_external: true },
+				Event::CollatorsDrawn {
+					era: 1,
+					external_len: 3,
+					drawn_len: 1,
+					new_external: false
+				},
+			]
+		);
+		set_keys(12);
+		register_candidate(12);
+		note_blocks(10, 2);
+		note_blocks(11, 1);
+		note_blocks(12, 1);
+		note_blocks(1, 1);
+		// THEN only the blocks of the drawn 10 are counted
+		assert_eq!(counts(), vec![(10, 2)]);
+
+		// WHEN 10 removes its keys
+		// AND the set of era 2 of 10, 11 and 12 arrives
+		// AND 10 authors block 4
+		// AND the rotation at block 4 draws again
+		assert_ok!(Session::purge_keys(RuntimeOrigin::signed(10)));
+		assert_ok!(receive(2, vec![10, 11, 12]));
+		note_blocks(10, 1);
+		initialize_to_block(4);
+		// THEN the block of 10 is counted under the draw of era 1
+		// AND only 12 is drawn, since it is the only one with keys
+		assert_eq!(counts(), vec![(10, 3)]);
+		assert_eq!(drawn(), Some(vec![12]));
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::ValidatorSetReceived { era: 2, count: 3 },
+				Event::CollatorsDrawn { era: 2, external_len: 3, drawn_len: 1, new_external: true },
+			]
+		);
+
+		// WHEN 10 authors block 5 while it is still a session validator
+		// AND the rotation at block 5 enacts the new draw
+		assert!(Session::validators().contains(&10));
+		note_blocks(10, 1);
+		initialize_to_block(5);
+		// THEN the block is not counted, since it is checked against the draw of era 2
+		// The draw is written one rotation before it is enacted.
+		assert_eq!(counts(), vec![(10, 3)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![Event::CollatorsDrawn {
+				era: 2,
+				external_len: 3,
+				drawn_len: 1,
+				new_external: false
+			}]
+		);
+
+		// WHEN 10 and 12 author blocks after the enactment
+		note_blocks(10, 1);
+		note_blocks(12, 2);
+		// THEN only the blocks of the drawn 12 are counted
+		assert_eq!(counts(), vec![(10, 3), (12, 2)]);
+
+		// WHEN the report block comes
+		initialize_to_block(10);
+		// THEN it carries 10's blocks under the draw of era 1 and 12's under the draw of era 2
+		// AND none of the blocks 12 authored as a candidate
+		assert_eq!(reported_entries(), vec![(10, 3), (12, 2)]);
+		assert_eq!(counts(), vec![]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 3,
+					drawn_len: 1,
+					new_external: false
+				},
+				Event::BlocksReported { authors: 2, reported: 2 },
+			]
+		);
+
+		// WHEN governance stops the draw
+		// AND 12 authors block 11
+		// AND the rotation at block 11 draws again
+		// AND 12 authors block 12
+		set_cap(CollatorDraw::None);
+		note_blocks(12, 1);
+		initialize_to_block(11);
+		note_blocks(12, 1);
+		// THEN only the block authored before the redraw is counted
+		assert_eq!(drawn(), Some(vec![]));
+		assert_eq!(counts(), vec![(12, 1)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::MaxCollatorsSet { max: CollatorDraw::None },
+				Event::CollatorsDrawn { era: 2, external_len: 3, drawn_len: 0, new_external: true },
+			]
+		);
+
+		// WHEN the next report block comes
+		initialize_to_block(20);
+		// THEN it carries that block, listed with the earlier reports
+		assert_eq!(reported_entries(), vec![(10, 3), (12, 1), (12, 2)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 3,
+					drawn_len: 0,
+					new_external: false
+				},
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 3,
+					drawn_len: 0,
+					new_external: false
+				},
+				Event::BlocksReported { authors: 1, reported: 1 },
+			]
+		);
+	});
+}
+
+#[test]
+fn counts_survive_redraws_until_a_report_is_accepted() {
+	build_and_execute(|| {
+		// GIVEN a cap of one and the set of era 1 of 10 and 11, with only 10 drawn
+		// AND a reporter that rejects its first call
+		FailingReportCall::set(Some(1));
+		initialize_to_block(1);
+		set_cap(CollatorDraw::UpTo(1));
+		set_keys(10);
+		assert_ok!(receive(1, vec![10, 11]));
+		initialize_to_block(3);
+		assert_eq!(drawn(), Some(vec![10]));
+		events_since_last_call();
+
+		// WHEN 10 authors 2 blocks and the report of block 5 is rejected
+		note_blocks(10, 2);
+		initialize_to_block(5);
+		// THEN the counts of 10 are kept
+		assert_eq!(counts(), vec![(10, 2)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![Event::BlocksReportFailed { kept: 1, dropped: 0 }]
+		);
+
+		// WHEN 10 removes its keys
+		// AND 11 registers its keys
+		// AND the set of era 2 of 10 and 11 is received
+		assert_ok!(Session::purge_keys(RuntimeOrigin::signed(10)));
+		set_keys(11);
+		assert_ok!(receive(2, vec![10, 11]));
+		initialize_to_block(7);
+		// THEN 11 is drawn and the counts of 10 are kept
+		assert_eq!(drawn(), Some(vec![11]));
+		assert_eq!(counts(), vec![(10, 2)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::ValidatorSetReceived { era: 2, count: 2 },
+				Event::CollatorsDrawn { era: 2, external_len: 2, drawn_len: 1, new_external: true },
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 2,
+					drawn_len: 1,
+					new_external: false
+				},
+			]
+		);
+
+		// WHEN 11 authors a block and the report of block 10 is accepted
+		note_blocks(11, 1);
+		initialize_to_block(10);
+		// THEN it carries 10's blocks under the draw of era 1 and 11's under the draw of era 2
+		assert_eq!(reported_entries(), vec![(10, 2), (11, 1)]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 2,
+					drawn_len: 1,
+					new_external: false
+				},
+				Event::BlocksReported { authors: 2, reported: 2 },
+			]
+		);
 	});
 }
 
 #[test]
 fn report_of_the_whole_set_is_one_call() {
 	build_and_execute(|| {
-		// GIVEN a set of `MaxValidators` validators, each of which authored a block
+		// GIVEN a set of `MaxValidators` validators, all drawn
+		// AND each of them authored a block
 		let max = <<Test as Config>::MaxValidators as frame_support::traits::Get<u32>>::get();
 		let validators = (100..100 + max as u64).collect::<Vec<_>>();
 		initialize_to_block(1);
 		assert_ok!(receive(1, validators.clone()));
+		initialize_to_block(3);
+		// The validators have no keys, so the test writes the draw once the set is enacted.
+		DrawnCollators::<Test>::put(EraCollators {
+			era: 1,
+			collators: validators.clone().try_into().unwrap(),
+		});
 		validators.iter().for_each(|&v| note_blocks(v, 1));
 
 		// WHEN the report block comes
@@ -1372,36 +1585,41 @@ fn report_of_the_whole_set_is_one_call() {
 #[test]
 fn failed_report_keeps_the_counts_of_the_stored_set_only() {
 	build_and_execute(|| {
-		// GIVEN counts of three validators and of invulnerable 1, and a reporter that rejects its
-		// first call after recording it
+		// GIVEN counts of the drawn 10, 11, 12 and 13
+		// AND a reporter that records its first call and rejects it
 		FailingReportCall::set(Some(1));
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10, 11, 12]));
+		draw_with_keys(1, vec![10, 11, 12, 13]);
 		note_blocks(10, 1);
 		note_blocks(11, 2);
 		note_blocks(12, 3);
-		// non-validator who authored a block.
-		note_blocks(1, 1);
+		note_blocks(13, 1);
+		// AND the set of era 2 without 13 arrives before the report block
+		assert_ok!(receive(2, vec![10, 11, 12]));
+		events_since_last_call();
 
 		// WHEN the report block comes
 		initialize_to_block(5);
 
-		// THEN the rejected report is rolled back, the counts of the validators are kept and the
-		// count of invulnerable 1 is dropped
+		// THEN the rejected report is rolled back
+		// AND the counts of the validators in the set are kept
+		// AND the count of 13 is dropped
 		assert_eq!(ReportCalls::get(), 1);
 		assert!(reported().is_empty());
 		assert_eq!(counts(), vec![(10, 1), (11, 2), (12, 3)]);
-		System::assert_has_event(Event::BlocksReportFailed { kept: 3, dropped: 1 }.into());
-
-		// WHEN more blocks are authored and the reporter accepts the next report
-		note_blocks(10, 4);
-		note_blocks(1, 2);
-		initialize_to_block(10);
-
-		// THEN it carries the sum of both periods, so nothing is lost or reported twice
-		assert_eq!(reported_entries(), vec![(10, 5), (11, 2), (12, 3)]);
-		assert_eq!(counts(), vec![]);
-		System::assert_has_event(Event::BlocksReported { authors: 4, reported: 3 }.into());
+		assert_eq!(
+			events_since_last_call(),
+			vec![
+				Event::CollatorsDrawn { era: 2, external_len: 3, drawn_len: 3, new_external: true },
+				Event::CollatorsDrawn {
+					era: 2,
+					external_len: 3,
+					drawn_len: 3,
+					new_external: false
+				},
+				Event::BlocksReportFailed { kept: 3, dropped: 1 },
+			]
+		);
 	});
 }
 
@@ -1410,7 +1628,7 @@ fn report_handles_at_most_max_entries_per_report_entries() {
 	build_and_execute(|| {
 		// GIVEN four counted validators, and a `MaxEntriesPerReport` of two
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10, 11, 12, 13]));
+		draw_with_keys(1, vec![10, 11, 12, 13]);
 		[10, 11, 12, 13].into_iter().for_each(|v| note_blocks(v, 1));
 		MaxEntriesPerReport::set(2);
 
@@ -1431,10 +1649,10 @@ fn report_handles_at_most_max_entries_per_report_entries() {
 #[test]
 fn counts_of_a_validator_that_left_the_set_are_dropped_at_the_next_report() {
 	build_and_execute(|| {
-		// GIVEN the set of era 1 with 10 and 11, both of which authored blocks since the last
-		// report
+		// GIVEN the set of era 1 with 10 and 11, both drawn
+		// AND both authored blocks since the last report
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10, 11]));
+		draw_with_keys(1, vec![10, 11]);
 		note_blocks(10, 2);
 		note_blocks(11, 3);
 
@@ -1454,14 +1672,15 @@ fn counts_of_a_validator_that_left_the_set_are_dropped_at_the_next_report() {
 fn report_with_an_undecodable_stored_set_drops_every_count() {
 	// The stored set breaks the invariants, so the test does not check them at its end.
 	new_test_ext().execute_with(|| {
-		// GIVEN 10 authored blocks and the stored set no longer decodes
+		// GIVEN the drawn 10 authored blocks and the stored set no longer decodes
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		note_blocks(10, 2);
 		frame_support::storage::unhashed::put_raw(
 			&ExternalValidatorSet::<Test>::hashed_key(),
 			&(1u32, (0..51u64).collect::<Vec<_>>()).encode(),
 		);
+		events_since_last_call();
 
 		// WHEN the counts are reported
 		ValidatorCollators::report_blocks(AuthoredBlocks::<Test>::count());
@@ -1469,7 +1688,25 @@ fn report_with_an_undecodable_stored_set_drops_every_count() {
 		// THEN nothing reaches the reporter and every count is dropped, as without a stored set
 		assert!(reported().is_empty());
 		assert_eq!(counts(), vec![]);
-		System::assert_last_event(Event::BlocksReported { authors: 1, reported: 0 }.into());
+		assert_eq!(
+			events_since_last_call(),
+			vec![Event::BlocksReported { authors: 1, reported: 0 }]
+		);
+
+		// GIVEN 10 authored blocks again and no set is stored
+		note_blocks(10, 2);
+		ExternalValidatorSet::<Test>::kill();
+
+		// WHEN the counts are reported
+		ValidatorCollators::report_blocks(AuthoredBlocks::<Test>::count());
+
+		// THEN nothing reaches the reporter and every count is dropped
+		assert!(reported().is_empty());
+		assert_eq!(counts(), vec![]);
+		assert_eq!(
+			events_since_last_call(),
+			vec![Event::BlocksReported { authors: 1, reported: 0 }]
+		);
 	});
 }
 
@@ -1498,11 +1735,11 @@ fn block_at(time: u64) {
 fn reports_once_before_the_expected_era_end() {
 	build_and_execute(|| {
 		// GIVEN an expected era of 1000 ms, a margin of 100 ms, no report period in the test
-		// blocks, and the set of 10 received at time 0
+		// blocks, and the set of 10 received and drawn at time 0
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
 		assert_eq!((ExpectedEraDuration::<Test>::get(), ReportMargin::<Test>::get()), (1000, 100));
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		assert_eq!(ExternalSetReceivedAt::<Test>::get(), Some(0));
 
 		// WHEN blocks run up to time 899
@@ -1543,11 +1780,9 @@ fn reports_once_before_the_expected_era_end() {
 fn report_timing_edge_cases() {
 	// The early report and a `ReportPeriod` block in the same block report once.
 	build_and_execute(|| {
-		// GIVEN the default period of 5 blocks and a set received at time 0
+		// GIVEN the default period of 5 blocks and a set received and drawn at time 0
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10]));
-		block_at(0);
-		block_at(0);
+		draw_with_keys(1, vec![10]);
 		block_at(0);
 		assert_eq!(reports(), 0);
 		Now::set(900);
@@ -1574,39 +1809,43 @@ fn report_timing_edge_cases() {
 
 	// A rejected early report is not retried, and the next `ReportPeriod` block carries its counts.
 	build_and_execute(|| {
-		// GIVEN the default period of 5 blocks, a set received at time 0 and a reporter that
-		// rejects its first call
+		// GIVEN the default period of 5 blocks and a set received and drawn at time 0
+		// AND no counts up to block 5
+		// AND a reporter that rejects its first call
 		FailingReportCall::set(Some(1));
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10]));
-		// WHEN block 2 runs at the due time
+		draw_with_keys(1, vec![10]);
+		initialize_to_block(5);
+		// WHEN block 6 runs at the due time
 		block_at(900);
 		// THEN the report fails, the arrival is removed and the counts are kept
 		System::assert_has_event(Event::BlocksReportFailed { kept: 1, dropped: 0 }.into());
 		assert_eq!(ExternalSetReceivedAt::<Test>::get(), None);
 		assert_eq!(counts(), vec![(10, 1)]);
-		// WHEN blocks 3 and 4 run
+		// WHEN blocks 7 to 9 run
 		block_at(1000);
 		block_at(1100);
+		block_at(1150);
 		// THEN the reporter is not called again
 		assert_eq!(ReportCalls::get(), 1);
-		// WHEN block 5, a multiple of the period, runs
+		// WHEN block 10, a multiple of the period, runs
 		block_at(1200);
 		// THEN the reporter accepts the counts of every block since the failed report
 		assert_eq!(ReportCalls::get(), 2);
-		assert_eq!(reported_entries(), vec![(10, 4)]);
+		assert_eq!(reported_entries(), vec![(10, 5)]);
 		assert_eq!(counts(), vec![]);
 		System::assert_has_event(Event::BlocksReported { authors: 1, reported: 1 }.into());
 	});
 
 	// A margin above half of the expected era reports in the middle of the expected era.
 	build_and_execute(|| {
-		// GIVEN an expected era of 100 ms, a margin of 200 ms and a set received at time 0
+		// GIVEN an expected era of 100 ms, a margin of 200 ms and a set received and drawn at
+		// time 0
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
 		assert_ok!(ValidatorCollators::set_expected_era_duration(root(), 100));
 		assert_ok!(ValidatorCollators::set_report_margin(root(), 200));
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		// WHEN blocks run at 49 and 50 ms
 		// THEN the report is made at 50 ms, after the arrival
 		block_at(49);
@@ -1617,10 +1856,10 @@ fn report_timing_edge_cases() {
 
 	// A set that arrives before the due time of the previous one replaces its arrival.
 	build_and_execute(|| {
-		// GIVEN a set received at time 0, due at 900
+		// GIVEN a set received and drawn at time 0, due at 900
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		// WHEN the next set arrives at 500
 		Now::set(500);
 		assert_ok!(receive(2, vec![10]));
@@ -1635,25 +1874,23 @@ fn report_timing_edge_cases() {
 	build_and_execute(|| {
 		// GIVEN a stored set without an arrival, as after the upgrade that adds the timing
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		ExternalSetReceivedAt::<Test>::kill();
-		// WHEN blocks 2 to 4 run long past any due time
-		block_at(10_000);
-		block_at(10_000);
+		// WHEN block 4 runs long past any due time
 		block_at(10_000);
 		// THEN nothing is reported until block 5, a multiple of the period
 		assert_eq!(reports(), 0);
 		block_at(10_000);
 		assert_eq!(reports(), 1);
-		assert_eq!(reported_entries(), vec![(10, 4)]);
+		assert_eq!(reported_entries(), vec![(10, 2)]);
 	});
 
 	// A change of `ReportMargin` after the arrival moves the due time.
 	build_and_execute(|| {
-		// GIVEN a set received at time 0, due at 900 with the default margin
+		// GIVEN a set received and drawn at time 0, due at 900 with the default margin
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		// WHEN the margin is raised to 300
 		assert_ok!(ValidatorCollators::set_report_margin(root(), 300));
 		// THEN the report is made at 700
@@ -1667,12 +1904,12 @@ fn report_timing_edge_cases() {
 	// used up to `MaxReportMargin`.
 	build_and_execute(|| {
 		// GIVEN an expected era of 2000 ms, a stored margin of 600 ms above the maximum of
-		// 500 ms, and a set received at time 0
+		// 500 ms, and a set received and drawn at time 0
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
 		assert_ok!(ValidatorCollators::set_expected_era_duration(root(), 2000));
 		ReportMargin::<Test>::put(600);
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		// WHEN blocks run at 1499 and 1500 ms
 		// THEN the report is made at 1500 ms, with the margin capped
 		block_at(1499);
@@ -1686,29 +1923,29 @@ fn report_timing_edge_cases() {
 #[test]
 fn report_that_does_not_fit_the_meter_is_postponed() {
 	build_and_execute(|| {
-		// GIVEN 10 authored a block, and the early report of its set, received at time 0, is due
-		// at time 900
+		// GIVEN the drawn 10 authored a block
+		// AND its set was received at time 0, so the early report is due at time 900
 		initialize_to_block(1);
 		assert_ok!(ValidatorCollators::set_report_period(root(), 1000));
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		note_blocks(10, 1);
 		Now::set(900);
 		let checks = <Test as Config>::WeightInfo::on_poll();
 		let full = checks.saturating_add(ValidatorCollators::report_weight(1));
 
-		// WHEN block 2 has no room for the checks
-		System::set_block_number(2);
+		// WHEN block 4 has no room for the checks
+		System::set_block_number(4);
 		let mut meter = WeightMeter::with_limit(Weight::zero());
-		ValidatorCollators::on_poll(2, &mut meter);
+		ValidatorCollators::on_poll(4, &mut meter);
 		// THEN the reporter is not called, nothing is charged and the early report stays due
 		assert_eq!(ReportCalls::get(), 0);
 		assert_eq!(meter.consumed(), Weight::zero());
 		assert_eq!(ExternalSetReceivedAt::<Test>::get(), Some(0));
 
-		// WHEN block 3 has room for the checks only
-		System::set_block_number(3);
+		// WHEN block 5 has room for the checks only
+		System::set_block_number(5);
 		let mut meter = WeightMeter::with_limit(checks);
-		ValidatorCollators::on_poll(3, &mut meter);
+		ValidatorCollators::on_poll(5, &mut meter);
 		// THEN the reporter is not called, only the checks are charged, and the counts are kept
 		// for the early report, which stays due
 		assert_eq!(ReportCalls::get(), 0);
@@ -1716,10 +1953,10 @@ fn report_that_does_not_fit_the_meter_is_postponed() {
 		assert_eq!(counts(), vec![(10, 1)]);
 		assert_eq!(ExternalSetReceivedAt::<Test>::get(), Some(0));
 
-		// WHEN block 4 has room for the report
-		System::set_block_number(4);
+		// WHEN block 6 has room for the report
+		System::set_block_number(6);
 		let mut meter = WeightMeter::with_limit(full);
-		ValidatorCollators::on_poll(4, &mut meter);
+		ValidatorCollators::on_poll(6, &mut meter);
 		// THEN the reporter gets the counts once, the report is charged, and the arrival is
 		// removed
 		assert_eq!(ReportCalls::get(), 1);
@@ -1734,9 +1971,9 @@ fn setters_are_bounded_and_announced() {
 	build_and_execute(|| {
 		let max_margin =
 			<<Test as Config>::MaxReportMargin as frame_support::traits::Get<u64>>::get();
-		// GIVEN validator 10 authored a block
+		// GIVEN the drawn validator 10 authored a block
 		initialize_to_block(1);
-		assert_ok!(receive(1, vec![10]));
+		draw_with_keys(1, vec![10]);
 		note_blocks(10, 1);
 
 		// WHEN the update origin sets a zero period, a zero margin, a margin above the maximum
@@ -1763,10 +2000,10 @@ fn setters_are_bounded_and_announced() {
 		assert_ok!(ValidatorCollators::set_report_period(root(), 3));
 		System::assert_last_event(Event::ReportPeriodSet { period: 3 }.into());
 		assert_eq!(ReportPeriod::<Test>::get(), 3);
-		// THEN the next report is made at block 3
-		initialize_to_block(2);
+		// THEN the next report is made at block 6
+		initialize_to_block(5);
 		assert!(reported().is_empty());
-		initialize_to_block(3);
+		initialize_to_block(6);
 		assert_eq!(reported_entries(), vec![(10, 1)]);
 
 		// WHEN it sets the smallest and the largest margin, and the smallest duration

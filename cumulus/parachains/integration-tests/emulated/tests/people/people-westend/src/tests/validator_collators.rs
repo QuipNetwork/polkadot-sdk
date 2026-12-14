@@ -288,16 +288,19 @@ fn people_reports_authored_blocks_to_asset_hub() {
 	let invulnerable = invulnerables()[0].0.clone();
 	let people = PeopleWestend::para_id();
 
-	// GIVEN era 1 is active on Asset Hub with Alice exposed, and People's blocks earn 5 points
+	// GIVEN era 1 is active on Asset Hub with Alice and Bob exposed
+	// AND each People block earns 5 points
 	AssetHubWestend::execute_with(|| {
 		pallet_staking_async::ActiveEra::<AssetHubRuntime>::put(
 			pallet_staking_async::ActiveEraInfo { index: 1, start: Some(0) },
 		);
-		pallet_staking_async::session_rotation::Eras::<AssetHubRuntime>::upsert_exposure(
-			1,
-			&alice,
-			pallet_staking_async::Exposure { total: 1, own: 1, others: vec![] },
-		);
+		for who in [&alice, &bob] {
+			pallet_staking_async::session_rotation::Eras::<AssetHubRuntime>::upsert_exposure(
+				1,
+				who,
+				pallet_staking_async::Exposure { total: 1, own: 1, others: vec![] },
+			);
+		}
 		assert_ok!(pallet_staking_async_points_converter::Pallet::<AssetHubRuntime>::set_points_per_service(
 			<AssetHubWestend as Chain>::RuntimeOrigin::root(),
 			people,
@@ -306,9 +309,10 @@ fn people_reports_authored_blocks_to_asset_hub() {
 		));
 	});
 
-	// AND People stores the set of Alice and Bob, Alice authored 3 blocks, Bob 1 and an
-	// invulnerable 2, and the next block is a report block. People drops the invulnerable, which
-	// is not in its set, and Asset Hub drops Bob, who is in People's set but not exposed.
+	// AND People stores the set of Alice and Bob and draws Alice only
+	// AND Alice authored 3 blocks, Bob 1 and an invulnerable 2
+	// AND the next block is a report block
+	// Only Alice's blocks are counted, since only Alice is drawn.
 	PeopleWestend::execute_with(|| {
 		assert_ok!(PeopleValidatorCollators::set_validators(
 			<PeopleWestend as Chain>::RuntimeOrigin::root(),
@@ -319,6 +323,10 @@ fn people_reports_authored_blocks_to_asset_hub() {
 				.try_into()
 				.unwrap(),
 		));
+		DrawnCollators::<PeopleRuntime>::put(pallet_validator_collators::EraCollators {
+			era: 1,
+			collators: vec![alice.clone()].try_into().unwrap(),
+		});
 		let note = |who: &AccountId, blocks: u32| {
 			(0..blocks).for_each(|_| {
 				<PeopleValidatorCollators as pallet_authorship::EventHandler<_, _>>::note_author(
@@ -347,29 +355,29 @@ fn people_reports_authored_blocks_to_asset_hub() {
 			PeopleWestend,
 			vec![
 				RuntimeEvent::ValidatorCollators(
-					pallet_validator_collators::Event::BlocksReported { reported: 2, .. }
+					pallet_validator_collators::Event::BlocksReported { authors: 1, reported: 1 }
 				) => {},
 			]
 		);
 		assert_eq!(pallet_validator_collators::AuthoredBlocks::<PeopleRuntime>::count(), 0);
 	});
 
-	// THEN Asset Hub credits Alice's blocks with People's points per service, drops Bob's and
-	// credits nobody else
+	// THEN Asset Hub credits Alice's blocks with People's points per service
+	// AND credits nobody else
 	AssetHubWestend::execute_with(|| {
 		type RuntimeEvent = <AssetHubWestend as Chain>::RuntimeEvent;
 		assert_expected_events!(
 			AssetHubWestend,
 			vec![
 				RuntimeEvent::StakingPointsConverter(
-					pallet_staking_async_points_converter::Event::BlocksCredited { source, blocks: 4 }
+					pallet_staking_async_points_converter::Event::BlocksCredited { source, blocks: 3 }
 				) => { source: *source == people, },
 				RuntimeEvent::Staking(
 					pallet_staking_async::Event::ServicePointsCredited {
 						service: ServiceKind::Collation,
 						era: 1,
 						credited: 1,
-						dropped: 1,
+						dropped: 0,
 					}
 				) => {},
 			]

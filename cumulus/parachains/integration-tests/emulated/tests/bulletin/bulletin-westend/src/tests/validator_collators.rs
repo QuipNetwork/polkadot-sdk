@@ -189,9 +189,9 @@ fn bulletin_reports_authored_blocks_to_asset_hub() {
 		));
 	});
 
-	// AND Bulletin stores the set of Alice and Bob, Alice authored 3 blocks, Bob 1 and an
-	// invulnerable 2, and the next block is a report block. Bulletin drops the invulnerable,
-	// which is not in its set, and Asset Hub drops Bob, who is in Bulletin's set but not exposed.
+	// AND Bulletin stores and draws the set of Alice and Bob, Alice authored 3 blocks, Bob 1 and
+	// an invulnerable 2, and the next block is a report block. Bulletin drops the invulnerable,
+	// which is not drawn, and Asset Hub drops Bob, who is drawn on Bulletin but not exposed.
 	BulletinWestendNet::execute_with(|| {
 		assert_ok!(BulletinValidatorCollators::set_validators(
 			<BulletinWestendNet as Chain>::RuntimeOrigin::root(),
@@ -200,6 +200,12 @@ fn bulletin_reports_authored_blocks_to_asset_hub() {
 				.try_into()
 				.expect("two validators fit `MaxValidators`"),
 		));
+		DrawnCollators::<BulletinRuntime>::put(pallet_validator_collators::EraCollators {
+			era: 1,
+			collators: vec![alice.clone(), bob.clone()]
+				.try_into()
+				.expect("two validators fit `MaxValidators`"),
+		});
 		let note = |who: &AccountId, blocks: u32| {
 			(0..blocks).for_each(|_| {
 				<BulletinValidatorCollators as pallet_authorship::EventHandler<_, _>>::note_author(

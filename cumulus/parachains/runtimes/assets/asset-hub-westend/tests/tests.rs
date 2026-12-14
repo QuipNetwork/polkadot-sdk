@@ -4701,12 +4701,19 @@ fn own_blocks_are_credited_to_staking_under_this_chain_id() {
 			5
 		));
 		assert_ok!(ValidatorCollators::receive_validator_set(1, [alice.clone(), bob.clone()]));
-		// AND Alice authored 3 blocks here
+		// AND Alice is drawn and authored 3 blocks here, and Bob, not drawn, authored 1
+		pallet_validator_collators::DrawnCollators::<Runtime>::put(
+			pallet_validator_collators::EraCollators {
+				era: 1,
+				collators: vec![alice.clone()].try_into().unwrap(),
+			},
+		);
 		for _ in 0..3 {
 			<ValidatorCollators as pallet_authorship::EventHandler<_, _>>::note_author(
 				alice.clone(),
 			);
 		}
+		<ValidatorCollators as pallet_authorship::EventHandler<_, _>>::note_author(bob.clone());
 		// WHEN the report block comes
 		let period = pallet_validator_collators::ReportPeriod::<Runtime>::get();
 		frame_system::Pallet::<Runtime>::reset_events();

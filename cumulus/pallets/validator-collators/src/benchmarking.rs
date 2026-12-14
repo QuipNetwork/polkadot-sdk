@@ -27,7 +27,7 @@ use frame_benchmarking::{account, v2::*, BenchmarkError};
 use frame_support::{
 	traits::{EnsureOrigin, Get, Hooks},
 	weights::WeightMeter,
-	BoundedBTreeSet,
+	BoundedBTreeSet, BoundedVec,
 };
 use frame_system::pallet_prelude::BlockNumberFor;
 use sp_runtime::traits::Saturating;
@@ -133,10 +133,19 @@ mod benchmarks {
 		Ok(())
 	}
 
-	/// The first block of an author, which inserts its entry and bumps the counter.
+	/// The first block of a drawn author, which inserts its entry and bumps the counter. The draw
+	/// holds `MaxValidators` collators and the author is the last, so the read and the search are
+	/// the largest.
 	#[benchmark]
-	fn note_author() {
-		let author: T::AccountId = account("author", 0, 0);
+	fn note_author() -> Result<(), BenchmarkError> {
+		let collators = (0..T::MaxValidators::get())
+			.map(|i| account("author", i, 0))
+			.collect::<Vec<T::AccountId>>();
+		let author = collators.last().cloned().ok_or(BenchmarkError::Stop("no drawn collator"))?;
+		DrawnCollators::<T>::put(EraCollators {
+			era: 0,
+			collators: BoundedVec::truncate_from(collators),
+		});
 
 		#[block]
 		{
@@ -144,6 +153,7 @@ mod benchmarks {
 		}
 
 		assert_eq!(AuthoredBlocks::<T>::get(&author), 1);
+		Ok(())
 	}
 
 	/// A block at a multiple of `ReportPeriod` that makes the early report of the stored set with
