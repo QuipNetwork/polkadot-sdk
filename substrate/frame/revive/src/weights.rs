@@ -201,6 +201,16 @@ pub trait WeightInfo {
 	fn bn128_mul() -> Weight;
 	fn bn128_pairing(n: u32, ) -> Weight;
 	fn blake2f(n: u32, ) -> Weight;
+	fn modexp_odd_32(e: u32, ) -> Weight;
+	fn modexp_odd_128(e: u32, ) -> Weight;
+	fn modexp_odd_256(e: u32, ) -> Weight;
+	fn modexp_odd_512(e: u32, ) -> Weight;
+	fn modexp_odd_1024(e: u32, ) -> Weight;
+	fn modexp_even_32(e: u32, ) -> Weight;
+	fn modexp_even_128(e: u32, ) -> Weight;
+	fn modexp_even_256(e: u32, ) -> Weight;
+	fn modexp_even_512(e: u32, ) -> Weight;
+	fn modexp_even_1024(e: u32, ) -> Weight;
 	fn seal_ecdsa_to_eth_address() -> Weight;
 	fn evm_jumpdest_opcode(r: u32, ) -> Weight;
 	fn evm_jump_opcode(r: u32, ) -> Weight;
@@ -1974,6 +1984,106 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 		Weight::from_parts(1_550_841, 0)
 			// Standard Error: 2
 			.saturating_add(Weight::from_parts(29_827, 0).saturating_mul(n.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_32(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 37_810_000 picoseconds.
+		Weight::from_parts(40_339_365, 0)
+			// Standard Error: 12_343
+			.saturating_add(Weight::from_parts(18_721_227, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_128(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 184_953_000 picoseconds.
+		Weight::from_parts(191_360_205, 0)
+			// Standard Error: 20_247
+			.saturating_add(Weight::from_parts(124_929_162, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_256(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 676_564_000 picoseconds.
+		Weight::from_parts(696_078_333, 0)
+			// Standard Error: 132_246
+			.saturating_add(Weight::from_parts(494_298_970, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_512(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 2_706_690_000 picoseconds.
+		Weight::from_parts(2_729_491_879, 0)
+			// Standard Error: 133_603
+			.saturating_add(Weight::from_parts(2_009_596_556, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_1024(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 10_887_795_000 picoseconds.
+		Weight::from_parts(10_909_913_768, 0)
+			// Standard Error: 719_317
+			.saturating_add(Weight::from_parts(8_154_381_039, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_32(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 12_492_000 picoseconds.
+		Weight::from_parts(18_409_288, 0)
+			// Standard Error: 2_197
+			.saturating_add(Weight::from_parts(1_874_702, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_128(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 18_799_000 picoseconds.
+		Weight::from_parts(27_973_717, 0)
+			// Standard Error: 2_329
+			.saturating_add(Weight::from_parts(6_661_145, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_256(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 24_117_000 picoseconds.
+		Weight::from_parts(34_389_204, 0)
+			// Standard Error: 2_606
+			.saturating_add(Weight::from_parts(20_487_549, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_512(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 28_404_000 picoseconds.
+		Weight::from_parts(43_566_007, 0)
+			// Standard Error: 9_802
+			.saturating_add(Weight::from_parts(68_653_462, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_1024(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 11_892_000 picoseconds.
+		Weight::from_parts(90_328_706, 0)
+			// Standard Error: 84_393
+			.saturating_add(Weight::from_parts(238_565_724, 0).saturating_mul(e.into()))
 	}
 	fn seal_ecdsa_to_eth_address() -> Weight {
 		// Proof Size summary in bytes:
@@ -4820,6 +4930,106 @@ impl WeightInfo for () {
 		Weight::from_parts(1_550_841, 0)
 			// Standard Error: 2
 			.saturating_add(Weight::from_parts(29_827, 0).saturating_mul(n.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_32(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 37_810_000 picoseconds.
+		Weight::from_parts(40_339_365, 0)
+			// Standard Error: 12_343
+			.saturating_add(Weight::from_parts(18_721_227, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_128(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 184_953_000 picoseconds.
+		Weight::from_parts(191_360_205, 0)
+			// Standard Error: 20_247
+			.saturating_add(Weight::from_parts(124_929_162, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_256(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 676_564_000 picoseconds.
+		Weight::from_parts(696_078_333, 0)
+			// Standard Error: 132_246
+			.saturating_add(Weight::from_parts(494_298_970, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_512(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 2_706_690_000 picoseconds.
+		Weight::from_parts(2_729_491_879, 0)
+			// Standard Error: 133_603
+			.saturating_add(Weight::from_parts(2_009_596_556, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 31]`.
+	fn modexp_odd_1024(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 10_887_795_000 picoseconds.
+		Weight::from_parts(10_909_913_768, 0)
+			// Standard Error: 719_317
+			.saturating_add(Weight::from_parts(8_154_381_039, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_32(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 12_492_000 picoseconds.
+		Weight::from_parts(18_409_288, 0)
+			// Standard Error: 2_197
+			.saturating_add(Weight::from_parts(1_874_702, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_128(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 18_799_000 picoseconds.
+		Weight::from_parts(27_973_717, 0)
+			// Standard Error: 2_329
+			.saturating_add(Weight::from_parts(6_661_145, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_256(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 24_117_000 picoseconds.
+		Weight::from_parts(34_389_204, 0)
+			// Standard Error: 2_606
+			.saturating_add(Weight::from_parts(20_487_549, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_512(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 28_404_000 picoseconds.
+		Weight::from_parts(43_566_007, 0)
+			// Standard Error: 9_802
+			.saturating_add(Weight::from_parts(68_653_462, 0).saturating_mul(e.into()))
+	}
+	/// The range of component `e` is `[0, 1023]`.
+	fn modexp_even_1024(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `0`
+		// Minimum execution time: 11_892_000 picoseconds.
+		Weight::from_parts(90_328_706, 0)
+			// Standard Error: 84_393
+			.saturating_add(Weight::from_parts(238_565_724, 0).saturating_mul(e.into()))
 	}
 	fn seal_ecdsa_to_eth_address() -> Weight {
 		// Proof Size summary in bytes:

@@ -24,6 +24,8 @@ mod runtime_costs;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub use runtime_costs::BENCH_MIN_EVM_INIT_CODE_LEN;
+#[cfg(any(test, feature = "runtime-benchmarks"))]
+pub use runtime_costs::NUM_BIGINT_DIGIT_BITS;
 pub use runtime_costs::{RuntimeCosts, StorageAccessKind, TransferAccessKind};
 
 use crate::{

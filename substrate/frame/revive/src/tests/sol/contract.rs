@@ -98,34 +98,106 @@ fn staticcall_works(caller_type: FixtureType, callee_type: FixtureType) {
 	});
 }
 
-#[test_case(FixtureType::Solc)]
-#[test_case(FixtureType::Resolc)]
-fn modexp_with_empty_modulus_is_charged(caller_type: FixtureType) {
+/// Returns the input of the modexp precompile: the three lengths, then the three values.
+fn modexp_input(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
+	[base.len(), exponent.len(), modulus.len()]
+		.into_iter()
+		.flat_map(|len| U256::from(len).to_be_bytes::<32>())
+		.chain(base.iter().chain(exponent).chain(modulus).copied())
+		.collect()
+}
+
+/// Calls the modexp precompile through `Caller::staticCall` with a `gas` limit.
+///
+/// Returns the decoded result of `staticCall` and the traced gas used by the precompile call.
+fn modexp_static_call(
+	caller_addr: H160,
+	data: Vec<u8>,
+	gas: u64,
+) -> (Caller::staticCallReturn, u64) {
+	use crate::{evm::CallTracer, tracing::trace};
+
+	let mut tracer = CallTracer::new(Default::default());
+	let result = trace(&mut tracer, || {
+		builder::bare_call(caller_addr)
+			.data(
+				Caller::staticCallCall {
+					_callee: H160::from_low_u64_be(5).0.into(),
+					_data: data.into(),
+					_gas: gas,
+				}
+				.abi_encode(),
+			)
+			.build_and_unwrap_result()
+	});
+	let result = Caller::staticCallCall::abi_decode_returns(&result.data).unwrap();
+	(result, tracer.collect_trace().unwrap().calls[0].gas_used)
+}
+
+/// Returns the Ethereum gas of the modexp charge with these inputs.
+fn modexp_eth_gas(exp_bits: u32, mod_len: u32, mod_is_even: bool) -> u64 {
 	use crate::{
-		evm::CallTracer,
 		metering::{SignedGas, Token},
-		tracing::trace,
 		vm::RuntimeCosts,
 	};
 
-	let (caller_code, _) = compile_module_with_type("Caller", caller_type).unwrap();
-	let modexp = H160::from_low_u64_be(5);
+	let cost = RuntimeCosts::Modexp { exp_bits, mod_len, mod_is_even };
+	let fee = <Test as Config>::FeeInfo::weight_to_fee_average(&Token::<Test>::weight(&cost));
+	u64::try_from(SignedGas::<Test>::from_weight_fee(fee).to_ethereum_gas().unwrap()).unwrap()
+}
 
-	// 32 byte base and exponent with an empty modulus. EIP-2565 prices a zero exponent at 200
-	// gas and an all-0xff one at 1360.
-	let input = |exp_byte: u8| {
-		let mut input = vec![0u8; 96];
-		input[31] = 32;
-		input[63] = 32;
-		input.extend([0xff; 32]);
-		input.extend([exp_byte; 32]);
-		input
-	};
-	let to_eth_gas = |gas: u64| {
-		let fee = <Test as Config>::FeeInfo::weight_to_fee_average(&Token::<Test>::weight(
-			&RuntimeCosts::Modexp(gas),
-		));
-		SignedGas::<Test>::from_weight_fee(fee).to_ethereum_gas().unwrap() as u64
+/// Tests that a call with an empty modulus is charged for its exponent.
+///
+/// The calls have a 32-byte base and an exponent of 32 zero or `0xff` bytes. A gas limit of half
+/// the charge for a 1024-byte exponent lets the zero exponent through and stops the 1024-byte one.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn modexp_with_empty_modulus_is_charged(caller_type: FixtureType) {
+	let (caller_code, _) = compile_module_with_type("Caller", caller_type).unwrap();
+	let input = |exp_byte: u8| modexp_input(&[0xff; 32], &[exp_byte; 32], &[]);
+
+	ExtBuilder::default().build().execute_with(|| {
+		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+
+		let Contract { addr: caller_addr, .. } =
+			builder::bare_instantiate(Code::Upload(caller_code)).build_and_unwrap_contract();
+
+		for (exp_byte, exp_bits) in [(0x00, 0), (0xff, 256)] {
+			let (result, gas_used) = modexp_static_call(caller_addr, input(exp_byte), u64::MAX);
+			assert!(result.success);
+			assert!(result.output.is_empty());
+			assert!(gas_used > 0, "an empty modulus must be charged");
+			assert_eq!(gas_used, modexp_eth_gas(exp_bits, 0, false));
+		}
+
+		let longest = modexp_input(&[0xff; 32], &[0xff; 1024], &[]);
+		let limit = modexp_eth_gas(8192, 0, false) / 2;
+		assert!(modexp_static_call(caller_addr, input(0x00), limit).0.success);
+		assert!(!modexp_static_call(caller_addr, longest, limit).0.success);
+	});
+}
+
+/// Tests that the modexp precompile is charged from its benchmarks.
+///
+/// The gas of each call must match its `RuntimeCosts::Modexp` weight and follow the charge's
+/// structure: one `num_bigint` digit is the unit of an odd exponent, a modulus between two
+/// benchmarked lengths is interpolated, a modulus up to 32 bytes pays the 32-byte benchmark, an
+/// even modulus is charged per exponent bit, and the base length does not count. A gas limit of
+/// half the charge for a 32-digit exponent lets the one-digit call through and stops the 32-digit
+/// one.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn modexp_is_charged_from_benchmarks(caller_type: FixtureType) {
+	use crate::vm::NUM_BIGINT_DIGIT_BITS;
+
+	let (caller_code, _) = compile_module_with_type("Caller", caller_type).unwrap();
+	let digit_bytes = usize::try_from(NUM_BIGINT_DIGIT_BITS / 8).unwrap();
+	let second_digit = iter::once(0x01).chain(iter::repeat_n(0, digit_bytes)).collect::<Vec<_>>();
+	let odd = |len: usize| vec![0xff; len];
+	let even = |len: usize| {
+		let mut modulus = vec![0xff; len];
+		modulus[len - 1] = 0xfe;
+		modulus
 	};
 
 	ExtBuilder::default().build().execute_with(|| {
@@ -134,34 +206,43 @@ fn modexp_with_empty_modulus_is_charged(caller_type: FixtureType) {
 		let Contract { addr: caller_addr, .. } =
 			builder::bare_instantiate(Code::Upload(caller_code)).build_and_unwrap_contract();
 
-		let static_call = |data: Vec<u8>, gas: u64| {
-			let mut tracer = CallTracer::new(Default::default());
-			let result = trace(&mut tracer, || {
-				builder::bare_call(caller_addr)
-					.data(
-						Caller::staticCallCall {
-							_callee: modexp.0.into(),
-							_data: data.into(),
-							_gas: gas,
-						}
-						.abi_encode(),
-					)
-					.build_and_unwrap_result()
-			});
-			let result = Caller::staticCallCall::abi_decode_returns(&result.data).unwrap();
-			(result, tracer.collect_trace().unwrap().calls[0].gas_used)
-		};
-
-		for (exp_byte, gas) in [(0x00, 200), (0xff, 1360)] {
-			let (result, gas_used) = static_call(input(exp_byte), u64::MAX);
+		let gas_used_with_base = |base: &[u8], exponent: &[u8], modulus: &[u8]| {
+			let (result, gas_used) =
+				modexp_static_call(caller_addr, modexp_input(base, exponent, modulus), u64::MAX);
 			assert!(result.success);
-			assert!(result.output.is_empty());
-			assert_eq!(gas_used, to_eth_gas(gas));
-		}
+			assert_eq!(result.output.len(), modulus.len());
+			gas_used
+		};
+		let gas_used =
+			|exponent: &[u8], modulus: &[u8]| gas_used_with_base(&[2], exponent, modulus);
 
-		// Enough for the 200 gas input but not for the 1360 gas one.
-		assert!(static_call(input(0x00), 10_000_000).0.success);
-		assert!(!static_call(input(0xff), 10_000_000).0.success);
+		let one_bit = gas_used(&[0x01], &odd(1024));
+		assert_eq!(one_bit, gas_used(&vec![0xff; digit_bytes], &odd(1024)), "one digit, any value");
+		assert_eq!(one_bit, modexp_eth_gas(1, 1024, false));
+		assert!(gas_used(&second_digit, &odd(1024)) > one_bit, "a second digit costs more");
+
+		let odd_32 = gas_used(&[0xff; 4], &odd(32));
+		let odd_48 = gas_used(&[0xff; 4], &odd(48));
+		let odd_128 = gas_used(&[0xff; 4], &odd(128));
+		assert!(odd_32 < odd_48 && odd_48 < odd_128, "48 bytes lies between the benchmarks");
+		assert_eq!(gas_used(&[0xff; 4], &odd(8)), odd_32, "8 bytes pays the 32-byte benchmark");
+
+		let even_32 = gas_used(&[0xff; 4], &even(32));
+		assert_eq!(even_32, modexp_eth_gas(32, 32, true));
+		assert_eq!(odd_32, modexp_eth_gas(32, 32, false));
+		assert_ne!(even_32, odd_32, "an even modulus uses the even benchmarks");
+
+		assert_eq!(
+			gas_used_with_base(&[0xff; 1024], &[0x01], &odd(1024)),
+			one_bit,
+			"the base length does not count",
+		);
+
+		let limit = modexp_eth_gas(32 * NUM_BIGINT_DIGIT_BITS, 1024, false) / 2;
+		let one_digit = modexp_input(&[2], &[0x01], &odd(1024));
+		let full = modexp_input(&[2], &vec![0xff; 32 * digit_bytes], &odd(1024));
+		assert!(modexp_static_call(caller_addr, one_digit, limit).0.success);
+		assert!(!modexp_static_call(caller_addr, full, limit).0.success);
 	});
 }
 

@@ -26,25 +26,19 @@ use crate::{
 	weightinfo_extension::OnFinalizeBlockParts,
 	weights::WeightInfo,
 };
-use frame_support::{
-	defensive_assert,
-	traits::Get,
-	weights::{Weight, constants::WEIGHT_REF_TIME_PER_SECOND},
-};
-
-/// Current approximation of the gas/s consumption considering
-/// EVM execution over compiled WASM (on 4.4Ghz CPU).
-/// Given the 2000ms Weight, from which 75% only are used for transactions,
-/// the total EVM execution gas limit is: GAS_PER_SECOND * 2 * 0.75 ~= 60_000_000.
-const GAS_PER_SECOND: u64 = 40_000_000;
-
-/// Approximate ratio of the amount of Weight per Gas.
-/// u64 works for approximations because Weight is a very small unit compared to
-/// gas.
-const WEIGHT_PER_GAS: u64 = WEIGHT_REF_TIME_PER_SECOND / GAS_PER_SECOND;
+use frame_support::{defensive_assert, traits::Get, weights::Weight};
 
 /// Smallest init code length the `evm_instantiate*` benchmarks run at.
 pub const BENCH_MIN_EVM_INIT_CODE_LEN: u32 = 1;
+
+/// Width in bits of a `num_bigint` digit on the build target.
+///
+/// `num_bigint` stores numbers in `u64` digits on targets with 64-bit pointers and in `u32` digits
+/// otherwise; this constant follows the same selection. The modexp arithmetic works on whole
+/// digits, and its odd-modulus path does constant work per exponent digit, so
+/// [`RuntimeCosts::Modexp`] counts the odd-modulus exponent and the modulus length in these
+/// digits.
+pub const NUM_BIGINT_DIGIT_BITS: u32 = if cfg!(target_pointer_width = "64") { 64 } else { 32 };
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[derive(Copy, Clone)]
@@ -204,8 +198,27 @@ pub enum RuntimeCosts {
 	Identity(u32),
 	/// Weight of calling `Blake2F` precompile for the given number of rounds.
 	Blake2F(u32),
-	/// Weight of calling `Modexp` precompile
-	Modexp(u64),
+	/// Weight of calling the `Modexp` precompile.
+	///
+	/// `exp_bits` is the bit length of the exponent value, `mod_len` the declared modulus length
+	/// in bytes, and `mod_is_even` selects the `modexp_even_*` benchmarks over the `modexp_odd_*`
+	/// ones. The benchmarks run with a 1024-byte base, the longest the precompile accepts, so the
+	/// weight covers every base length.
+	///
+	/// An odd modulus is charged per exponent digit of `num_bigint` on the build target, 32 bits
+	/// on 32-bit targets such as wasm32 and 64 bits on targets with 64-bit pointers, an even one
+	/// per exponent bit. The benchmark component counts the digits or bits beyond the first, and
+	/// a zero exponent is charged as one digit or one bit. The benchmarks cover exponents up to 32
+	/// digits (odd) or 1024 bits (even); a longer exponent extends the same line, because both
+	/// modpow paths do constant work per digit or bit.
+	///
+	/// The benchmarks run at moduli of 32, 128, 256, 512 and 1024 bytes. A modulus of at most 32
+	/// bytes pays the 32-byte benchmark. A longer one is rounded up to whole digits and
+	/// interpolated linearly in digits between the two neighbouring benchmarks. Above 1024 bytes,
+	/// which the precompile rejects before charging, the 1024-byte benchmark is multiplied by
+	/// `f * f`, where `f` is the modulus length in digits divided by the 1024-byte length in
+	/// digits, rounded up.
+	Modexp { exp_bits: u32, mod_len: u32, mod_is_even: bool },
 	/// Weight of processing EIP-7702 authorization tuples.
 	///
 	/// `invalid_accounts` covers every tuple that produced no state change: those that
@@ -620,7 +633,54 @@ impl<T: Config> Token<T> for RuntimeCosts {
 			Bn128Pairing(len) => T::WeightInfo::bn128_pairing(len),
 			Identity(len) => T::WeightInfo::identity(len),
 			Blake2F(rounds) => T::WeightInfo::blake2f(rounds),
-			Modexp(gas) => Weight::from_parts(gas.saturating_mul(WEIGHT_PER_GAS), 0),
+			Modexp { exp_bits, mod_len, mod_is_even } => {
+				let (anchors, e): ([(u32, fn(u32) -> Weight); 5], u32) = if mod_is_even {
+					(
+						[
+							(32, T::WeightInfo::modexp_even_32),
+							(128, T::WeightInfo::modexp_even_128),
+							(256, T::WeightInfo::modexp_even_256),
+							(512, T::WeightInfo::modexp_even_512),
+							(1024, T::WeightInfo::modexp_even_1024),
+						],
+						exp_bits.saturating_sub(1),
+					)
+				} else {
+					(
+						[
+							(32, T::WeightInfo::modexp_odd_32),
+							(128, T::WeightInfo::modexp_odd_128),
+							(256, T::WeightInfo::modexp_odd_256),
+							(512, T::WeightInfo::modexp_odd_512),
+							(1024, T::WeightInfo::modexp_odd_1024),
+						],
+						exp_bits.div_ceil(NUM_BIGINT_DIGIT_BITS).saturating_sub(1),
+					)
+				};
+				let digit_bytes = NUM_BIGINT_DIGIT_BITS / 8;
+				let anchors = anchors.map(|(bytes, weight)| (bytes / digit_bytes, weight));
+				let digits = mod_len.div_ceil(digit_bytes);
+				let (top, top_weight) = anchors[4];
+				match anchors.iter().zip(&anchors[1..]).find(|(_, (hi, _))| digits <= *hi) {
+					None => {
+						let factor = u64::from(digits.div_ceil(top));
+						top_weight(e).saturating_mul(factor.saturating_mul(factor))
+					},
+					Some((&(lo, lo_weight), &(hi, hi_weight))) => {
+						let lo_weight = lo_weight(e);
+						if digits <= lo {
+							lo_weight
+						} else {
+							let span = hi_weight(e).saturating_sub(lo_weight);
+							lo_weight.saturating_add(
+								span.saturating_mul(digits.saturating_sub(lo).into())
+									.checked_div(hi.saturating_sub(lo).into())
+									.unwrap_or(span),
+							)
+						}
+					},
+				}
+			},
 			Delegations { new_accounts, existing_accounts, invalid_accounts } => {
 				T::WeightInfo::process_new_account_authorization(new_accounts)
 					.saturating_add(T::WeightInfo::process_existing_account_authorization(
