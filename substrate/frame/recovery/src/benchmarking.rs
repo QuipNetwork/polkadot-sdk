@@ -108,6 +108,21 @@ fn setup_friend_groups<T: Config>(
 mod benchmarks {
 	use super::*;
 
+	/// `z`: Length of the call.
+	#[benchmark]
+	fn hash_call(z: Linear<0, 100_000>) {
+		// A call of about `z` bytes in which every byte is a separate empty key: the worst case
+		// per byte for encoding a call.
+		let call: <T as Config>::RuntimeCall =
+			frame_system::Call::<T>::kill_storage { keys: vec![vec![]; z as usize] }.into();
+		assert!(call.encoded_size() as u32 >= z);
+
+		#[block]
+		{
+			core::hint::black_box(Pallet::<T>::hash_call(&call));
+		}
+	}
+
 	#[benchmark]
 	fn control_inherited_account() {
 		let inheritor: T::AccountId = whitelisted_caller();

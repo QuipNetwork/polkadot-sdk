@@ -47,6 +47,11 @@ use core::marker::PhantomData;
 /// Weight functions needed for `pallet_recovery`.
 pub trait WeightInfo {
 	fn control_inherited_account() -> Weight;
+	/// Has a default so that weight files generated without the `hash_call` benchmark keep
+	/// compiling. The default is higher than the measured weight.
+	fn hash_call(z: u32, ) -> Weight {
+		Weight::from_parts(16_000, 0).saturating_mul(z.into())
+	}
 	fn revoke_inheritor() -> Weight;
 	fn set_friend_groups() -> Weight;
 	fn initiate_attempt() -> Weight;

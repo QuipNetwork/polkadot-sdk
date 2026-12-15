@@ -1,0 +1,12 @@
+title: Add a hash_call weight to proxy_announced and control_inherited_account
+doc:
+- audience: Runtime Dev
+  description: |-
+    `pallet-proxy` and `pallet-recovery` have a new `WeightInfo::hash_call` weight per byte of a call. `proxy_announced` and `control_inherited_account` add it for the length of their call, so their weight grows with it.
+
+    `hash_call` has a default, so existing weight files keep compiling. Runtimes should benchmark both pallets again to replace it.
+crates:
+- name: pallet-proxy
+  bump: minor
+- name: pallet-recovery
+  bump: minor

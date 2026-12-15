@@ -116,6 +116,7 @@ use types::{Bitfield, IdentifiedConsideration};
 
 pub use pallet::*;
 pub use weights::WeightInfo;
+use weights_ext::WeightInfoExt;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
@@ -126,6 +127,7 @@ mod mock;
 mod tests;
 pub mod types;
 pub mod weights;
+mod weights_ext;
 
 /// Maximum number of friend groups that an account can have.
 pub const MAX_GROUPS_PER_ACCOUNT: u32 = 10;
@@ -564,7 +566,8 @@ pub mod pallet {
 		#[pallet::call_index(0)]
 		#[pallet::weight({
 			let di = call.get_dispatch_info();
-			(T::WeightInfo::control_inherited_account().saturating_add(di.call_weight), di.class)
+			let call_len = call.encoded_size() as u32;
+			(T::WeightInfo::control_inherited_account_weight(call_len, di.call_weight), di.class)
 		})]
 		pub fn control_inherited_account(
 			origin: OriginFor<T>,
@@ -587,7 +590,7 @@ pub mod pallet {
 				c.is_sub_type().is_none()
 			});
 
-			let call_hash = call.using_encoded(&T::Hashing::hash);
+			let call_hash = Self::hash_call(&call);
 			let call_result = call.dispatch(origin).map(|_| ()).map_err(|r| r.error);
 
 			Self::deposit_event(Event::<T>::RecoveredAccountControlled {
@@ -967,6 +970,11 @@ pub mod pallet {
 }
 
 impl<T: Config> Pallet<T> {
+	/// The hash of `call`.
+	pub(crate) fn hash_call(call: &<T as Config>::RuntimeCall) -> HashOf<T> {
+		call.using_encoded(T::Hashing::hash)
+	}
+
 	pub fn friend_group_footprint(friend_groups: &FriendGroupsOf<T>) -> Footprint {
 		if friend_groups.is_empty() {
 			defensive!("Do not call with empty friend groups");

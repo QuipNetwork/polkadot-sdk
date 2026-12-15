@@ -32,6 +32,7 @@
 mod benchmarking;
 mod tests;
 pub mod weights;
+mod weights_ext;
 
 extern crate alloc;
 use alloc::{boxed::Box, vec};
@@ -41,6 +42,7 @@ use frame::{
 };
 pub use pallet::*;
 pub use weights::WeightInfo;
+use weights_ext::WeightInfoExt;
 
 type CallHashOf<T> = <<T as Config>::CallHasher as Hash>::Output;
 
@@ -239,7 +241,7 @@ pub mod pallet {
 		#[pallet::call_index(0)]
 		#[pallet::weight({
 			let di = call.get_dispatch_info();
-			(Pallet::<T>::proxy_weight(di.call_weight), di.class)
+			(T::WeightInfo::proxy_weight::<T>(di.call_weight), di.class)
 		})]
 		pub fn proxy(
 			origin: OriginFor<T>,
@@ -254,7 +256,7 @@ pub mod pallet {
 
 			let result = Self::do_proxy(def, real, *call);
 
-			Ok(get_result_weight(result).map(Self::proxy_weight).into())
+			Ok(get_result_weight(result).map(T::WeightInfo::proxy_weight::<T>).into())
 		}
 
 		/// Register a proxy account for the sender that is able to make calls on its behalf.
@@ -537,7 +539,8 @@ pub mod pallet {
 		#[pallet::call_index(9)]
 		#[pallet::weight({
 			let di = call.get_dispatch_info();
-			(Pallet::<T>::proxy_announced_weight(di.call_weight), di.class)
+			let call_len = call.encoded_size() as u32;
+			(T::WeightInfo::proxy_announced_weight::<T>(call_len, di.call_weight), di.class)
 		})]
 		pub fn proxy_announced(
 			origin: OriginFor<T>,
@@ -551,7 +554,7 @@ pub mod pallet {
 			let real = T::Lookup::lookup(real)?;
 			let def = Self::find_proxy(&real, &delegate, force_proxy_type)?;
 
-			let call_hash = T::CallHasher::hash_of(&call);
+			let (call_len, call_hash) = Self::hash_call(&call);
 			let now = T::BlockNumberProvider::current_block_number();
 			Self::edit_announcements(&delegate, |ann| {
 				ann.real != real ||
@@ -562,7 +565,11 @@ pub mod pallet {
 
 			let result = Self::do_proxy(def, real, *call);
 
-			Ok(get_result_weight(result).map(Self::proxy_announced_weight).into())
+			Ok(get_result_weight(result)
+				.map(|call_weight| {
+					T::WeightInfo::proxy_announced_weight::<T>(call_len, call_weight)
+				})
+				.into())
 		}
 
 		/// Poke / Adjust deposits made for proxies and announcements based on current values.
@@ -983,20 +990,9 @@ impl<T: Config> Pallet<T> {
 		Ok(Proxies::<T>::get(real).0.into_iter().find(f).ok_or(Error::<T>::NotProxy)?)
 	}
 
-	/// Weight of `proxy` dispatching a call of the given weight.
-	fn proxy_weight(call_weight: Weight) -> Weight {
-		T::WeightInfo::proxy(T::MaxProxies::get())
-			// AccountData for inner call origin accountdata.
-			.saturating_add(T::DbWeight::get().reads_writes(1, 1))
-			.saturating_add(call_weight)
-	}
-
-	/// Weight of `proxy_announced` dispatching a call of the given weight.
-	fn proxy_announced_weight(call_weight: Weight) -> Weight {
-		T::WeightInfo::proxy_announced(T::MaxPending::get(), T::MaxProxies::get())
-			// AccountData for inner call origin accountdata.
-			.saturating_add(T::DbWeight::get().reads_writes(1, 1))
-			.saturating_add(call_weight)
+	/// The encoded length of `call` and its hash.
+	pub(crate) fn hash_call(call: &<T as Config>::RuntimeCall) -> (u32, CallHashOf<T>) {
+		call.using_encoded(|encoded| (encoded.len() as u32, T::CallHasher::hash(encoded)))
 	}
 
 	fn do_proxy(
