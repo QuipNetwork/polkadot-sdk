@@ -1,0 +1,16 @@
+title: 'cumulus - resubmissions: visit cores least-queued first'
+doc:
+- audience: Node Dev
+  description: |-
+    The slot-based collator visited a parachain's cores in `CoreSelector` order every slot. When
+    the unincluded segment had room for only some cores, the first core always got it. After a
+    one-off imbalance, e.g. a late relay block after a session change, the first core kept one
+    extra queued candidate, and throughput stayed below one block per core per relay block.
+
+    The collator now visits the cores with the fewest queued candidates first, ties by selector.
+    Each block still goes to the core its selector names; only the build order within a slot
+    changes. A lagging core gets the room first and the core holding the extra candidate drains.
+    With level queues the order is unchanged.
+crates:
+- name: cumulus-client-consensus-aura
+  bump: patch

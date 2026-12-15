@@ -734,34 +734,16 @@ where
 			})
 			.collect::<Vec<_>>();
 
+		let resubmittable_headers =
+			bucket_by_selector::<Block>(&cx.resubmittable_headers, cores.total_cores());
+		cores.visit_least_queued_first::<Block>(&resubmittable_headers);
+
 		tracing::debug!(
 			target: LOG_TARGET,
 			?blocks_per_cores,
-			core_indices = ?cores.core_indices(),
+			visiting_order = ?cores.visiting_order(),
 			"Core configuration",
 		);
-
-		// Core affinity serves two purposes: spread resubmission work over the assigned cores
-		// instead of piling it on one, and keep each resubmittable block on a single core so it is
-		// not refetched by another. The second holds only while the assigned cores keep their
-		// order across slots; when it shifts, a duplicate refetch is possible if the block is
-		// re-advertised within ~4s.
-		let total_cores = cores.total_cores();
-		let mut resubmittable_headers: PerSelectorResubmittableHeaders<Block> = HashMap::new();
-		if total_cores > 0 {
-			for header in &cx.resubmittable_headers {
-				let Some(core_info) = CumulusDigestItem::find_core_info(header.digest()) else {
-					tracing::warn!(
-						target: LOG_TARGET,
-						block_hash = ?header.hash(),
-						"Skipping resubmittable entry without CoreInfo digest.",
-					);
-					continue;
-				};
-				let target = (core_info.selector.0 as u32) % total_cores;
-				resubmittable_headers.entry(target).or_default().push(header.clone());
-			}
-		}
 
 		Ok(Some(CorePlan {
 			block_time: self.relay_chain_slot_duration / number_of_blocks,
@@ -771,6 +753,37 @@ where
 			resubmittable_headers,
 		}))
 	}
+}
+
+/// Group resubmittable headers by build selector, keyed `selector % total_cores`.
+///
+/// Core affinity serves two purposes: spread resubmission work over the assigned cores instead of
+/// piling it on one, and keep each resubmittable block on a single core so it is not refetched by
+/// another. The second holds only while the assigned cores keep their order across slots; when it
+/// shifts, a duplicate refetch is possible if the block is re-advertised within ~4s.
+pub(super) fn bucket_by_selector<Block: BlockT>(
+	headers: &[Block::Header],
+	total_cores: u32,
+) -> PerSelectorResubmittableHeaders<Block> {
+	let mut buckets: PerSelectorResubmittableHeaders<Block> = HashMap::new();
+	if total_cores == 0 {
+		return buckets;
+	}
+	for header in headers {
+		let Some(core_info) = CumulusDigestItem::find_core_info(header.digest()) else {
+			tracing::warn!(
+				target: LOG_TARGET,
+				block_hash = ?header.hash(),
+				"Skipping resubmittable entry without CoreInfo digest.",
+			);
+			continue;
+		};
+		buckets
+			.entry((core_info.selector.0 as u32) % total_cores)
+			.or_default()
+			.push(header.clone());
+	}
+	buckets
 }
 
 /// Run block-builder.
@@ -1580,37 +1593,70 @@ where
 
 /// Return value of [`determine_cores`].
 pub struct Cores {
-	selector: CoreSelector,
+	order: Vec<u8>,
+	position: usize,
 	claim_queue_offset: ClaimQueueOffset,
 	core_indices: Vec<CoreIndex>,
 }
 
 impl Cores {
+	/// Visit `core_indices` in selector order.
+	pub(super) fn new(core_indices: Vec<CoreIndex>, claim_queue_offset: ClaimQueueOffset) -> Self {
+		let order = (0..core_indices.len()).map(|s| s as u8).collect();
+		Self { order, position: 0, claim_queue_offset, core_indices }
+	}
+
+	/// Visit the cores with the fewest queued candidates first, ties by selector.
+	///
+	/// Cores get room in the unincluded segment in visiting order. Always starting at selector 0
+	/// lets the first core keep extra queued candidates, which delay every later block for good.
+	/// Counting candidates (one per bundle) keeps the selector order while queues are level.
+	pub(super) fn visit_least_queued_first<Block: BlockT>(
+		&mut self,
+		queued: &PerSelectorResubmittableHeaders<Block>,
+	) {
+		let candidates = |selector: u8| {
+			queued.get(&(selector as u32)).map_or(0, |headers| {
+				headers
+					.iter()
+					.filter(|h| {
+						CumulusDigestItem::is_last_block_in_core(h.digest()).unwrap_or(true)
+					})
+					.count()
+			})
+		};
+		self.order.sort_by_key(|s| (candidates(*s), *s));
+	}
+
+	fn selector(&self) -> CoreSelector {
+		CoreSelector(self.order[self.position])
+	}
+
 	/// Returns the current [`CoreInfo`].
 	pub fn core_info(&self) -> CoreInfo {
 		CoreInfo {
-			selector: self.selector,
+			selector: self.selector(),
 			claim_queue_offset: self.claim_queue_offset,
 			number_of_cores: (self.core_indices.len() as u16).into(),
 		}
 	}
 
-	/// Returns the core indices.
-	fn core_indices(&self) -> &[CoreIndex] {
-		&self.core_indices
+	/// Core indices in visiting order.
+	fn visiting_order(&self) -> Vec<CoreIndex> {
+		self.order.iter().map(|s| self.core_indices[*s as usize]).collect()
 	}
 
 	/// Returns the current [`CoreIndex`].
 	pub fn core_index(&self) -> CoreIndex {
-		self.core_indices[self.selector.0 as usize]
+		self.core_indices[self.selector().0 as usize]
 	}
 
 	/// Advance to the next available core.
 	///
 	/// Returns `false` if there is no core left.
-	fn advance(&mut self) -> bool {
-		if self.selector.0 as usize + 1 < self.core_indices.len() {
-			self.selector.0 += 1;
+	pub(super) fn advance(&mut self) -> bool {
+		if self.position + 1 < self.order.len() {
+			self.position += 1;
 			true
 		} else {
 			false
@@ -1625,15 +1671,16 @@ impl Cores {
 	/// Truncate `cores` to `max_cores`.
 	pub fn truncate_cores(&mut self, max_cores: u32) {
 		self.core_indices.truncate(max_cores as usize);
+		self.order.retain(|s| (*s as usize) < self.core_indices.len());
 	}
 
 	/// Returns the number of cores left.
 	fn cores_left(&self) -> u32 {
-		self.total_cores() - self.selector.0 as u32
+		(self.order.len() - self.position) as u32
 	}
 
 	/// Returns if the current core is the last core.
-	fn is_last_core(&self) -> bool {
+	pub(super) fn is_last_core(&self) -> bool {
 		self.cores_left() == 1
 	}
 }
@@ -1786,15 +1833,8 @@ pub async fn determine_cores<RI: RelayChainInterface + 'static>(
 		.iter_claims_at_depth_for_para(relay_parent_offset as _, para_id)
 		.collect::<Vec<_>>();
 
-	Ok(if core_indices.is_empty() {
-		None
-	} else {
-		Some(Cores {
-			selector: CoreSelector(0),
-			claim_queue_offset: ClaimQueueOffset(relay_parent_offset as u8),
-			core_indices,
-		})
-	})
+	Ok((!core_indices.is_empty())
+		.then(|| Cores::new(core_indices, ClaimQueueOffset(relay_parent_offset as u8))))
 }
 
 #[cfg(test)]
