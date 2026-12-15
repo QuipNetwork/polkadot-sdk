@@ -1418,6 +1418,33 @@ impl<T: Config> SendXcm for Pallet<T> {
 			},
 		}
 	}
+
+	/// Given an open channel, sets up the most expensive delivery scenario for benchmarking.
+	#[cfg(feature = "runtime-benchmarks")]
+	fn ensure_successful_delivery(destination: Option<Location>) {
+		let Some((1, [Parachain(id)])) = destination.as_ref().map(|d| d.unpack()) else { return };
+		let recipient = ParaId::from(*id);
+		let Some(channel_info) = T::ChannelInfo::get_channel_info(recipient) else { return };
+		let max_page_size = channel_info.max_message_size.min(T::MaxPageSize::get()) as usize;
+
+		let new_mock_message = |len: usize| {
+			VersionedXcm::from(Xcm::<()>(vec![Transact {
+				origin_kind: OriginKind::SovereignAccount,
+				fallback_max_weight: None,
+				call: vec![0u8; len].into(),
+			}]))
+		};
+
+		let overhead = XcmpMessageFormat::max_encoded_len() +
+			new_mock_message(max_page_size).encode().encoded_size() -
+			max_page_size;
+		let padding_xcm = new_mock_message(max_page_size.saturating_sub(overhead));
+
+		// The padding xcm doesn't fit in a partially filled last page, so it gets a page of its
+		// own. The benchmarked send then reads that full page.
+		Self::deliver((recipient, padding_xcm))
+			.expect("The channel is open and the filler fits in a page; qed");
+	}
 }
 
 impl<T: Config> InspectMessageQueues for Pallet<T> {

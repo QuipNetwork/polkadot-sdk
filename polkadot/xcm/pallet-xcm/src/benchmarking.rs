@@ -468,6 +468,12 @@ mod benchmarks {
 		);
 
 		let _ = crate::Pallet::<T>::request_version_notify(loc);
+		// Sending the subscription request may have changed the router setup.
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&versioned_loc.clone().try_into().unwrap(),
+			FeeReason::ChargeFees,
+		);
 
 		#[extrinsic_call]
 		_(RawOrigin::Root, Box::new(versioned_loc));
@@ -540,6 +546,15 @@ mod benchmarks {
 		let loc = T::reachable_dest().ok_or(BenchmarkError::Override(
 			BenchmarkResult::from_weight(T::DbWeight::get().reads_writes(1, 3)),
 		))?;
+
+		// Ensure that the version notification can be sent to the destination
+		// (e.g. ensure router setup, ...)
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&loc,
+			FeeReason::ChargeFees,
+		);
+
 		let loc = VersionedLocation::from(loc);
 		let current_version = T::AdvertisedXcmVersion::get();
 		let old_version = current_version - 1;
@@ -601,6 +616,15 @@ mod benchmarks {
 		let loc = T::reachable_dest().ok_or(BenchmarkError::Override(
 			BenchmarkResult::from_weight(T::DbWeight::get().reads_writes(1, 3)),
 		))?;
+
+		// Ensure that the version notification can be sent to the destination
+		// (e.g. ensure router setup, ...)
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&loc,
+			FeeReason::ChargeFees,
+		);
+
 		let loc = VersionedLocation::from(loc);
 		let old_version = T::AdvertisedXcmVersion::get() - 1;
 		VersionNotifyTargets::<T>::insert(old_version, loc, (0, Weight::zero(), old_version));

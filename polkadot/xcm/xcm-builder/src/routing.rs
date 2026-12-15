@@ -66,6 +66,7 @@ impl<Inner: SendXcm> SendXcm for WithUniqueTopic<Inner> {
 		Inner::ensure_successful_delivery(location);
 	}
 }
+
 impl<Inner: InspectMessageQueues> InspectMessageQueues for WithUniqueTopic<Inner> {
 	fn clear_messages() {
 		Inner::clear_messages()
