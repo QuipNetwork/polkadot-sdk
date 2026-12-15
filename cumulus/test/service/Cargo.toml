@@ -64,6 +64,7 @@ substrate-test-client = { workspace = true }
 
 # Polkadot
 polkadot-cli = { workspace = true, default-features = true }
+polkadot-node-primitives = { workspace = true, default-features = true }
 polkadot-node-subsystem = { workspace = true, default-features = true }
 polkadot-overseer = { workspace = true, default-features = true }
 polkadot-primitives = { workspace = true, default-features = true }

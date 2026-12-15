@@ -23,7 +23,7 @@ pub mod bench_utils;
 
 pub mod chain_spec;
 
-use cumulus_client_collator::service::CollatorService;
+use cumulus_client_collator::service::{CollatorService, ServiceInterface};
 use cumulus_client_consensus_aura::{
 	collators::{
 		lookahead::{self as aura, Params as AuraParams},
@@ -48,20 +48,27 @@ use url::Url;
 
 use crate::runtime::Weight;
 use cumulus_client_cli::{CollatorOptions, RelayChainMode};
-use cumulus_client_consensus_common::ParachainBlockImport as TParachainBlockImport;
+use cumulus_client_consensus_common::{
+	has_runtime_upgrade_digest, ParachainBlockImport as TParachainBlockImport, ParachainCandidate,
+};
 use cumulus_client_pov_recovery::{RecoveryDelayRange, RecoveryHandle};
 use cumulus_client_service::{
 	build_network, prepare_node_config, start_relay_chain_tasks, BuildNetworkParams,
 	DARecoveryProfile, ParachainTracingExecuteBlock, StartRelayChainTasksParams,
 };
-use cumulus_primitives_core::{relay_chain::ValidationCode, GetParachainInfo, ParaId};
+use cumulus_primitives_core::{
+	relay_chain::ValidationCode, GetParachainInfo, ParaId, ParachainBlockData, SchedulingProof,
+};
 use cumulus_relay_chain_inprocess_interface::RelayChainInProcessInterface;
 use cumulus_relay_chain_interface::{RelayChainError, RelayChainInterface, RelayChainResult};
 use cumulus_relay_chain_minimal_node::build_minimal_relay_chain_node_with_rpc;
 
-use cumulus_test_runtime::{Hash, NodeBlock as Block, RuntimeApi};
+use cumulus_test_runtime::{
+	Hash, Header, NodeBlock as Block, RuntimeApi, DROPPED_UPGRADE_LOG, RESUBMITTED_UPGRADE_LOG,
+};
 
 use frame_system_rpc_runtime_api::AccountNonceApi;
+use polkadot_node_primitives::Collation;
 use polkadot_node_subsystem::{errors::RecoveryError, messages::AvailabilityRecoveryMessage};
 use polkadot_overseer::Handle as OverseerHandle;
 use polkadot_primitives::{CandidateHash, CollatorPair};
@@ -82,13 +89,14 @@ use sc_service::{
 	BasePath, ChainSpec as ChainSpecService, Configuration, Error as ServiceError,
 	PartialComponents, Role, RpcHandlers, TFullBackend, TFullClient, TaskManager,
 };
+use sp_api::StorageProof;
 use sp_arithmetic::traits::SaturatedConversion;
 use sp_blockchain::HeaderBackend;
 use sp_core::Pair;
 use sp_keyring::Sr25519Keyring;
 use sp_runtime::{codec::Encode, generic, MultiAddress};
 use sp_state_machine::BasicExternalities;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use substrate_test_client::{
 	BlockchainEventsExt, RpcHandlersExt, RpcTransactionError, RpcTransactionOutput,
 };
@@ -155,6 +163,79 @@ impl RecoveryHandle for FailingRecoveryHandle {
 			self.overseer_handle.send_msg(message, origin).await;
 		}
 		self.counter += 1;
+	}
+}
+
+/// Fails to build the first V2 collation carrying a runtime upgrade, so the upgrade block is
+/// imported and announced but never backed. A collator that already built on an upgrade block
+/// does not drop, so normally only one collation is dropped. Relies on the slot-based builder
+/// calling `check_block_status` on its build parent.
+#[derive(Clone)]
+pub struct DroppingCollatorService<S> {
+	/// The wrapped service.
+	inner: S,
+	/// Whether to drop at all.
+	enabled: bool,
+	/// First upgrade block this node dropped or built on; must never appear in a V3 collation.
+	upgrade_block: Arc<OnceLock<Hash>>,
+}
+
+impl<S> DroppingCollatorService<S> {
+	/// Wrap `inner`, dropping the first V2 runtime upgrade collation if `drop_first_upgrade`.
+	pub fn new(inner: S, drop_first_upgrade: bool) -> Self {
+		Self { inner, enabled: drop_first_upgrade, upgrade_block: Default::default() }
+	}
+}
+
+impl<S: ServiceInterface<Block>> ServiceInterface<Block> for DroppingCollatorService<S> {
+	fn check_block_status(&self, hash: Hash, header: &Header) -> bool {
+		if self.enabled &&
+			has_runtime_upgrade_digest(header) &&
+			self.upgrade_block.set(hash).is_ok()
+		{
+			tracing::info!(
+				target: LOG_TARGET,
+				?hash,
+				"Building on a runtime upgrade block, will not drop."
+			);
+		}
+		self.inner.check_block_status(hash, header)
+	}
+
+	fn build_collation(
+		&self,
+		parent_header: &Header,
+		block_hash: Hash,
+		candidate: ParachainCandidate<Block>,
+		scheduling_proof: Option<SchedulingProof>,
+	) -> Option<(Collation, ParachainBlockData<Block>)> {
+		self.inner
+			.build_collation(parent_header, block_hash, candidate, scheduling_proof)
+	}
+
+	fn build_multi_block_collation(
+		&self,
+		parent_header: &Header,
+		blocks: Vec<Block>,
+		proof: StorageProof,
+		scheduling_proof: Option<SchedulingProof>,
+	) -> Option<(Collation, ParachainBlockData<Block>)> {
+		if let Some(upgrade) = blocks.iter().find(|b| has_runtime_upgrade_digest(&b.header)) {
+			let hash = upgrade.header.hash();
+			if scheduling_proof.is_none() && self.enabled && self.upgrade_block.set(hash).is_ok() {
+				tracing::info!(target: LOG_TARGET, ?hash, "{DROPPED_UPGRADE_LOG}");
+				return None;
+			}
+			if scheduling_proof.is_some() && self.upgrade_block.get() == Some(&hash) {
+				tracing::error!(target: LOG_TARGET, ?hash, "{RESUBMITTED_UPGRADE_LOG}");
+			}
+		}
+		self.inner
+			.build_multi_block_collation(parent_header, blocks, proof, scheduling_proof)
+	}
+
+	fn announce_block(&self, block_hash: Hash, data: Option<Vec<u8>>) {
+		self.inner.announce_block(block_hash, data)
 	}
 }
 
@@ -307,6 +388,7 @@ pub async fn start_node_impl<RB, Net: NetworkBackend<Block, Hash>>(
 	relay_chain_config: Configuration,
 	wrap_announce_block: Option<Box<dyn FnOnce(AnnounceBlockFn) -> AnnounceBlockFn>>,
 	fail_pov_recovery: bool,
+	drop_first_runtime_upgrade_collation: bool,
 	rpc_ext_builder: RB,
 	collator_options: CollatorOptions,
 	proof_recording_during_import: bool,
@@ -469,7 +551,10 @@ where
 			None,
 		);
 
-		let collator_service = CollatorService::new(client.clone(), announce_block, client.clone());
+		let collator_service = DroppingCollatorService::new(
+			CollatorService::new(client.clone(), announce_block, client.clone()),
+			drop_first_runtime_upgrade_collation,
+		);
 
 		let client_for_aura = client.clone();
 
@@ -742,6 +827,7 @@ impl TestNodeBuilder {
 						relay_chain_config,
 						self.wrap_announce_block,
 						false,
+						false,
 						|_| Ok(jsonrpsee::RpcModule::new(())),
 						collator_options,
 						self.record_proof_during_import,
@@ -757,6 +843,7 @@ impl TestNodeBuilder {
 						self.collator_key,
 						relay_chain_config,
 						self.wrap_announce_block,
+						false,
 						false,
 						|_| Ok(jsonrpsee::RpcModule::new(())),
 						collator_options,

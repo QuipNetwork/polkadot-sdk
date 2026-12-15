@@ -16,6 +16,7 @@ use crate::utils::{
 	assert_candidates_version, assert_validator_backed_candidates, enable_node_features,
 };
 use anyhow::anyhow;
+use cumulus_test_runtime::{DROPPED_UPGRADE_LOG, RESUBMITTED_UPGRADE_LOG};
 use cumulus_zombienet_sdk_helpers::{
 	assert_finality_lag, assign_cores, wait_for_nth_session_change, wait_for_pvf_prepare,
 	wait_for_runtime_upgrade,
@@ -176,7 +177,8 @@ async fn v3_dynamic_enablement_test(
 				.with_collator(|n| n.with_name("collator-2901"))
 		})
 		// Para 2902: starts V2, upgraded to v3 mid-test, then rolled back. Two collators.
-		// The chain spec fixes its `relay_parent_offset` for the whole test.
+		// The chain spec fixes its `relay_parent_offset` for the whole test. The first V2 upgrade
+		// collation is dropped once, so the upgrade block must expire and be rebuilt.
 		.with_parachain(|p| {
 			p.with_id(2902)
 				.with_default_command("test-parachain")
@@ -184,6 +186,7 @@ async fn v3_dynamic_enablement_test(
 				.with_chain(para_chain)
 				.with_default_args(vec![
 					("--authoring=slot-based").into(),
+					("--drop-first-runtime-upgrade-collation").into(),
 					("-lparachain=debug,aura=debug").into(),
 				])
 				.with_collator(|n| n.with_name("collator-2902-a"))
@@ -268,6 +271,16 @@ async fn v3_dynamic_enablement_test(
 		.wait_for_finalized_success()
 		.await?;
 	wait_for_runtime_upgrade(&para_client_v3).await?;
+	let mut dropped = false;
+	for name in ["collator-2902-a", "collator-2902-b"] {
+		let logs = network.get_node(name)?.logs().await?;
+		anyhow::ensure!(
+			!logs.contains(RESUBMITTED_UPGRADE_LOG),
+			"{name}: {RESUBMITTED_UPGRADE_LOG}"
+		);
+		dropped |= logs.contains(DROPPED_UPGRADE_LOG);
+	}
+	anyhow::ensure!(dropped, "no collator dropped the V2 -> V3 upgrade collation");
 	// At offset 0 2902's genesis code is 2900's, so the network holds 3 distinct validation codes
 	// once the v3 one is added; every other offset gives 2902 its own genesis code, making 4.
 	wait_for_pvf_prepare(&network, if relay_parent_offset == 0 { 3 } else { 4 }).await?;

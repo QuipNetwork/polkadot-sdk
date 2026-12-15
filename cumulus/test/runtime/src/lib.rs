@@ -99,6 +99,14 @@ impl_opaque_keys! {
 /// The para-id used in this runtime.
 pub const PARACHAIN_ID: u32 = 100;
 
+/// Logged by test-parachain's `--drop-first-runtime-upgrade-collation` when it drops a collation.
+///
+/// Not used by the runtime. It is here because the test node and the zombienet tests both depend
+/// on this crate.
+pub const DROPPED_UPGRADE_LOG: &str = "Dropping the first V2 runtime upgrade collation.";
+/// Logged by the same flag when the dropped V2 upgrade block is put into a V3 collation.
+pub const RESUBMITTED_UPGRADE_LOG: &str = "Dropped V2 upgrade block resubmitted as V3.";
+
 const RELAY_CHAIN_SLOT_DURATION_MILLIS: u32 = 6000;
 
 // The only difference between the three declarations below is the `spec_version`.
