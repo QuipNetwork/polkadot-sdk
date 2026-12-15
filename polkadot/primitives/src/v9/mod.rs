@@ -24,7 +24,7 @@ use alloc::{
 
 use bitvec::{field::BitField, prelude::*, slice::BitSlice};
 
-use codec::{Decode, DecodeWithMemTracking, Encode};
+use codec::{Decode, DecodeAll, DecodeWithMemTracking, Encode};
 use scale_info::TypeInfo;
 
 use core::{
@@ -2781,9 +2781,10 @@ impl CandidateUMPSignals {
 
 	fn try_decode_signal(
 		&mut self,
-		buffer: &mut impl codec::Input,
+		buffer: &mut &[u8],
 	) -> Result<(), CommittedCandidateReceiptError> {
-		match UMPSignal::decode(buffer)
+		// Trailing data is not allowed.
+		match UMPSignal::decode_all(buffer)
 			.map_err(|_| CommittedCandidateReceiptError::UmpSignalDecode)?
 		{
 			UMPSignal::ApprovedPeer(approved_peer_id) if self.approved_peer.is_none() => {
@@ -3477,6 +3478,74 @@ pub mod tests {
 			commitments.ump_signals(),
 			Err(CommittedCandidateReceiptError::TooManyUMPSignals)
 		);
+	}
+
+	/// Enum variant maxxing.
+	fn max_size_ump_signals() -> [UMPSignal; MAX_UMP_SIGNALS] {
+		let requires = RequiresSet::try_from_iter(
+			(0..MAX_COMMITMENT_ENTRIES)
+				.map(|i| (Id::from(i), StreamsRoot(Hash::repeat_byte(i as u8)))),
+		)
+		.unwrap();
+		[
+			UMPSignal::SelectCore(CoreSelector(u8::MAX), ClaimQueueOffset(u8::MAX)),
+			UMPSignal::ApprovedPeer(alloc::vec![0xab; 64].try_into().unwrap()),
+			UMPSignal::Provides(StreamsRoot(Hash::repeat_byte(0xcd))),
+			UMPSignal::Requires(requires),
+		]
+	}
+
+	fn commitments_with(upward_messages: Vec<UpwardMessage>) -> CandidateCommitments {
+		CandidateCommitments {
+			upward_messages: upward_messages.try_into().unwrap(),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn ump_signals_reject_trailing_bytes() {
+		// Pad each variant in turn, the others are exact.
+		for padded in 0..MAX_UMP_SIGNALS {
+			let mut upward_messages = alloc::vec![UMP_SEPARATOR];
+			upward_messages.extend(max_size_ump_signals().iter().enumerate().map(|(i, signal)| {
+				let mut encoded = signal.encode();
+				if i == padded {
+					encoded.push(0);
+				}
+				encoded
+			}));
+			assert_eq!(
+				commitments_with(upward_messages).ump_signals().err(),
+				Some(CommittedCandidateReceiptError::UmpSignalDecode),
+				"signal {padded}",
+			);
+		}
+	}
+
+	#[test]
+	fn ump_signals_accept_exact_max_size_encodings() {
+		let signals = max_size_ump_signals();
+		let encoded = signals.iter().map(|signal| signal.encode()).collect::<Vec<_>>();
+		// Upper bound of the signal bytes of a candidate: 3 + 67 + 33 + 9219.
+		assert_eq!(encoded.iter().map(|signal| signal.len()).sum::<usize>(), 9_322);
+
+		let mut upward_messages = alloc::vec![UMP_SEPARATOR];
+		upward_messages.extend(encoded);
+		let parsed = commitments_with(upward_messages).ump_signals().expect("exact encodings");
+
+		for signal in signals {
+			match signal {
+				UMPSignal::SelectCore(selector, offset) => {
+					assert_eq!(parsed.core_selector(), Some((selector, offset)))
+				},
+				UMPSignal::ApprovedPeer(peer) => assert_eq!(parsed.approved_peer(), Some(&peer)),
+				UMPSignal::Provides(root) => assert_eq!(parsed.provides(), Some(&root)),
+				UMPSignal::Requires(requires) => {
+					assert_eq!(requires.len(), MAX_COMMITMENT_ENTRIES as usize);
+					assert_eq!(parsed.requires(), Some(&requires));
+				},
+			}
+		}
 	}
 
 	#[test]

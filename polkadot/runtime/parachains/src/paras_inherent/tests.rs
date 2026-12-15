@@ -66,7 +66,7 @@ mod enter {
 	use pretty_assertions::assert_eq;
 	use rstest::rstest;
 	use sp_core::ByteArray;
-	use sp_runtime::Perbill;
+	use sp_runtime::{ApplyExtrinsicResultWithInfo, Perbill};
 
 	/// Helper to convert v2_descriptor bool to CandidateDescriptorVersionConfig
 	fn descriptor_version(v2: bool) -> CandidateDescriptorVersionConfig {
@@ -991,7 +991,7 @@ mod enter {
 			assert!(inherent_data_weight(&limit_inherent_data)
 				.all_lte(inherent_data_weight(&expected_para_inherent_data)));
 			assert!(inherent_data_weight(&limit_inherent_data)
-				.all_lte(max_block_weight_proof_size_adjusted()));
+				.all_lte(max_block_weight_proof_size_adjusted(&limit_inherent_data)));
 
 			// Three disputes is over weight (see previous test), so we expect to only see 2
 			// disputes
@@ -1141,10 +1141,33 @@ mod enter {
 		});
 	}
 
-	fn max_block_weight_proof_size_adjusted() -> Weight {
+	// Bytes of the block length `create_inherent` leaves to the rest of the block.
+	fn creation_overhead(data: &ParachainsInherentData) -> u32 {
+		frame_system::Pallet::<Test>::block_size() +
+			data.parent_header.encoded_size() as u32 +
+			INHERENT_OVERHEAD_SIZE
+	}
+
+	// Time budget of the block and size budget of `create_inherent`.
+	fn max_block_weight_proof_size_adjusted(data: &ParachainsInherentData) -> Weight {
 		let raw_weight = <Test as frame_system::Config>::BlockWeights::get().max_block;
 		let block_length = <Test as frame_system::Config>::BlockLength::get();
-		raw_weight.set_proof_size(*block_length.max.get(DispatchClass::Mandatory) as u64)
+		let max_len = *block_length.max.get(DispatchClass::Mandatory);
+		raw_weight.set_proof_size(max_len.saturating_sub(creation_overhead(data)) as u64)
+	}
+
+	fn block_length(max: u32) -> limits::BlockLength {
+		limits::BlockLength::builder()
+			.max_length(max)
+			.modify_max_length_for_class(DispatchClass::Normal, |m| {
+				*m = Perbill::from_percent(75) * max
+			})
+			.build()
+	}
+
+	// Sets the block length so that `create_inherent` has `budget` bytes for `data`.
+	fn set_max_block_len(budget: u32, data: &ParachainsInherentData) {
+		BlockLength::set(block_length(budget + creation_overhead(data)));
 	}
 
 	fn inherent_data_weight(inherent_data: &ParachainsInherentData) -> Weight {
@@ -1206,7 +1229,7 @@ mod enter {
 			});
 
 			let expected_para_inherent_data = scenario.data.clone();
-			assert!(max_block_weight_proof_size_adjusted()
+			assert!(max_block_weight_proof_size_adjusted(&expected_para_inherent_data)
 				.any_lt(inherent_data_weight(&expected_para_inherent_data)));
 
 			// Check the para inherent data is as expected:
@@ -1228,10 +1251,10 @@ mod enter {
 			// disputes
 			assert!(limit_inherent_data != expected_para_inherent_data);
 			assert!(
-				max_block_weight_proof_size_adjusted()
+				max_block_weight_proof_size_adjusted(&limit_inherent_data)
 					.all_gte(inherent_data_weight(&limit_inherent_data)),
 				"Post limiting exceeded block weight: max={} vs. inherent={}",
-				max_block_weight_proof_size_adjusted(),
+				max_block_weight_proof_size_adjusted(&limit_inherent_data),
 				inherent_data_weight(&limit_inherent_data)
 			);
 
@@ -1266,14 +1289,6 @@ mod enter {
 
 	#[test]
 	fn disputes_are_size_limited() {
-		BlockLength::set(
-			limits::BlockLength::builder()
-				.max_length(600)
-				.modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |m| {
-					*m = Perbill::from_percent(75) * 600
-				})
-				.build(),
-		);
 		// Virtually no time based limit:
 		BlockWeights::set(frame_system::limits::BlockWeights::simple_max(Weight::from_parts(
 			u64::MAX,
@@ -1302,7 +1317,8 @@ mod enter {
 			});
 
 			let expected_para_inherent_data = scenario.data.clone();
-			assert!(max_block_weight_proof_size_adjusted()
+			set_max_block_len(600, &expected_para_inherent_data);
+			assert!(max_block_weight_proof_size_adjusted(&expected_para_inherent_data)
 				.any_lt(inherent_data_weight(&expected_para_inherent_data)));
 
 			// Check the para inherent data is as expected:
@@ -1322,10 +1338,10 @@ mod enter {
 			// disputes
 			assert!(limit_inherent_data != expected_para_inherent_data);
 			assert!(
-				max_block_weight_proof_size_adjusted()
+				max_block_weight_proof_size_adjusted(&limit_inherent_data)
 					.all_gte(inherent_data_weight(&limit_inherent_data)),
 				"Post limiting exceeded block weight: max={} vs. inherent={}",
-				max_block_weight_proof_size_adjusted(),
+				max_block_weight_proof_size_adjusted(&limit_inherent_data),
 				inherent_data_weight(&limit_inherent_data)
 			);
 
@@ -1340,14 +1356,6 @@ mod enter {
 
 	#[test]
 	fn bitfields_are_size_limited() {
-		BlockLength::set(
-			limits::BlockLength::builder()
-				.max_length(600)
-				.modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |m| {
-					*m = Perbill::from_percent(75) * 600
-				})
-				.build(),
-		);
 		// Virtually no time based limit:
 		BlockWeights::set(frame_system::limits::BlockWeights::simple_max(Weight::from_parts(
 			u64::MAX,
@@ -1376,7 +1384,8 @@ mod enter {
 			});
 
 			let expected_para_inherent_data = scenario.data.clone();
-			assert!(max_block_weight_proof_size_adjusted()
+			set_max_block_len(600, &expected_para_inherent_data);
+			assert!(max_block_weight_proof_size_adjusted(&expected_para_inherent_data)
 				.any_lt(inherent_data_weight(&expected_para_inherent_data)));
 
 			// Check the para inherent data is as expected:
@@ -1397,10 +1406,10 @@ mod enter {
 			// disputes
 			assert!(limit_inherent_data != expected_para_inherent_data);
 			assert!(
-				max_block_weight_proof_size_adjusted()
+				max_block_weight_proof_size_adjusted(&limit_inherent_data)
 					.all_gte(inherent_data_weight(&limit_inherent_data)),
 				"Post limiting exceeded block weight: max={} vs. inherent={}",
-				max_block_weight_proof_size_adjusted(),
+				max_block_weight_proof_size_adjusted(&limit_inherent_data),
 				inherent_data_weight(&limit_inherent_data)
 			);
 
@@ -1415,14 +1424,6 @@ mod enter {
 
 	#[test]
 	fn candidates_are_size_limited() {
-		BlockLength::set(
-			limits::BlockLength::builder()
-				.max_length(1_300)
-				.modify_max_length_for_class(frame_support::dispatch::DispatchClass::Normal, |m| {
-					*m = Perbill::from_percent(75) * 1_300
-				})
-				.build(),
-		);
 		// Virtually no time based limit:
 		BlockWeights::set(frame_system::limits::BlockWeights::simple_max(Weight::from_parts(
 			u64::MAX,
@@ -1448,7 +1449,8 @@ mod enter {
 			});
 
 			let expected_para_inherent_data = scenario.data.clone();
-			assert!(max_block_weight_proof_size_adjusted()
+			set_max_block_len(1_300, &expected_para_inherent_data);
+			assert!(max_block_weight_proof_size_adjusted(&expected_para_inherent_data)
 				.any_lt(inherent_data_weight(&expected_para_inherent_data)));
 
 			// Check the para inherent data is as expected:
@@ -1470,10 +1472,10 @@ mod enter {
 			// disputes
 			assert!(limit_inherent_data != expected_para_inherent_data);
 			assert!(
-				max_block_weight_proof_size_adjusted()
+				max_block_weight_proof_size_adjusted(&limit_inherent_data)
 					.all_gte(inherent_data_weight(&limit_inherent_data)),
 				"Post limiting exceeded block weight: max={} vs. inherent={}",
-				max_block_weight_proof_size_adjusted(),
+				max_block_weight_proof_size_adjusted(&limit_inherent_data),
 				inherent_data_weight(&limit_inherent_data)
 			);
 
@@ -1642,7 +1644,7 @@ mod enter {
 			});
 
 			let expected_para_inherent_data = scenario.data.clone();
-			assert!(max_block_weight_proof_size_adjusted()
+			assert!(max_block_weight_proof_size_adjusted(&expected_para_inherent_data)
 				.any_lt(inherent_data_weight(&expected_para_inherent_data)));
 
 			// Check the para inherent data is as expected:
@@ -3148,6 +3150,145 @@ mod enter {
 					.error;
 			assert_eq!(dispatch_error, Error::<Test>::InherentDataFilteredDuringExecution.into());
 		});
+	}
+
+	fn backed_paras(data: &ParachainsInherentData) -> Vec<ParaId> {
+		data.backed_candidates.iter().map(|c| c.descriptor().para_id()).collect()
+	}
+
+	#[test]
+	fn candidate_with_padded_ump_signal_is_filtered() {
+		// Add a trailing byte for para 0.
+		let make_scenario = || {
+			two_paras_backed(Some(|mut candidate: CommittedCandidateReceiptV2| {
+				if candidate.descriptor.para_id() == ParaId::from(0) {
+					candidate.commitments.upward_messages.last_mut().unwrap().push(0xff);
+				}
+				candidate
+			}))
+		};
+
+		new_test_ext(default_config()).execute_with(|| {
+			let unfiltered = make_scenario();
+			assert_eq!(backed_paras(&unfiltered), vec![ParaId::from(0), ParaId::from(1)]);
+
+			let mut inherent_data = InherentData::new();
+			inherent_data.put_data(PARACHAINS_INHERENT_IDENTIFIER, &unfiltered).unwrap();
+
+			// Only the candidate with the padded signal is dropped.
+			let filtered = Pallet::<Test>::create_inherent_inner(&inherent_data).unwrap();
+			assert_eq!(backed_paras(&filtered), vec![ParaId::from(1)]);
+			assert!(filtered.backed_candidates[0] == unfiltered.backed_candidates[1]);
+			assert_eq!(filtered.bitfields, unfiltered.bitfields);
+		});
+
+		// A block containing it is invalid.
+		new_test_ext(default_config()).execute_with(|| {
+			let unfiltered = make_scenario();
+			let dispatch_error =
+				Pallet::<Test>::enter(frame_system::RawOrigin::None.into(), unfiltered)
+					.unwrap_err()
+					.error;
+			assert_eq!(dispatch_error, Error::<Test>::InherentDataFilteredDuringExecution.into());
+		});
+	}
+
+	// Paras 0 and 1 back a candidate each.
+	fn two_paras_backed(
+		candidate_modifier: Option<CandidateModifier<<Test as frame_system::Config>::Hash>>,
+	) -> ParachainsInherentData {
+		make_inherent_data(TestConfig {
+			dispute_statements: BTreeMap::new(),
+			dispute_sessions: vec![],
+			backed_and_concluding: [(0, 2), (1, 2)].into_iter().collect(),
+			num_validators_per_core: 2,
+			code_upgrade: None,
+			elastic_paras: BTreeMap::new(),
+			unavailable_cores: vec![],
+			descriptor_version: CandidateDescriptorVersionConfig::V2,
+			approved_peer_signal: None,
+			candidate_modifier,
+		})
+		.data
+	}
+
+	fn limited_size(data: &ParachainsInherentData) -> u32 {
+		inherent_data_weight(data).proof_size() as u32
+	}
+
+	// Create the inherent like `sc-basic-authorship`.
+	fn create_inherent(
+		data: &ParachainsInherentData,
+	) -> (ParachainsInherentData, ApplyExtrinsicResultWithInfo<PostDispatchInfo>) {
+		use crate::mock::RuntimeCall;
+		use frame_support::dispatch::GetDispatchInfo;
+		use sp_runtime::{
+			generic::{CheckedExtrinsic, ExtrinsicFormat},
+			traits::Applyable,
+		};
+
+		let mut inherent_data = InherentData::new();
+		inherent_data.put_data(PARACHAINS_INHERENT_IDENTIFIER, data).unwrap();
+		let call = Pallet::<Test>::create_inherent(&inherent_data).expect("inherent is created");
+		let Call::enter { data: created } = &call else { panic!("unexpected call") };
+		let created = created.clone();
+
+		let call = RuntimeCall::ParaInherent(call);
+		let len = frame_system::mocking::MockUncheckedExtrinsic::<Test>::new_bare(call.clone())
+			.encoded_size();
+		let info = call.get_dispatch_info();
+		let xt = CheckedExtrinsic::<u64, _, frame_system::CheckWeight<Test>> {
+			format: ExtrinsicFormat::Bare,
+			function: call,
+		};
+		(created, xt.apply::<Test>(&info, len))
+	}
+
+	#[test]
+	fn created_inherent_fits_in_the_block() {
+		use crate::mock::System;
+		use frame_support::traits::Hooks;
+
+		let size =
+			new_test_ext(default_config()).execute_with(|| limited_size(&two_paras_backed(None)));
+		// One byte short of the data, then an exact fit.
+		for budget in [size - 1, size] {
+			new_test_ext(default_config()).execute_with(|| {
+				let data = two_paras_backed(None);
+				set_max_block_len(budget, &data);
+
+				let (created, res) = create_inherent(&data);
+				assert_eq!(created == data, budget >= size, "budget {budget}");
+				assert_matches!(res, Ok(Ok(_)), "budget {budget}");
+				// Room left for the timestamp inherent.
+				let max_len = *BlockLength::get().max.get(DispatchClass::Mandatory);
+				assert!(System::block_size() + 13 <= max_len, "budget {budget}");
+				Pallet::<Test>::on_finalize(System::block_number());
+			});
+		}
+	}
+
+	#[test]
+	fn enter_budget_is_the_block_length() {
+		let size =
+			new_test_ext(default_config()).execute_with(|| limited_size(&two_paras_backed(None)));
+
+		for (max_len, accepted) in [(size, true), (size - 1, false)] {
+			new_test_ext(default_config()).execute_with(|| {
+				let data = two_paras_backed(None);
+				BlockLength::set(block_length(max_len));
+
+				let res = Pallet::<Test>::enter(frame_system::RawOrigin::None.into(), data);
+				if accepted {
+					assert_ok!(res);
+				} else {
+					assert_eq!(
+						res.unwrap_err().error,
+						Error::<Test>::InherentDataFilteredDuringExecution.into()
+					);
+				}
+			});
+		}
 	}
 }
 

@@ -58,6 +58,39 @@ fn call_size() {
 }
 
 #[test]
+fn inherent_overhead_size_is_enough() {
+	use codec::Compact;
+	use frame_support::inherent::ProvideInherent;
+	use sp_runtime::traits::Header as _;
+
+	// All other inherents in the block.
+	let others: usize = new_test_ext().execute_with(|| {
+		let mut data = sp_inherents::InherentData::new();
+		data.put_data(Timestamp::INHERENT_IDENTIFIER, &u64::MAX).unwrap();
+		data.create_extrinsics().iter().map(|xt| xt.encoded_size()).sum()
+	});
+
+	let data = polkadot_primitives::InherentData {
+		bitfields: vec![],
+		backed_candidates: vec![],
+		disputes: vec![],
+		parent_header: Header::new(0, H256::zero(), H256::zero(), H256::zero(), Default::default()),
+	};
+	let enter = UncheckedExtrinsic::new_bare(RuntimeCall::ParaInherent(
+		parachains_paras_inherent::Call::enter { data: data.clone() },
+	));
+	// Version byte, pallet and call index.
+	let fixed = enter.preamble.encoded_size() + enter.function.encoded_size() - data.encoded_size();
+	// Plus the length prefixes of the extrinsic and the 3 `Vec`.
+	let overhead = (others + fixed + 4 * Compact::<u32>::max_encoded_len()) as u32;
+
+	assert!(
+		overhead <= parachains_paras_inherent::INHERENT_OVERHEAD_SIZE,
+		"Inherent overhead is {overhead} bytes"
+	);
+}
+
+#[test]
 fn sanity_check_teleport_assets_weight() {
 	// This test sanity checks that at least 50 teleports can exist in a block.
 	// Usually when XCM runs into an issue, it will return a weight of `Weight::MAX`,
