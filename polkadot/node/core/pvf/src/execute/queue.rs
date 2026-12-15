@@ -35,6 +35,7 @@ use polkadot_node_core_pvf_common::{
 	SecurityStatus,
 };
 use polkadot_node_subsystem::{messages::PvfExecKind, ActiveLeavesUpdate};
+use polkadot_parachain_primitives::primitives::ValidationResult;
 use polkadot_primitives::{ExecutorParamsHash, Hash};
 use slotmap::HopSlotMap;
 use std::{
@@ -144,6 +145,7 @@ enum QueueEvent {
 		ArtifactId,
 		ResultSender,
 	),
+	ArtifactRemoved(ResultSender, Result<ValidationResult, ValidationError>),
 }
 
 type Mux = FuturesUnordered<BoxFuture<'static, QueueEvent>>;
@@ -409,6 +411,9 @@ async fn handle_mux(queue: &mut Queue, event: QueueEvent) {
 		QueueEvent::FinishWork(worker, outcome, artifact_id, result_tx) => {
 			handle_job_finish(queue, worker, outcome, artifact_id, result_tx).await;
 		},
+		QueueEvent::ArtifactRemoved(result_tx, result) => {
+			let _ = result_tx.send(result);
+		},
 	}
 }
 
@@ -580,14 +585,22 @@ async fn handle_job_finish(
 	}
 
 	if let Some(sync_channel) = sync_channel {
-		// err means the sender is dropped (the artifact is already removed from the cache)
-		// so that's legitimate to ignore the result
-		let _ = sync_channel.await;
+		// A retry must find the artifact removed, but awaiting the host here could deadlock: it may
+		// be blocked sending to this queue.
+		queue.mux.push(
+			async move {
+				// err means the sender is dropped (the artifact is already removed from the cache)
+				// so that's legitimate to ignore the result
+				let _ = sync_channel.await;
+				QueueEvent::ArtifactRemoved(result_tx, result)
+			}
+			.boxed(),
+		);
+	} else {
+		// First we send the result. It may fail due to the other end of the channel being dropped,
+		// that's legitimate and we don't treat that as an error.
+		let _ = result_tx.send(result);
 	}
-
-	// First we send the result. It may fail due to the other end of the channel being dropped,
-	// that's legitimate and we don't treat that as an error.
-	let _ = result_tx.send(result);
 
 	// Then, we should deal with the worker:
 	//
@@ -909,7 +922,8 @@ impl Unscheduled {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	use assert_matches::assert_matches;
 	use polkadot_node_core_pvf_common::execute::ValidationContext;
 	use polkadot_node_primitives::{BlockData, PoV};
 	use polkadot_node_subsystem_test_helpers::mock::new_leaf;
@@ -921,8 +935,45 @@ mod tests {
 	use std::sync::Arc;
 
 	use super::*;
-	use crate::testing::artifact_id;
+	use crate::{testing::artifact_id, worker_interface::WorkerDir};
 	use std::time::Duration;
+
+	pub(crate) async fn run_queue_with_runtime_construction_error(
+		to_queue_rx: mpsc::Receiver<ToQueue>,
+		from_queue_tx: mpsc::UnboundedSender<FromQueue>,
+		artifact_id: ArtifactId,
+		result_tx: ResultSender,
+	) -> impl Future<Output = ()> {
+		let queue = Queue::new(
+			Metrics::default(),
+			PathBuf::new(),
+			PathBuf::new(),
+			0,
+			Duration::from_secs(1),
+			None,
+			SecurityStatus::default(),
+			to_queue_rx,
+			from_queue_tx,
+			false,
+		);
+		let (stream, _) = tokio::net::UnixStream::pair().unwrap();
+		let worker_dir = WorkerDir::new("test", &std::env::temp_dir()).await.unwrap();
+		let job_finished = QueueEvent::FinishWork(
+			Worker::default(),
+			Ok(WorkerInterfaceResponse {
+				worker_response: WorkerResponse {
+					job_response: JobResponse::RuntimeConstruction("test".into()),
+					duration: Duration::ZERO,
+					pov_size: 0,
+				},
+				idle_worker: IdleWorker { stream, pid: 0, worker_dir },
+			}),
+			artifact_id,
+			result_tx,
+		);
+		queue.mux.push(async move { job_finished }.boxed());
+		queue.run()
+	}
 
 	fn create_execution_job() -> ExecuteJob {
 		let (result_tx, _result_rx) = oneshot::channel();
@@ -1172,5 +1223,37 @@ mod tests {
 			assert!(matches!(rx.await, Ok(Err(ValidationError::ExecutionDeadline))));
 		}
 		assert_eq!(queue.unscheduled.unscheduled.values().map(|x| x.len()).sum::<usize>(), 1);
+	}
+
+	#[tokio::test]
+	async fn job_result_is_delivered_only_after_host_confirms_artifact_removal() {
+		let (_to_queue_tx, to_queue_rx) = mpsc::channel(1);
+		let (from_queue_tx, mut from_queue_rx) = mpsc::unbounded();
+		let (result_tx, mut result_rx) = oneshot::channel();
+		let mut run_queue = run_queue_with_runtime_construction_error(
+			to_queue_rx,
+			from_queue_tx,
+			artifact_id(1),
+			result_tx,
+		)
+		.await
+		.boxed();
+
+		assert!(futures::poll!(&mut run_queue).is_pending());
+		let reply_to = assert_matches!(
+			from_queue_rx.try_recv(),
+			Ok(FromQueue::RemoveArtifact { reply_to, .. }) => reply_to
+		);
+		assert!(futures::poll!(&mut run_queue).is_pending());
+		assert_matches!(result_rx.try_recv(), Ok(None), "a retry could still find the artifact");
+
+		reply_to.send(()).unwrap();
+		assert!(futures::poll!(&mut run_queue).is_pending());
+		assert_matches!(
+			result_rx.try_recv(),
+			Ok(Some(Err(ValidationError::PossiblyInvalid(
+				PossiblyInvalidError::RuntimeConstruction(_)
+			))))
+		);
 	}
 }
