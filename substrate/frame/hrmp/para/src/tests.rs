@@ -501,31 +501,116 @@ fn receive_deposit_overrides_what_the_side_holds() {
 	});
 }
 
-/// A migration's hold that cannot cover a migrated deposit whole is not expected.
+/// A migration's hold that cannot cover a migrated deposit whole is only warned about: the side
+/// holds what the hold had, and the free balance is left as it was.
 #[test]
-#[should_panic(expected = "hrmp-para: moved holds not as wanted")]
-fn receive_deposit_with_a_short_migration_hold_is_defensive() {
+fn receive_deposit_with_a_short_migration_hold_holds_what_there_is() {
 	new_test_ext(|| {
 		assert_ok!(Balances::hold(&migration_reason(), &1, 20));
-		let _ = receive_deposit(ch(1, 2), Sender, 30);
+		let free = Balances::free_balance(1);
+
+		assert_ok!(receive_deposit(ch(1, 2), Sender, 30));
+
+		assert_eq!((on_hold(1), migration_hold(1)), (20, 0));
+		assert_eq!(Balances::free_balance(1), free);
+		assert_eq!(deposit(ch(1, 2), Sender), Some(20));
+		assert_eq!(
+			events(),
+			vec![
+				Event::DepositSet { channel: ch(1, 2), side: Sender, amount: 20 },
+				Event::DepositMigrated { channel: ch(1, 2), side: Sender, amount: 30, held: 20 },
+			]
+		);
+		assert!(sent().is_empty());
 	});
 }
 
-/// Nor is a para that the migration holds nothing for.
+/// The sides of a para come out of its one migration hold: the side that arrives once the hold
+/// is spent holds nothing, and the ones before it are left as they are.
 #[test]
-#[should_panic(expected = "hrmp-para: moved holds not as wanted")]
-fn receive_deposit_without_a_migration_hold_is_defensive() {
+fn receive_deposit_with_a_spent_migration_hold_holds_nothing() {
 	new_test_ext(|| {
-		let _ = receive_deposit(ch(2, 3), Recipient, 10);
+		assert_ok!(Balances::hold(&migration_reason(), &1, 20));
+		let free = Balances::free_balance(1);
+
+		assert_ok!(receive_deposit(ch(1, 2), Sender, 10));
+		assert_ok!(receive_deposit(ch(1, 3), Sender, 10));
+		assert_ok!(receive_deposit(ch(2, 1), Recipient, 10));
+
+		assert_eq!((on_hold(1), migration_hold(1)), (20, 0));
+		assert_eq!(Balances::free_balance(1), free);
+		assert_eq!(deposit(ch(1, 2), Sender), Some(10));
+		assert_eq!(deposit(ch(1, 3), Sender), Some(10));
+		assert_eq!(deposit(ch(2, 1), Recipient), None);
+		assert_eq!(
+			events(),
+			vec![
+				Event::DepositSet { channel: ch(1, 2), side: Sender, amount: 10 },
+				Event::DepositMigrated { channel: ch(1, 2), side: Sender, amount: 10, held: 10 },
+				Event::DepositSet { channel: ch(1, 3), side: Sender, amount: 10 },
+				Event::DepositMigrated { channel: ch(1, 3), side: Sender, amount: 10, held: 10 },
+				Event::DepositMigrated { channel: ch(2, 1), side: Recipient, amount: 10, held: 0 },
+			]
+		);
 	});
 }
 
-/// Nor is a para with no account at all.
+/// Nor does a para that the migration holds nothing for hold anything.
 #[test]
-#[should_panic(expected = "hrmp-para: moved holds not as wanted")]
-fn receive_deposit_without_an_account_is_defensive() {
+fn receive_deposit_without_a_migration_hold_holds_nothing() {
 	new_test_ext(|| {
-		let _ = receive_deposit(ch(1, 4), Recipient, 10);
+		let free = Balances::free_balance(3);
+
+		assert_ok!(receive_deposit(ch(2, 3), Recipient, 10));
+
+		assert_eq!((on_hold(3), migration_hold(3)), (0, 0));
+		assert_eq!(Balances::free_balance(3), free);
+		assert_eq!(deposit(ch(2, 3), Recipient), None);
+		assert_eq!(
+			events(),
+			vec![Event::DepositMigrated {
+				channel: ch(2, 3),
+				side: Recipient,
+				amount: 10,
+				held: 0
+			}]
+		);
+	});
+}
+
+/// Nor does a para with no account at all, and none is created for it.
+#[test]
+fn receive_deposit_without_an_account_holds_nothing() {
+	new_test_ext(|| {
+		assert_ok!(receive_deposit(ch(1, 4), Recipient, 10));
+
+		assert!(!frame_system::Account::<Test>::contains_key(4));
+		assert_eq!(deposit(ch(1, 4), Recipient), None);
+		assert_eq!(
+			events(),
+			vec![Event::DepositMigrated {
+				channel: ch(1, 4),
+				side: Recipient,
+				amount: 10,
+				held: 0
+			}]
+		);
+	});
+}
+
+/// A short hold is made up by delivering the deposit again once the migration's hold has it.
+#[test]
+fn receive_deposit_again_makes_up_a_short_migration_hold() {
+	new_test_ext(|| {
+		assert_ok!(Balances::hold(&migration_reason(), &1, 20));
+		assert_ok!(receive_deposit(ch(1, 2), Sender, 30));
+		assert_eq!((on_hold(1), migration_hold(1)), (20, 0));
+
+		assert_ok!(Balances::hold(&migration_reason(), &1, 15));
+		assert_ok!(receive_deposit(ch(1, 2), Sender, 30));
+
+		assert_eq!((on_hold(1), migration_hold(1)), (30, 5));
+		assert_eq!(deposit(ch(1, 2), Sender), Some(30));
 	});
 }
 

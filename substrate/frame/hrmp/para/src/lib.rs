@@ -57,6 +57,8 @@ mod tests;
 /// The index of [`Call::receive`] that receives [`MessageToPara`].
 pub const RECEIVE_CALL_INDEX: u8 = 0;
 
+const LOG_TARGET: &str = "runtime::hrmp-para";
+
 /// Used to send an XCM `Transact` to `pallet-hrmp-relay` on the relay chain.
 pub trait SendToRelay {
 	/// Send `message` to the relay chain.
@@ -265,7 +267,8 @@ impl<T: Config> ReceiveMigratedDeposits<ReasonOf<T>> for Pallet<T> {
 			None => (0, Self::payer(&channel, side)),
 		};
 		// What the side is missing comes from the migration's hold, what it holds in excess
-		// goes back to it; as much as the hold it comes from has.
+		// goes back to it; as much as the hold it comes from has. A hold that is short is not an
+		// error, some live deposits are short.
 		let (from, to, wanted) = if amount > current {
 			(source, &local, amount - current)
 		} else {
@@ -287,7 +290,11 @@ impl<T: Config> ReceiveMigratedDeposits<ReasonOf<T>> for Pallet<T> {
 		};
 
 		if moved != wanted {
-			frame_support::defensive!("hrmp-para: moved holds not as wanted", (wanted, moved));
+			log::warn!(
+				target: LOG_TARGET,
+				"moved holds not as wanted for {side:?} of {channel:?}: \
+				wanted {wanted}, moved {moved}, the side holds {held} instead of {amount}"
+			);
 		}
 		if held != current {
 			if held == 0 {
