@@ -20,7 +20,7 @@ use crate::{
 	debug::DebugSettings,
 	precompiles::Token,
 	tracing,
-	vm::{BytecodeType, ExecResult, Ext, evm::instructions::exec_instruction},
+	vm::{BytecodeType, CodeBytes, ExecResult, Ext, evm::instructions::exec_instruction},
 	weights::WeightInfo,
 };
 use alloc::vec::Vec;
@@ -356,7 +356,7 @@ impl<T: Config> ContractBlob<T> {
 
 		// Code hash is not relevant for init code, since it is not stored on-chain.
 		let code_hash = H256::default();
-		Ok(ContractBlob { code, code_info, code_hash })
+		Ok(ContractBlob { code: CodeBytes::Evm(code), code_info, code_hash })
 	}
 
 	/// Create a new contract from EVM runtime code.
@@ -413,7 +413,7 @@ impl<T: Config> ContractBlob<T> {
 		})?;
 
 		let code_hash = H256(sp_io::hashing::keccak_256(&code));
-		Ok(ContractBlob { code, code_info, code_hash })
+		Ok(ContractBlob { code: CodeBytes::Evm(code), code_info, code_hash })
 	}
 }
 

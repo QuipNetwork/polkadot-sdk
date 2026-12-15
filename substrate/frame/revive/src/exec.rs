@@ -669,6 +669,19 @@ pub trait Executable<T: Config>: Sized {
 	/// Load the executable from EVM bytecode
 	fn from_evm_init_code(code: Vec<u8>, owner: AccountIdOf<T>) -> Result<Self, DispatchError>;
 
+	/// Charges `meter` for the memory that is allocated for a frame that runs the executable
+	/// when the frame starts.
+	///
+	/// The call stack calls it once for every frame it creates, with the meter of the calling
+	/// frame, or with the transaction meter for the first frame. The default implementation
+	/// charges nothing.
+	fn charge_frame_memory<S: State>(
+		&self,
+		_meter: &mut ResourceMeter<T, S>,
+	) -> Result<(), DispatchError> {
+		Ok(())
+	}
+
 	/// Execute the specified exported function and return the result.
 	///
 	/// When the specified function is `Constructor` the executable is stored and its
@@ -1265,9 +1278,11 @@ where
 	/// not initialized, yet.
 	///
 	/// `meter` is the meter of the calling frame, or the transaction meter if `origin_is_caller`
-	/// is set, which it is for the first frame only. For a frame that another frame calls with
-	/// value, `meter` is charged for the existential deposit (ED) of the account the frame runs on
-	/// before the meter of the new frame is created from it, see [`Frame::ed_charged_to_caller`].
+	/// is set, which it is for the first frame only. It is charged for the memory that is
+	/// allocated when the frame starts, see [`Executable::charge_frame_memory`]. For a frame that
+	/// another frame calls with value, `meter` is charged for the existential deposit (ED) of the
+	/// account the frame runs on before the meter of the new frame is created from it, see
+	/// [`Frame::ed_charged_to_caller`].
 	fn new_frame<S: State>(
 		frame_args: FrameArgs<T, E>,
 		value_transferred: U256,
@@ -1405,6 +1420,10 @@ where
 				)
 			},
 		};
+
+		if let Some(executable) = executable.as_executable() {
+			executable.charge_frame_memory(meter)?;
+		}
 
 		// Compute the code_address: the address where the code (and immutable data) comes from.
 		// For delegate_call this is the callee — or the callee's delegation target when the

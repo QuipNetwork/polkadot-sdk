@@ -1381,6 +1381,18 @@ pub mod pallet {
 					ref_time_slope(T::WeightInfo::interpreter_code_map_per_byte),
 				"The hot PVM code load weight per byte must cover the code map weight per byte"
 			);
+			assert!(
+				ref_time_slope(T::WeightInfo::pvm_memory_rw_data_per_page) > 0,
+				"The weight per page of zeroed PVM read-write data must not be 0"
+			);
+			assert!(
+				ref_time_slope(T::WeightInfo::pvm_memory_rw_data_init_per_page) > 0,
+				"The weight per page of initialized PVM read-write data must not be 0"
+			);
+			assert!(
+				ref_time_slope(T::WeightInfo::pvm_memory_stack_per_page) > 0,
+				"The weight per page of PVM stack must not be 0"
+			);
 
 			T::FeeInfo::integrity_test();
 

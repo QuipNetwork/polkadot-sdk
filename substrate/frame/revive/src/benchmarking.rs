@@ -228,6 +228,15 @@ fn evict_caches() {
 	core::hint::black_box(vec![1u8; EVICTION_SIZE]);
 }
 
+/// Pushes the data a benchmark set up out of every cache level by writing unrelated memory.
+///
+/// Writes 64 MiB. The memory is written in two pieces that are alive at the same time, because
+/// the allocator of the runtime does not serve more than 32 MiB at once.
+fn evict_all_caches() {
+	const PIECE_SIZE: usize = 32 * 1024 * 1024;
+	core::hint::black_box([vec![1u8; PIECE_SIZE], vec![1u8; PIECE_SIZE]]);
+}
+
 /// The most iterations of the `instr_load_chain_<m>` benchmarks.
 ///
 /// An iteration makes `LOAD_CHAIN_GAS - 3` loads, so the largest `r` goes around the cycle of
@@ -1262,6 +1271,86 @@ mod benchmarks {
 			prepared.reset_interpreter_cache().unwrap();
 			prepared.call().unwrap();
 		}
+	}
+
+	/// Measures the allocation of read-write data without initial contents for a PVM frame, per
+	/// page.
+	///
+	/// When a PVM frame starts, the interpreter is made to allocate the read-write data and the
+	/// stack of the contract in full (`PreparedCall::allocate_memory`). It allocates one buffer
+	/// per region, copies the initial contents of the read-write data from the code and zeroes
+	/// the rest of both regions. This benchmark and the two that follow
+	/// measure one of the three kinds of pages each: the contract declares `n` pages of that
+	/// kind and no other memory. The ranges end at the most pages the upload check admits.
+	///
+	/// The measured block prepares the call, so the intercept is what that takes for a contract
+	/// without memory. The caller of a PVM frame is charged for the pages the code declares
+	/// when the frame is created, see `PvmMemoryToken` for how the slopes are used.
+	///
+	/// The buffer comes from memory that the runtime call has written before and that has left
+	/// every cache level since. A loop of calls to one contract gets its buffer from the caches
+	/// and is faster. The first use of memory within a runtime call, which the operating system
+	/// has to provide first, is not measured: it happens once per runtime call for a piece of
+	/// memory, however many frames use that piece afterwards. A buffer of the size is written
+	/// and freed first, because the allocator hands out the memory that was freed last for a
+	/// size.
+	#[benchmark(pov_mode = Ignored)]
+	fn pvm_memory_rw_data_per_page(n: Linear<0, { VmBinaryModule::MAX_RW_DATA_PAGES }>) {
+		let mut setup = CallSetup::<T>::new(VmBinaryModule::with_memory(n, 0, 0));
+		let (mut ext, module) = setup.ext();
+
+		drop(vec![1u8; (n * limits::PAGE_SIZE) as usize]);
+		evict_all_caches();
+		let prepared;
+		#[block]
+		{
+			prepared = CallSetup::<T>::prepare_call(&mut ext, module, Vec::new());
+		}
+
+		assert_eq!(prepared.memory_map().rw_data_size(), n * limits::PAGE_SIZE);
+		assert!(prepared.call().is_ok_and(|output| !output.did_revert()));
+	}
+
+	/// Measures the allocation of read-write data with initial contents for a PVM frame, per
+	/// page. See [`pvm_memory_rw_data_per_page`].
+	///
+	/// The interpreter copies the initial contents from the code. They are at an odd offset in
+	/// the code of the contract, which is the slower case for the copy. The code has left the
+	/// caches as well.
+	#[benchmark(pov_mode = Ignored)]
+	fn pvm_memory_rw_data_init_per_page(n: Linear<0, { VmBinaryModule::MAX_RW_DATA_INIT_PAGES }>) {
+		let mut setup = CallSetup::<T>::new(VmBinaryModule::with_memory(0, 0, n));
+		let (mut ext, module) = setup.ext();
+
+		drop(vec![1u8; (n * limits::PAGE_SIZE) as usize]);
+		evict_all_caches();
+		let prepared;
+		#[block]
+		{
+			prepared = CallSetup::<T>::prepare_call(&mut ext, module, Vec::new());
+		}
+
+		assert_eq!(prepared.memory_map().rw_data_size(), n * limits::PAGE_SIZE);
+		assert!(prepared.call().is_ok_and(|output| !output.did_revert()));
+	}
+
+	/// Measures the allocation of the stack for a PVM frame, per page. See
+	/// [`pvm_memory_rw_data_per_page`].
+	#[benchmark(pov_mode = Ignored)]
+	fn pvm_memory_stack_per_page(n: Linear<0, { VmBinaryModule::MAX_STACK_PAGES }>) {
+		let mut setup = CallSetup::<T>::new(VmBinaryModule::with_memory(0, n, 0));
+		let (mut ext, module) = setup.ext();
+
+		drop(vec![1u8; (n * limits::PAGE_SIZE) as usize]);
+		evict_all_caches();
+		let prepared;
+		#[block]
+		{
+			prepared = CallSetup::<T>::prepare_call(&mut ext, module, Vec::new());
+		}
+
+		assert_eq!(prepared.memory_map().stack_size(), n * limits::PAGE_SIZE);
+		assert!(prepared.call().is_ok_and(|output| !output.did_revert()));
 	}
 
 	// `c`: Size of the code in bytes.

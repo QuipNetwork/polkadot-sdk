@@ -429,6 +429,72 @@ impl VmBinaryModule {
 		let code = vec![JUMPDEST; size as usize];
 		Self::new(code)
 	}
+
+	/// The most pages of read-write data without initial contents that the memory of a PVM frame
+	/// is benchmarked with.
+	///
+	/// It is the most the upload check admits: code, read-write data and stack may take
+	/// [`limits::code::BASELINE_MEMORY_LIMIT`] together, and one page is left for the code.
+	pub const MAX_RW_DATA_PAGES: u32 = limits::code::BASELINE_MEMORY_LIMIT / limits::PAGE_SIZE - 1;
+
+	/// The most pages of read-write data with initial contents that the memory of a PVM frame is
+	/// benchmarked with.
+	///
+	/// The initial contents are part of the code, which is limited to
+	/// [`limits::code::BLOB_BYTES`]. Four pages are left for the rest of the code.
+	pub const MAX_RW_DATA_INIT_PAGES: u32 = limits::code::BLOB_BYTES / limits::PAGE_SIZE - 4;
+
+	/// The most pages of stack that the memory of a PVM frame is benchmarked with. As for
+	/// [`Self::MAX_RW_DATA_PAGES`], it is the most the upload check admits.
+	pub const MAX_STACK_PAGES: u32 = Self::MAX_RW_DATA_PAGES;
+
+	/// The value of every byte of the initial read-write data of [`Self::with_memory`].
+	pub const RW_DATA_INIT_BYTE: u8 = 0xa5;
+
+	/// A contract that declares `rw_data_init_pages + rw_data_pages` of read-write data, of
+	/// which the code gives the initial contents of the first `rw_data_init_pages`, and
+	/// `stack_pages` of stack. Both of its exports return at once.
+	///
+	/// No byte of the initial contents is zero, so they differ from memory that was zeroed.
+	/// They start at an odd offset in the code, see [`Self::rw_data_offset`]. The interpreter
+	/// copies them into a buffer that starts at a multiple of the word size, and a copy between
+	/// two addresses that differ in their alignment is the slower one. Read-only data, which
+	/// comes before the read-write data in the code, moves them to that offset.
+	pub fn with_memory(rw_data_pages: u32, stack_pages: u32, rw_data_init_pages: u32) -> Self {
+		use polkavm_common::{
+			program::{Instruction, InstructionSetKind, Reg},
+			writer::ProgramBlobBuilder,
+		};
+
+		let rw_data_init_size = rw_data_init_pages * limits::PAGE_SIZE;
+		let ret = Instruction::jump_indirect(Reg::RA.into(), 0);
+		(0..limits::PAGE_SIZE)
+			.map(|ro_data_size| {
+				let mut builder = ProgramBlobBuilder::new(InstructionSetKind::ReviveV1);
+				builder.set_ro_data_size(ro_data_size);
+				builder.set_ro_data(vec![0; ro_data_size as usize]);
+				builder.set_rw_data_size(rw_data_init_size + rw_data_pages * limits::PAGE_SIZE);
+				builder.set_rw_data(vec![Self::RW_DATA_INIT_BYTE; rw_data_init_size as usize]);
+				builder.set_stack_size(stack_pages * limits::PAGE_SIZE);
+				builder.set_code(&[ret, ret], &[]);
+				builder.add_export_by_basic_block(0, b"deploy");
+				builder.add_export_by_basic_block(1, b"call");
+				Self::new(builder.into_vec().expect("the program built here is valid; qed"))
+			})
+			.find(|module| module.rw_data_offset().is_none_or(|offset| offset % 2 == 1))
+			.expect("one more byte of read-only data moves the read-write data by one byte; qed")
+	}
+
+	/// The offset in the code at which the initial contents of the read-write data start, if
+	/// the code is a PVM program that has any.
+	pub fn rw_data_offset(&self) -> Option<usize> {
+		let code: polkavm::ArcBytes = self.code[..].into();
+		let program = polkavm::ProgramBlob::parse(code.clone()).ok()?;
+		let rw_data = program.rw_data();
+		(!rw_data.is_empty())
+			.then(|| (rw_data.as_ptr() as usize).checked_sub(code.as_ptr() as usize))
+			.flatten()
+	}
 }
 
 #[cfg(feature = "runtime-benchmarks")]
