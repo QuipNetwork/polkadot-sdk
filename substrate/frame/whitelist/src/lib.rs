@@ -292,8 +292,7 @@ pub mod pallet {
 		#[pallet::weight({
 			let call_weight = call.get_dispatch_info().call_weight;
 			let call_len = call.encoded_size() as u32;
-			T::WeightInfo::dispatch_whitelisted_call_with_preimage(call_len)
-				.saturating_add(call_weight)
+			Pallet::<T>::dispatch_with_preimage_weight(call_len).saturating_add(call_weight)
 		})]
 		pub fn dispatch_whitelisted_call_with_preimage(
 			origin: OriginFor<T>,
@@ -321,9 +320,8 @@ pub mod pallet {
 				Self::deposit_event(Event::<T>::DeferredDispatchExecuted { call_hash, who });
 			}
 
-			let actual_weight = call_actual_weight.map(|w| {
-				w.saturating_add(T::WeightInfo::dispatch_whitelisted_call_with_preimage(call_len))
-			});
+			let actual_weight = call_actual_weight
+				.map(|w| w.saturating_add(Self::dispatch_with_preimage_weight(call_len)));
 			Ok(PostDispatchInfo { actual_weight, pays_fee })
 		}
 
@@ -496,6 +494,16 @@ impl<T: Config> Pallet<T> {
 		ensure!(WhitelistedCall::<T>::contains_key(call_hash), Error::<T>::CallIsNotWhitelisted);
 
 		Ok(who)
+	}
+
+	/// The weight of `dispatch_whitelisted_call_with_preimage` for a call of `call_len` bytes,
+	/// excluding the weight of the call itself.
+	///
+	/// The call is hashed whether it is deferred or dispatched, and each of the two is
+	/// benchmarked with a different call, so the larger of the two weights is taken.
+	pub(crate) fn dispatch_with_preimage_weight(call_len: u32) -> Weight {
+		T::WeightInfo::dispatch_whitelisted_call_with_preimage(call_len)
+			.max(T::WeightInfo::defer_dispatch(call_len))
 	}
 
 	/// Clean whitelisting/preimage and dispatch call.

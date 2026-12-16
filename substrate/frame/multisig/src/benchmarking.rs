@@ -51,7 +51,7 @@ mod benchmarks {
 
 	/// `z`: Transaction Length
 	#[benchmark]
-	fn as_multi_threshold_1(z: Linear<0, 10_000>) -> Result<(), BenchmarkError> {
+	fn as_multi_threshold_1(z: Linear<0, 100_000>) -> Result<(), BenchmarkError> {
 		let max_signatories = T::MaxSignatories::get().into();
 		let (mut signatories, _) = setup_multi::<T>(max_signatories, z)?;
 		let call: <T as Config>::RuntimeCall =
@@ -73,7 +73,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_create(
 		s: Linear<2, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);
@@ -96,7 +96,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_approve(
 		s: Linear<3, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);
@@ -141,7 +141,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_complete(
 		s: Linear<2, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);

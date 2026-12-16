@@ -61,12 +61,15 @@ mod benchmarks {
 	// Measured through `dispatch_whitelisted_call_with_preimage`, the worst case of the two
 	// defer sites: includes the origin check, the `WhitelistedCall` read and hashing the
 	// `n`-byte call.
+	//
+	// Every byte of the call is a separate empty key: the worst case per byte for encoding a
+	// call. The call is not dispatched.
 	#[benchmark]
-	fn defer_dispatch(n: Linear<1, 10_000>) -> Result<(), BenchmarkError> {
+	fn defer_dispatch(n: Linear<1, 100_000>) -> Result<(), BenchmarkError> {
 		let origin = T::DispatchWhitelistedOrigin::try_successful_origin()
 			.map_err(|_| BenchmarkError::Weightless)?;
-		let remark = alloc::vec![1u8; n as usize];
-		let call: <T as Config>::RuntimeCall = frame_system::Call::remark { remark }.into();
+		let keys = alloc::vec![alloc::vec![]; n as usize];
+		let call: <T as Config>::RuntimeCall = frame_system::Call::kill_storage { keys }.into();
 		let call_hash = T::Hashing::hash_of(&call);
 
 		#[extrinsic_call]
