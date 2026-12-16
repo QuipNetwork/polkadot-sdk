@@ -24,6 +24,9 @@ pub enum Error {
 	/// The subscription id is not active on this connection
 	#[error("Invalid statement subscription identifier")]
 	InvalidSubscription,
+	/// The connection already holds the maximum number of statement subscriptions
+	#[error("Maximum number of statement subscriptions on this connection has been reached")]
+	ReachedLimits,
 	/// A request parameter is invalid
 	#[error("Invalid parameter: {0}")]
 	InvalidParam(String),
@@ -36,6 +39,8 @@ pub enum Error {
 pub mod rpc_spec_v2 {
 	/// Subscription identifier is invalid
 	pub const INVALID_SUBSCRIPTION: i32 = -32801;
+	/// Maximum number of subscriptions on the connection has been reached
+	pub const REACHED_LIMITS: i32 = -32800;
 }
 
 /// Error codes defined by the JSON-RPC specification.
@@ -52,6 +57,9 @@ impl From<Error> for ErrorObject<'static> {
 		match e {
 			Error::InvalidSubscription => {
 				ErrorObject::owned(rpc_spec_v2::INVALID_SUBSCRIPTION, msg, None::<()>)
+			},
+			Error::ReachedLimits => {
+				ErrorObject::owned(rpc_spec_v2::REACHED_LIMITS, msg, None::<()>)
 			},
 			Error::InvalidParam(_) => {
 				ErrorObject::owned(json_rpc_spec::INVALID_PARAM_ERROR, msg, None::<()>)

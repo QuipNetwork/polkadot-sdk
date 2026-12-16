@@ -1,0 +1,15 @@
+title: 'statement-store: limit statement_unstable_subscribe subscriptions per connection'
+doc:
+- audience: Node Dev
+  description: |-
+    A connection can now hold at most two `statement_unstable_subscribe` subscriptions. A third one
+    is rejected with error code `-32800`, as the JSON-RPC specification allows. The statement
+    `Error` of `sc-rpc-spec-v2` has a new `ReachedLimits` variant for it.
+- audience: Node Operator
+  description: |-
+    A client that stops reading can make each `statement_unstable_subscribe` subscription hold up
+    to 128 replay batches in memory, so one connection can no longer multiply that by opening
+    subscriptions without limit.
+crates:
+- name: sc-rpc-spec-v2
+  bump: major
