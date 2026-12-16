@@ -48,6 +48,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+use core::borrow::Borrow;
 use scale_info::TypeInfo;
 
 use frame_support::{
@@ -989,8 +990,13 @@ impl<T: Config> core::fmt::Debug for Pre<T> {
 	}
 }
 
-impl<T: Config> TransactionExtension<T::RuntimeCall> for ChargeTransactionPayment<T>
+impl<Call, T: Config> TransactionExtension<Call> for ChargeTransactionPayment<T>
 where
+	Call: Dispatchable<
+			RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+			Info = DispatchInfo,
+			PostInfo = PostDispatchInfo,
+		> + Borrow<T::RuntimeCall>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
 	const IDENTIFIER: &'static str = "ChargeTransactionPayment";
@@ -998,27 +1004,27 @@ where
 	type Val = Val<T>;
 	type Pre = Pre<T>;
 
-	fn weight(&self, _: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		T::WeightInfo::charge_transaction_payment()
 	}
 
 	fn validate(
 		&self,
-		origin: <T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		origin: <Call as Dispatchable>::RuntimeOrigin,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		_: (),
 		_implication: &impl Encode,
 		_source: TransactionSource,
 	) -> Result<
-		(ValidTransaction, Self::Val, <T::RuntimeCall as Dispatchable>::RuntimeOrigin),
+		(ValidTransaction, Self::Val, <Call as Dispatchable>::RuntimeOrigin),
 		TransactionValidityError,
 	> {
 		let Ok(who) = frame_system::ensure_signed(origin.clone()) else {
 			return Ok((ValidTransaction::default(), Val::NoCharge, origin));
 		};
-		let fee_with_tip = self.can_withdraw_fee(&who, call, info, len)?;
+		let fee_with_tip = self.can_withdraw_fee(&who, call.borrow(), info, len)?;
 		let tip = self.0;
 		Ok((
 			ValidTransaction {
@@ -1033,16 +1039,16 @@ where
 	fn prepare(
 		self,
 		val: Self::Val,
-		_origin: &<T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_origin: &<Call as Dispatchable>::RuntimeOrigin,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		match val {
 			Val::Charge { tip, who, fee_with_tip } => {
 				// Mutating call to `withdraw_fee` to actually charge for the transaction.
 				let (_fee_with_tip, liquidity_info) =
-					self.withdraw_fee(&who, call, info, fee_with_tip)?;
+					self.withdraw_fee(&who, call.borrow(), info, fee_with_tip)?;
 				Ok(Pre::Charge { tip, who, liquidity_info })
 			},
 			Val::NoCharge => Ok(Pre::NoCharge { refund: self.weight(call) }),
@@ -1051,8 +1057,8 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		len: usize,
 		_result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {

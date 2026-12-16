@@ -26,7 +26,7 @@ hyper = { features = ["http1", "http2"], workspace = true, default-features = tr
 hyper-rustls = { workspace = true }
 hyper-util = { features = ["client-legacy", "http1", "http2"], workspace = true }
 num_cpus = { workspace = true }
-once_cell = { workspace = true }
+once_cell = { workspace = true, default-features = true }
 parking_lot = { workspace = true, default-features = true }
 rand = { workspace = true, default-features = true }
 rustls = { workspace = true }

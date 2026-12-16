@@ -36,6 +36,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use codec::{Decode, DecodeWithMemTracking, Encode};
+use core::borrow::Borrow;
 use frame_support::{
 	dispatch::{DispatchInfo, DispatchResult, PostDispatchInfo},
 	pallet_prelude::{TransactionSource, Weight},
@@ -295,21 +296,26 @@ pub enum Pre<T: Config> {
 	},
 }
 
-impl<T: Config> TransactionExtension<T::RuntimeCall> for ChargeAssetTxPayment<T>
+impl<Call, T: Config> TransactionExtension<Call> for ChargeAssetTxPayment<T>
 where
+	Call: Dispatchable<
+			RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+			Info = DispatchInfo,
+			PostInfo = PostDispatchInfo,
+		> + Borrow<T::RuntimeCall>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 	AssetBalanceOf<T>: Send + Sync,
 	BalanceOf<T>: Send + Sync + From<u64> + IsType<ChargeAssetBalanceOf<T>>,
 	ChargeAssetIdOf<T>: Send + Sync,
 	Credit<T::AccountId, T::Fungibles>: IsType<ChargeAssetLiquidityOf<T>>,
-	<T::RuntimeCall as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
+	<Call as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
 {
 	const IDENTIFIER: &'static str = "ChargeAssetTxPayment";
 	type Implicit = ();
 	type Val = Val<T>;
 	type Pre = Pre<T>;
 
-	fn weight(&self, _: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		if self.asset_id.is_some() {
 			<T as Config>::WeightInfo::charge_asset_tx_payment_asset()
 		} else {
@@ -319,15 +325,15 @@ where
 
 	fn validate(
 		&self,
-		origin: <T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		origin: <Call as Dispatchable>::RuntimeOrigin,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
 	) -> Result<
-		(ValidTransaction, Self::Val, <T::RuntimeCall as Dispatchable>::RuntimeOrigin),
+		(ValidTransaction, Self::Val, <Call as Dispatchable>::RuntimeOrigin),
 		TransactionValidityError,
 	> {
 		use pallet_transaction_payment::ChargeTransactionPayment;
@@ -336,7 +342,7 @@ where
 		};
 		// Non-mutating call of `compute_fee` to calculate the fee used in the transaction priority.
 		let fee = pallet_transaction_payment::Pallet::<T>::compute_fee(len as u32, info, self.tip);
-		self.can_withdraw_fee(&who, call, info, fee)?;
+		self.can_withdraw_fee(&who, call.borrow(), info, fee)?;
 		let priority = ChargeTransactionPayment::<T>::get_priority(info, len, self.tip, fee);
 		let val = Val::Charge { tip: self.tip, who: who.clone(), fee };
 		let validity = ValidTransaction { priority, ..Default::default() };
@@ -346,15 +352,15 @@ where
 	fn prepare(
 		self,
 		val: Self::Val,
-		_origin: &<T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_origin: &<Call as Dispatchable>::RuntimeOrigin,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		match val {
 			Val::Charge { tip, who, fee } => {
 				// Mutating call of `withdraw_fee` to actually charge for the transaction.
-				let (_fee, initial_payment) = self.withdraw_fee(&who, call, info, fee)?;
+				let (_fee, initial_payment) = self.withdraw_fee(&who, call.borrow(), info, fee)?;
 				Ok(Pre::Charge {
 					tip,
 					who,
@@ -369,8 +375,8 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
@@ -392,7 +398,9 @@ where
 				let unspent_weight = extension_weight.saturating_sub(actual_ext_weight);
 				let mut actual_post_info = *post_info;
 				actual_post_info.refund(unspent_weight);
-				pallet_transaction_payment::ChargeTransactionPayment::<T>::post_dispatch_details(
+				<pallet_transaction_payment::ChargeTransactionPayment<T> as TransactionExtension<
+					Call,
+				>>::post_dispatch_details(
 					pallet_transaction_payment::Pre::Charge { tip, who, liquidity_info },
 					info,
 					&actual_post_info,

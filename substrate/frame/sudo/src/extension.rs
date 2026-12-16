@@ -67,41 +67,35 @@ impl<T: Config + Send + Sync> CheckOnlySudoAccount<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<<T as frame_system::Config>::RuntimeCall>
-	for CheckOnlySudoAccount<T>
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckOnlySudoAccount<T>
 where
-	<T as frame_system::Config>::RuntimeCall: Dispatchable<Info = DispatchInfo>,
-	<<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin:
-		AsSystemOriginSigner<T::AccountId> + Clone,
+	Call: Dispatchable<
+			RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+			Info = DispatchInfo,
+		> + Encode,
+	<Call as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
 {
 	const IDENTIFIER: &'static str = "CheckOnlySudoAccount";
 	type Implicit = ();
 	type Pre = ();
 	type Val = ();
 
-	fn weight(
-		&self,
-		_: &<T as frame_system::Config>::RuntimeCall,
-	) -> frame_support::weights::Weight {
+	fn weight(&self, _: &Call) -> frame_support::weights::Weight {
 		use crate::weights::WeightInfo;
 		T::WeightInfo::check_only_sudo_account()
 	}
 
 	fn validate(
 		&self,
-		origin: <<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &<T as frame_system::Config>::RuntimeCall,
-		info: &DispatchInfoOf<<T as frame_system::Config>::RuntimeCall>,
+		origin: <Call as Dispatchable>::RuntimeOrigin,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
 	) -> Result<
-		(
-			ValidTransaction,
-			Self::Val,
-			<<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		),
+		(ValidTransaction, Self::Val, <Call as Dispatchable>::RuntimeOrigin),
 		TransactionValidityError,
 	> {
 		let who = origin.as_system_origin_signer().ok_or(InvalidTransaction::BadSigner)?;
@@ -119,5 +113,5 @@ where
 		))
 	}
 
-	impl_tx_ext_default!(<T as frame_system::Config>::RuntimeCall; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }

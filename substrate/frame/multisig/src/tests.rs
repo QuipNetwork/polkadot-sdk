@@ -161,7 +161,7 @@ fn multisig_deposit_is_taken_and_returned() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_eq!(Balances::free_balance(1), 2);
@@ -172,7 +172,7 @@ fn multisig_deposit_is_taken_and_returned() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(1), 5);
@@ -247,7 +247,7 @@ fn timepoint_checking_works() {
 				2,
 				vec![1, 3],
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::NoTimepoint,
@@ -259,7 +259,7 @@ fn timepoint_checking_works() {
 				2,
 				vec![1, 3],
 				Some(later),
-				call,
+				Box::new((*call).into()),
 				Weight::zero()
 			),
 			Error::<Test>::WrongTimepoint,
@@ -346,7 +346,7 @@ fn multisig_2_of_3_works() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(6), 15);
@@ -387,7 +387,7 @@ fn multisig_3_of_3_works() {
 			3,
 			vec![1, 2],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(6), 15);
@@ -598,7 +598,7 @@ fn as_multi_unexpected_timepoint_with_wrong_signatories() {
 				2,
 				vec![1, 4], // Different set - creates different multisig ID
 				Some(now()),
-				call,
+				Box::new((*call).into()),
 				Weight::zero()
 			),
 			Error::<Test>::UnexpectedTimepoint,
@@ -612,7 +612,7 @@ fn as_multi_unexpected_timepoint_with_wrong_signatories() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			correct_call,
+			Box::new((*correct_call).into()),
 			call_weight
 		));
 	});
@@ -633,7 +633,7 @@ fn multisig_2_of_3_as_multi_works() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_eq!(Balances::free_balance(6), 0);
@@ -643,7 +643,7 @@ fn multisig_2_of_3_as_multi_works() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(6), 15);
@@ -668,7 +668,7 @@ fn multisig_2_of_3_as_multi_with_many_calls_works() {
 			2,
 			vec![2, 3],
 			None,
-			call1.clone(),
+			Box::new((*call1.clone()).into()),
 			Weight::zero()
 		));
 		assert_ok!(Multisig::as_multi(
@@ -676,7 +676,7 @@ fn multisig_2_of_3_as_multi_with_many_calls_works() {
 			2,
 			vec![1, 3],
 			None,
-			call2.clone(),
+			Box::new((*call2.clone()).into()),
 			Weight::zero()
 		));
 		assert_ok!(Multisig::as_multi(
@@ -684,7 +684,7 @@ fn multisig_2_of_3_as_multi_with_many_calls_works() {
 			2,
 			vec![1, 2],
 			Some(now()),
-			call1,
+			Box::new((*call1).into()),
 			call1_weight
 		));
 		assert_ok!(Multisig::as_multi(
@@ -692,7 +692,7 @@ fn multisig_2_of_3_as_multi_with_many_calls_works() {
 			2,
 			vec![1, 2],
 			Some(now()),
-			call2,
+			Box::new((*call2).into()),
 			call2_weight
 		));
 
@@ -717,7 +717,7 @@ fn multisig_2_of_3_cannot_reissue_same_call() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_ok!(Multisig::as_multi(
@@ -725,7 +725,7 @@ fn multisig_2_of_3_cannot_reissue_same_call() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(multi), 5);
@@ -735,7 +735,7 @@ fn multisig_2_of_3_cannot_reissue_same_call() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_ok!(Multisig::as_multi(
@@ -743,7 +743,7 @@ fn multisig_2_of_3_cannot_reissue_same_call() {
 			2,
 			vec![1, 2],
 			Some(now()),
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			call_weight
 		));
 
@@ -770,7 +770,7 @@ fn minimum_threshold_check_works() {
 				0,
 				vec![2],
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::MinimumThreshold,
@@ -781,7 +781,7 @@ fn minimum_threshold_check_works() {
 				1,
 				vec![2],
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::MinimumThreshold,
@@ -799,7 +799,7 @@ fn too_many_signatories_fails() {
 				2,
 				vec![2, 3, 4],
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::TooManySignatories,
@@ -817,7 +817,7 @@ fn as_multi_with_signatories_out_of_order_fails() {
 				2,
 				vec![3, 2], // Out of order: should be [2, 3]
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::SignatoriesOutOfOrder,
@@ -893,7 +893,7 @@ fn as_multi_with_sender_in_signatories_fails() {
 				2,
 				vec![1, 2], // Sender (1) is in the signatories list
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::SenderInSignatories,
@@ -989,7 +989,7 @@ fn duplicate_approvals_are_ignored() {
 				2,
 				vec![2, 3],
 				Some(now()),
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::AlreadyApproved,
@@ -1043,7 +1043,7 @@ fn multisig_1_of_3_works() {
 				1,
 				vec![2, 3],
 				None,
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero()
 			),
 			Error::<Test>::MinimumThreshold,
@@ -1051,7 +1051,7 @@ fn multisig_1_of_3_works() {
 		assert_ok!(Multisig::as_multi_threshold_1(
 			RuntimeOrigin::signed(1),
 			vec![2, 3],
-			call_transfer(6, 15)
+			Box::new((*call_transfer(6, 15)).into())
 		));
 
 		System::assert_last_event(
@@ -1073,7 +1073,11 @@ fn multisig_filters() {
 	new_test_ext().execute_with(|| {
 		let call = Box::new(RuntimeCall::System(frame_system::Call::set_code { code: vec![] }));
 		assert_noop!(
-			Multisig::as_multi_threshold_1(RuntimeOrigin::signed(1), vec![2], call.clone()),
+			Multisig::as_multi_threshold_1(
+				RuntimeOrigin::signed(1),
+				vec![2],
+				Box::new((*call.clone()).into())
+			),
 			DispatchError::from(frame_system::Error::<Test>::CallFiltered),
 		);
 	});
@@ -1093,7 +1097,7 @@ fn weight_check_works() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_eq!(Balances::free_balance(6), 0);
@@ -1104,7 +1108,7 @@ fn weight_check_works() {
 				2,
 				vec![1, 3],
 				Some(now()),
-				call,
+				Box::new((*call).into()),
 				Weight::zero()
 			),
 			Error::<Test>::MaxWeightTooLow,
@@ -1157,7 +1161,7 @@ fn multisig_handles_no_preimage_after_all_approve() {
 			3,
 			vec![1, 2],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 		assert_eq!(Balances::free_balance(6), 15);
@@ -1492,7 +1496,7 @@ fn reentrant_cancel_during_execution_does_not_unreserve_deposit_twice() {
 			2,
 			vec![2, 3],
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero()
 		));
 		assert_eq!(Balances::reserved_balance(1), 5);
@@ -1504,7 +1508,7 @@ fn reentrant_cancel_during_execution_does_not_unreserve_deposit_twice() {
 			2,
 			vec![1, 3],
 			Some(now()),
-			call,
+			Box::new((*call).into()),
 			call_weight
 		));
 

@@ -62,7 +62,7 @@ use alloc::{boxed::Box, vec::Vec};
 use codec::{Decode, Encode};
 use frame_support::{
 	dispatch::{
-		extract_actual_weight,
+		extract_actual_weight, CachedCall,
 		DispatchClass::{Normal, Operational},
 		GetDispatchInfo, PostDispatchInfo,
 	},
@@ -142,7 +142,7 @@ pub mod pallet {
 		/// The limit on the number of batched calls.
 		fn batched_calls_limit() -> u32 {
 			let allocator_limit = sp_core::MAX_POSSIBLE_ALLOCATION;
-			let call_size = (core::mem::size_of::<<T as Config>::RuntimeCall>() as u32)
+			let call_size = (core::mem::size_of::<CachedCall<<T as Config>::RuntimeCall>>() as u32)
 				.div_ceil(CALL_ALIGN) *
 				CALL_ALIGN;
 			// The margin to take into account vec doubling capacity.
@@ -198,7 +198,7 @@ pub mod pallet {
 		})]
 		pub fn batch(
 			origin: OriginFor<T>,
-			calls: Vec<<T as Config>::RuntimeCall>,
+			calls: Vec<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			// Do not allow the `None` origin.
 			if ensure_none(origin.clone()).is_ok() {
@@ -265,7 +265,7 @@ pub mod pallet {
 		pub fn as_derivative(
 			origin: OriginFor<T>,
 			index: u16,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			let mut origin = origin;
 			let who = ensure_signed(origin.clone())?;
@@ -307,7 +307,7 @@ pub mod pallet {
 		})]
 		pub fn batch_all(
 			origin: OriginFor<T>,
-			calls: Vec<<T as Config>::RuntimeCall>,
+			calls: Vec<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			// Do not allow the `None` origin.
 			if ensure_none(origin.clone()).is_ok() {
@@ -370,7 +370,7 @@ pub mod pallet {
 		pub fn dispatch_as(
 			origin: OriginFor<T>,
 			as_origin: Box<T::PalletsOrigin>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			ensure_root(origin)?;
 
@@ -403,7 +403,7 @@ pub mod pallet {
 		})]
 		pub fn force_batch(
 			origin: OriginFor<T>,
-			calls: Vec<<T as Config>::RuntimeCall>,
+			calls: Vec<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			// Do not allow the `None` origin.
 			if ensure_none(origin.clone()).is_ok() {
@@ -454,7 +454,7 @@ pub mod pallet {
 		#[pallet::weight((*weight, call.get_dispatch_info().class))]
 		pub fn with_weight(
 			origin: OriginFor<T>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 			weight: Weight,
 		) -> DispatchResult {
 			ensure_root(origin)?;
@@ -500,8 +500,8 @@ pub mod pallet {
 		})]
 		pub fn if_else(
 			origin: OriginFor<T>,
-			main: Box<<T as Config>::RuntimeCall>,
-			fallback: Box<<T as Config>::RuntimeCall>,
+			main: Box<CachedCall<<T as Config>::RuntimeCall>>,
+			fallback: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			// Do not allow the `None` origin.
 			if ensure_none(origin.clone()).is_ok() {
@@ -573,7 +573,7 @@ pub mod pallet {
 		pub fn dispatch_as_fallible(
 			origin: OriginFor<T>,
 			as_origin: Box<T::PalletsOrigin>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			ensure_root(origin)?;
 
@@ -588,7 +588,7 @@ pub mod pallet {
 	impl<T: Config> Pallet<T> {
 		/// Get the accumulated `weight` and the dispatch class for the given `calls`.
 		fn weight_and_dispatch_class(
-			calls: &[<T as Config>::RuntimeCall],
+			calls: &[CachedCall<<T as Config>::RuntimeCall>],
 		) -> (Weight, DispatchClass) {
 			if calls.is_empty() {
 				return (Weight::zero(), DispatchClass::Normal);

@@ -403,12 +403,13 @@ impl<
 }
 
 impl<
+		Call,
 		Config: crate::Config + Send + Sync,
-		Inner: TransactionExtension<Config::RuntimeCall>,
+		Inner: TransactionExtension<Call>,
 		TargetBlockRate: Get<u32> + Send + Sync + 'static,
 		const MAX_TRANSACTION_TO_CONSIDER: u32,
 		const ALLOW_NORMAL: bool,
-	> TransactionExtension<Config::RuntimeCall>
+	> TransactionExtension<Call>
 	for DynamicMaxBlockWeight<
 		Config,
 		Inner,
@@ -417,7 +418,11 @@ impl<
 		ALLOW_NORMAL,
 	>
 where
-	Config::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
+	Call: Dispatchable<
+		RuntimeOrigin = <Config as frame_system::Config>::RuntimeOrigin,
+		Info = DispatchInfo,
+		PostInfo = PostDispatchInfo,
+	>,
 {
 	const IDENTIFIER: &'static str = "DynamicMaxBlockWeight<Use `metadata()`!>";
 
@@ -441,7 +446,7 @@ where
 		inner
 	}
 
-	fn weight(&self, call: &Config::RuntimeCall) -> Weight {
+	fn weight(&self, call: &Call) -> Weight {
 		Config::WeightInfo::block_weight_tx_extension_max_weight()
 			.saturating_add(self.0.weight(call))
 	}
@@ -449,8 +454,8 @@ where
 	fn validate(
 		&self,
 		origin: Config::RuntimeOrigin,
-		call: &Config::RuntimeCall,
-		info: &DispatchInfoOf<Config::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		self_implicit: Self::Implicit,
 		inherited_implication: &impl Implication,
@@ -466,8 +471,8 @@ where
 		self,
 		val: Self::Val,
 		origin: &Config::RuntimeOrigin,
-		call: &Config::RuntimeCall,
-		info: &DispatchInfoOf<Config::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		self.0.prepare(val, origin, call, info, len)
@@ -475,7 +480,7 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<Config::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
 		post_info: &PostDispatchInfo,
 		len: usize,
 		result: &DispatchResult,
@@ -488,8 +493,8 @@ where
 	}
 
 	fn bare_validate(
-		call: &Config::RuntimeCall,
-		info: &DispatchInfoOf<Config::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> frame_support::pallet_prelude::TransactionValidity {
 		Self::pre_validate_extrinsic(info, len)?;
@@ -498,8 +503,8 @@ where
 	}
 
 	fn bare_validate_and_prepare(
-		call: &Config::RuntimeCall,
-		info: &DispatchInfoOf<Config::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<(), TransactionValidityError> {
 		Self::pre_validate_extrinsic(info, len)?;
@@ -508,8 +513,8 @@ where
 	}
 
 	fn bare_post_dispatch(
-		info: &DispatchInfoOf<Config::RuntimeCall>,
-		post_info: &mut PostDispatchInfoOf<Config::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &mut PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<(), TransactionValidityError> {

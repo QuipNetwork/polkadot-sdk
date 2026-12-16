@@ -307,7 +307,7 @@ where
 #[derive(DecodeWithMemTracking, Eq, Clone)]
 #[codec(decode_with_mem_tracking_bound(
 	Address: DecodeWithMemTracking,
-	Call: DecodeWithMemTracking,
+	Call: DecodeWithMemTracking + Dispatchable,
 	Signature: DecodeWithMemTracking,
 	ExtensionV0: DecodeWithMemTracking,
 	ExtensionOtherVersions: DecodeWithVersionWithMemTracking,
@@ -508,7 +508,7 @@ impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CA
 	fn decode_with_len<I: Input>(input: &mut I, len: usize) -> Result<Self, codec::Error>
 	where
 		Preamble<Address, Signature, ExtensionV0, ExtensionOtherVersions>: DecodeWithMemTracking,
-		Call: DecodeWithMemTracking,
+		Call: DecodeWithMemTracking + Dispatchable,
 	{
 		let mut input = CountedInput::new(input);
 
@@ -543,14 +543,18 @@ impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CA
 			}
 		}
 
-		let mut clone_bytes = CloneBytes(&mut input, Vec::with_capacity(len));
-
 		// Adds 1 byte to the `MAX_CALL_SIZE` as the decoding fails exactly at the given value and
 		// the maximum should be allowed to fit in.
-		let function =
-			Call::decode_with_mem_limit(&mut clone_bytes, MAX_CALL_SIZE.saturating_add(1))?;
-
-		let encoded_call = Some(clone_bytes.1);
+		let (function, encoded_call) = if Call::PRESERVES_ENCODED_BYTES {
+			let function =
+				Call::decode_with_mem_limit(&mut input, MAX_CALL_SIZE.saturating_add(1))?;
+			(function, None)
+		} else {
+			let mut clone_bytes = CloneBytes(&mut input, Vec::with_capacity(len));
+			let function =
+				Call::decode_with_mem_limit(&mut clone_bytes, MAX_CALL_SIZE.saturating_add(1))?;
+			(function, Some(clone_bytes.1))
+		};
 
 		if input.count() != len as u64 {
 			return Err("Invalid length prefix".into());
@@ -764,7 +768,7 @@ impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CA
 where
 	Address: DecodeWithMemTracking,
 	Signature: DecodeWithMemTracking,
-	Call: DecodeWithMemTracking,
+	Call: DecodeWithMemTracking + Dispatchable,
 	ExtensionV0: DecodeWithMemTracking,
 	ExtensionOtherVersions: DecodeWithVersionWithMemTracking,
 {
@@ -872,7 +876,7 @@ impl<
 where
 	Address: DecodeWithMemTracking,
 	Signature: DecodeWithMemTracking,
-	Call: DecodeWithMemTracking,
+	Call: DecodeWithMemTracking + Dispatchable,
 	ExtensionV0: DecodeWithMemTracking,
 	ExtensionOtherVersions: DecodeWithVersionWithMemTracking,
 {
@@ -1029,7 +1033,7 @@ impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CA
 	>
 where
 	Preamble<Address, Signature, ExtensionV0, ExtensionOtherVersions>: DecodeWithMemTracking,
-	Call: DecodeWithMemTracking,
+	Call: DecodeWithMemTracking + Dispatchable,
 	ExtensionV0: DecodeWithMemTracking,
 	ExtensionOtherVersions: DecodeWithVersionWithMemTracking + PipelineVersion,
 {

@@ -103,13 +103,15 @@ fn fund_bounty_in_batch_respects_max_total() {
 					value,
 					curator,
 					metadata
-				}),
+				})
+				.into(),
 				RuntimeCall::from(BountiesCall::fund_bounty {
 					asset_kind: Box::new(asset_kind),
 					value,
 					curator,
 					metadata
 				})
+				.into()
 			]
 		})
 		.dispatch(RuntimeOrigin::signed(spend_origin)));
@@ -127,13 +129,15 @@ fn fund_bounty_in_batch_respects_max_total() {
 						value,
 						curator,
 						metadata
-					}),
+					})
+					.into(),
 					RuntimeCall::from(BountiesCall::fund_bounty {
 						asset_kind: Box::new(asset_kind),
 						value,
 						curator,
 						metadata
 					})
+					.into()
 				]
 			})
 			.dispatch(RuntimeOrigin::signed(spend_origin)),

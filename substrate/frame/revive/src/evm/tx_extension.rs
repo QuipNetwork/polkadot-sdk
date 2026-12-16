@@ -17,7 +17,7 @@
 
 //! Contains transaction extensions needed for ethereum compatability.
 
-use crate::{CallOf, Config, Origin, OriginFor};
+use crate::{Config, Origin, OriginFor};
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
 	DebugNoBound, DefaultNoBound,
@@ -61,8 +61,9 @@ impl<T: Config + Send + Sync> SetOrigin<T> {
 	}
 }
 
-impl<T> TransactionExtension<CallOf<T>> for SetOrigin<T>
+impl<Call, T> TransactionExtension<Call> for SetOrigin<T>
 where
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = OriginFor<T>>,
 	T: Config + Send + Sync,
 	OriginFor<T>: From<Origin<T>>,
 {
@@ -71,20 +72,20 @@ where
 	type Pre = ();
 	type Val = ();
 
-	fn weight(&self, _: &CallOf<T>) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		Default::default()
 	}
 
 	fn validate(
 		&self,
 		origin: OriginFor<T>,
-		_call: &CallOf<T>,
-		_info: &DispatchInfoOf<CallOf<T>>,
+		_call: &Call,
+		_info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
-	) -> ValidateResult<Self::Val, CallOf<T>> {
+	) -> ValidateResult<Self::Val, Call> {
 		let origin = if self.is_eth_transaction {
 			let signer =
 				frame_system::ensure_signed(origin).map_err(|_| InvalidTransaction::BadProof)?;
@@ -95,5 +96,5 @@ where
 		Ok((Default::default(), Default::default(), origin))
 	}
 
-	impl_tx_ext_default!(CallOf<T>; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }

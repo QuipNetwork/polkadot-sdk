@@ -815,7 +815,9 @@ impl super::benchmarking::Config for Test {
 	}
 
 	fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
-		Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls }))
+		Some(RuntimeCall::Utility(pallet_utility::Call::batch {
+			calls: calls.into_iter().map(Into::into).collect(),
+		}))
 	}
 }
 

@@ -866,7 +866,7 @@ mod test {
 			RuntimeCall::Contracts(crate::Call::eth_substrate_call {
 				call: inner_call, ..
 			}) => {
-				assert_eq!(*inner_call, remark);
+				assert_eq!(*inner_call, remark.into());
 			},
 			_ => panic!("Expected the RuntimeCall::Contracts variant, got: {:?}", call),
 		}
@@ -908,8 +908,11 @@ mod test {
 		// Nested deeper than `MAX_EXTRINSIC_DEPTH`.
 		let mut call: RuntimeCall = frame_system::Call::<Test>::remark { remark: vec![] }.into();
 		for _ in 0..=MAX_EXTRINSIC_DEPTH {
-			call = pallet_utility::Call::<Test>::as_derivative { index: 0, call: Box::new(call) }
-				.into();
+			call = pallet_utility::Call::<Test>::as_derivative {
+				index: 0,
+				call: Box::new(call.into()),
+			}
+			.into();
 		}
 		let data = call.encode();
 		assert_eq!(check(data.clone()), Err(InvalidTransaction::Call.into()));
@@ -918,7 +921,7 @@ mod test {
 		// A batch that decodes to more than `DEFAULT_MAX_CALL_SIZE` bytes.
 		let len = DEFAULT_MAX_CALL_SIZE / core::mem::size_of::<RuntimeCall>() + 1;
 		let batch: RuntimeCall =
-			pallet_utility::Call::<Test>::batch { calls: vec![remark; len] }.into();
+			pallet_utility::Call::<Test>::batch { calls: vec![remark.into(); len] }.into();
 		let data = batch.encode();
 		assert_eq!(check(data.clone()), Err(InvalidTransaction::Call.into()));
 		assert!(dry_run(data));

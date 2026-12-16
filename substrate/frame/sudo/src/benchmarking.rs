@@ -62,7 +62,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		Key::<T>::put(&caller);
 
-		let call = frame_system::Call::remark { remark: vec![] }.into();
+		let call = CachedCall::new(frame_system::Call::remark { remark: vec![] }.into());
 
 		#[extrinsic_call]
 		_(RawOrigin::Signed(caller), Box::new(call));
@@ -75,7 +75,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		Key::<T>::put(caller.clone());
 
-		let call = frame_system::Call::remark { remark: vec![] }.into();
+		let call = CachedCall::new(frame_system::Call::remark { remark: vec![] }.into());
 
 		let who: T::AccountId = account("as", 0, 0);
 		let who_lookup = T::Lookup::unlookup(who);

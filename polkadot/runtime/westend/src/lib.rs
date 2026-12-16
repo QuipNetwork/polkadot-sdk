@@ -984,7 +984,7 @@ impl InstanceFilter<RuntimeCall> for ProxyType {
 			ProxyType::NominationPools => false,
 			ProxyType::SudoBalances => match c {
 				RuntimeCall::Sudo(pallet_sudo::Call::sudo { call: ref x }) => {
-					matches!(x.as_ref(), &RuntimeCall::Balances(..))
+					matches!(x.as_ref().as_ref(), &RuntimeCall::Balances(..))
 				},
 				RuntimeCall::Utility(..) => true,
 				_ => false,
@@ -2685,7 +2685,9 @@ sp_api::impl_runtime_apis! {
 					}
 				}
 				fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
-					Some(RuntimeCall::Utility(pallet_utility::Call::batch { calls }))
+					Some(RuntimeCall::Utility(pallet_utility::Call::batch {
+						calls: calls.into_iter().map(Into::into).collect(),
+					}))
 				}
 			}
 			impl frame_system_benchmarking::Config for Runtime {}

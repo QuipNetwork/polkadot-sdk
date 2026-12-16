@@ -215,6 +215,12 @@ pub fn expand_outer_dispatch(
 			}
 		)*
 
+		impl From<#scrate::dispatch::CachedCall<RuntimeCall>> for RuntimeCall {
+			fn from(call: #scrate::dispatch::CachedCall<RuntimeCall>) -> Self {
+				call.into_inner()
+			}
+		}
+
 		impl #scrate::traits::Authorize for RuntimeCall {
 			fn authorize(
 				&self,

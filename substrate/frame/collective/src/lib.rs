@@ -55,7 +55,8 @@ use sp_runtime::{
 
 use frame_support::{
 	dispatch::{
-		DispatchResult, DispatchResultWithPostInfo, GetDispatchInfo, Pays, PostDispatchInfo,
+		CachedCall, DispatchResult, DispatchResultWithPostInfo, GetDispatchInfo, Pays,
+		PostDispatchInfo,
 	},
 	ensure,
 	traits::{
@@ -635,7 +636,7 @@ pub mod pallet {
 		))]
 		pub fn execute(
 			origin: OriginFor<T>,
-			proposal: Box<<T as Config<I>>::Proposal>,
+			proposal: Box<CachedCall<<T as Config<I>>::Proposal>>,
 			#[pallet::compact] length_bound: u32,
 		) -> DispatchResultWithPostInfo {
 			let who = ensure_signed(origin)?;
@@ -702,7 +703,7 @@ pub mod pallet {
 		pub fn propose(
 			origin: OriginFor<T>,
 			#[pallet::compact] threshold: MemberCount,
-			proposal: Box<<T as Config<I>>::Proposal>,
+			proposal: Box<CachedCall<<T as Config<I>>::Proposal>>,
 			#[pallet::compact] length_bound: u32,
 		) -> DispatchResultWithPostInfo {
 			let who = ensure_signed(origin)?;
@@ -926,7 +927,7 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
 	/// Execute immediately when adding a new proposal.
 	pub fn do_propose_execute(
 		threshold: MemberCount,
-		proposal: Box<<T as Config<I>>::Proposal>,
+		proposal: Box<CachedCall<<T as Config<I>>::Proposal>>,
 		length_bound: MemberCount,
 	) -> Result<(u32, DispatchResultWithPostInfo), DispatchError> {
 		let proposal_len = proposal.encoded_size();
@@ -955,7 +956,7 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
 	pub fn do_propose_proposed(
 		who: T::AccountId,
 		threshold: MemberCount,
-		proposal: Box<<T as Config<I>>::Proposal>,
+		proposal: Box<CachedCall<<T as Config<I>>::Proposal>>,
 		length_bound: MemberCount,
 	) -> Result<(u32, u32), DispatchError> {
 		let proposal_len = proposal.encoded_size();
@@ -983,7 +984,7 @@ impl<T: Config<I>, I: 'static> Pallet<T, I> {
 		let index = ProposalCount::<T, I>::get();
 
 		<ProposalCount<T, I>>::mutate(|i| *i += 1);
-		<ProposalOf<T, I>>::insert(proposal_hash, proposal);
+		<ProposalOf<T, I>>::insert(proposal_hash, &**proposal);
 		let votes = {
 			let end = frame_system::Pallet::<T>::block_number() + T::MotionDuration::get();
 			Votes { index, threshold, ayes: vec![], nays: vec![], end }

@@ -68,7 +68,7 @@ pub use extension::MetaTxMarker;
 
 use alloc::boxed::Box;
 use frame_support::{
-	dispatch::{DispatchInfo, GetDispatchInfo, PostDispatchInfo},
+	dispatch::{CachedCall, DispatchInfo, GetDispatchInfo, PostDispatchInfo},
 	pallet_prelude::*,
 };
 use frame_system::{pallet_prelude::*, RawOrigin as SystemOrigin};
@@ -85,7 +85,7 @@ use sp_runtime::{
 #[derive(Encode, Decode, PartialEq, Eq, TypeInfo, Clone, Debug, DecodeWithMemTracking)]
 pub struct MetaTx<Call, Extension> {
 	/// The target call to be executed on behalf of the signer.
-	call: Call,
+	call: CachedCall<Call>,
 	/// The extension version.
 	extension_version: ExtensionVersion,
 	/// The extension/s for the meta transaction.
@@ -95,7 +95,7 @@ pub struct MetaTx<Call, Extension> {
 impl<Call, Extension> MetaTx<Call, Extension> {
 	/// Create a new meta transaction.
 	pub fn new(call: Call, extension_version: ExtensionVersion, extension: Extension) -> Self {
-		Self { call, extension_version, extension }
+		Self { call: CachedCall::new(call), extension_version, extension }
 	}
 }
 
@@ -209,7 +209,7 @@ pub mod pallet {
 				.extension
 				.dispatch_transaction(
 					origin.into(),
-					meta_tx.call,
+					meta_tx.call.into_inner(),
 					&info,
 					meta_tx_size,
 					meta_tx.extension_version,

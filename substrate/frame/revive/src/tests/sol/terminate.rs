@@ -1641,7 +1641,10 @@ impl Redeploy {
 		let factory = builder::bare_instantiate(Code::Upload(self.factory_code.clone()))
 			.build_and_unwrap_contract();
 		let uploads = self.pvm_uploads(&[&self.child_code]);
-		assert_ok!(Utility::batch_all(RuntimeOrigin::signed(ALICE), uploads));
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			uploads.into_iter().map(Into::into).collect()
+		));
 		let child = match self.creation {
 			ChildCreation::Create2 => {
 				let data = RedeployFactory::deployChildCall {}.abi_encode();
@@ -1902,7 +1905,10 @@ fn child_redeployed_in_same_batch_does_not_share_storage(fixture_type: FixtureTy
 			salt: Some([0; 32]),
 		}));
 		calls.push(call(factory.addr, RedeployFactory::deployChildCall {}.abi_encode()));
-		assert_ok!(Utility::batch_all(RuntimeOrigin::signed(ALICE), calls));
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			calls.into_iter().map(Into::into).collect()
+		));
 
 		assert!(get_contract_checked(&factory.addr).is_some(), "factory deployed again");
 		assert_eq!(DeletionQueue::<Test>::iter().count(), 2, "both tries are queued");
@@ -1921,7 +1927,10 @@ fn child_recreated_after_same_tx_selfdestruct_does_not_share_storage(fixture_typ
 	with_pgas_funded_alice(|| {
 		let upload_factory_and_child = || {
 			let uploads = fixture.pvm_uploads(&[&fixture.factory_code, &fixture.child_code]);
-			assert_ok!(Utility::batch_all(RuntimeOrigin::signed(ALICE), uploads));
+			assert_ok!(Utility::batch_all(
+				RuntimeOrigin::signed(ALICE),
+				uploads.into_iter().map(Into::into).collect()
+			));
 		};
 		let deployer = builder::bare_instantiate(Code::Upload(deployer_code))
 			.build_and_unwrap_contract()
@@ -1963,7 +1972,10 @@ fn precompile_trie_id_does_not_depend_on_terminations(fixture_type: FixtureType)
 	let precompile = H160(WithInfo::<Test>::MATCHER.base_address());
 	with_pgas_funded_alice(|| {
 		let uploads = fixture.pvm_uploads(&[&fixture.factory_code, &fixture.child_code]);
-		assert_ok!(Utility::batch_all(RuntimeOrigin::signed(ALICE), uploads));
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			uploads.into_iter().map(Into::into).collect()
+		));
 		let deployer = builder::bare_instantiate(Code::Upload(deployer_code))
 			.build_and_unwrap_contract()
 			.addr;

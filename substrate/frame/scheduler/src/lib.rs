@@ -89,7 +89,7 @@ use alloc::{boxed::Box, vec::Vec};
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use core::{borrow::Borrow, cmp::Ordering, marker::PhantomData};
 use frame_support::{
-	dispatch::{DispatchResult, GetDispatchInfo, Parameter, RawOrigin},
+	dispatch::{CachedCall, DispatchResult, GetDispatchInfo, Parameter, RawOrigin},
 	ensure,
 	traits::{
 		schedule::{self, DispatchTime, MaybeHashed},
@@ -460,7 +460,7 @@ pub mod pallet {
 			when: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -469,7 +469,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -496,7 +496,7 @@ pub mod pallet {
 			when: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -506,7 +506,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -529,7 +529,7 @@ pub mod pallet {
 			after: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -538,7 +538,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -552,7 +552,7 @@ pub mod pallet {
 			after: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -562,7 +562,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}

@@ -62,9 +62,12 @@ fn fee_multiplier_increases_and_decreases_on_big_weight() {
 			CheckedExtrinsic {
 				format: sp_runtime::generic::ExtrinsicFormat::Signed(charlie(), tx_ext(0, 0)),
 				function: RuntimeCall::Sudo(pallet_sudo::Call::sudo {
-					call: Box::new(RuntimeCall::RootTesting(
-						pallet_root_testing::Call::fill_block { ratio: Perbill::from_percent(60) },
-					)),
+					call: Box::new(
+						RuntimeCall::RootTesting(pallet_root_testing::Call::fill_block {
+							ratio: Perbill::from_percent(60),
+						})
+						.into(),
+					),
 				}),
 			},
 		],

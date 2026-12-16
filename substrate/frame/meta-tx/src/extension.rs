@@ -34,7 +34,12 @@ impl<T> MetaTxMarker<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for MetaTxMarker<T> {
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for MetaTxMarker<T>
+where
+	Call: sp_runtime::traits::Dispatchable<
+		RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+	>,
+{
 	const IDENTIFIER: &'static str = "MetaTxMarker";
 	type Implicit = [u8; 8];
 	type Val = ();
@@ -42,8 +47,8 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for MetaTxMar
 	fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
 		Ok(*b"_meta_tx")
 	}
-	fn weight(&self, _: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		Weight::zero()
 	}
-	impl_tx_ext_default!(T::RuntimeCall; validate prepare);
+	impl_tx_ext_default!(Call; validate prepare);
 }

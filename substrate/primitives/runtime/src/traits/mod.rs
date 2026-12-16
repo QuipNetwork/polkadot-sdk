@@ -1593,6 +1593,8 @@ impl ExtensionPostDispatchWeightHandler<()> for () {
 /// A lazy call (module function and argument values) that can be executed via its `dispatch`
 /// method.
 pub trait Dispatchable {
+	/// Whether the call encodes the exact bytes it was decoded from.
+	const PRESERVES_ENCODED_BYTES: bool = false;
 	/// Every function call from your runtime has an origin, which specifies where the extrinsic was
 	/// generated from. In the case of a signed extrinsic (transaction), the origin contains an
 	/// identifier for the caller. The origin can be empty in the case of an inherent extrinsic.

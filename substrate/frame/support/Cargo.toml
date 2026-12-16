@@ -29,6 +29,7 @@ impl-trait-for-tuples = { workspace = true }
 k256 = { features = ["ecdsa"], workspace = true }
 log = { workspace = true }
 macro_magic = { workspace = true }
+once_cell = { features = ["alloc", "race"], workspace = true }
 paste = { workspace = true, default-features = true }
 scale-info = { features = ["derive"], workspace = true }
 serde = { features = ["alloc", "derive"], workspace = true }
@@ -50,6 +51,7 @@ sp-tracing = { workspace = true }
 sp-trie = { workspace = true }
 sp-weights = { workspace = true }
 tt-call = { workspace = true }
+typeid = { workspace = true }
 
 aquamarine = { workspace = true }
 
@@ -71,6 +73,7 @@ std = [
 	"frame-system/std",
 	"k256/std",
 	"log/std",
+	"once_cell/std",
 	"scale-info/std",
 	"serde/std",
 	"serde_json/std",

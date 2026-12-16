@@ -762,7 +762,10 @@ fn rejects_blocks_in_bundle_after_block_marked_as_last() {
 				&client,
 				Alice.into(),
 				SudoCall::sudo {
-					call: Box::new(SystemCall::set_code_without_checks { code }.into()),
+					call: Box::new(
+						SystemCall::<test_runtime::Runtime>::set_code_without_checks { code }
+							.into(),
+					),
 				},
 				Some(0),
 			)],

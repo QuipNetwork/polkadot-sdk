@@ -54,7 +54,7 @@ fn assert_powerless(user: RuntimeOrigin, user_is_member: bool) {
 	assert_noop!(Alliance::nominate_ally(user.clone(), 4), Error::<Test, ()>::NoVotingRights);
 
 	assert_noop!(
-		Alliance::propose(user.clone(), 5, Box::new(proposal), 1000),
+		Alliance::propose(user.clone(), 5, Box::new(proposal.into()), 1000),
 		Error::<Test, ()>::NoVotingRights
 	);
 }
@@ -176,7 +176,7 @@ fn propose_works() {
 			Alliance::propose(
 				RuntimeOrigin::signed(4),
 				3,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			),
 			Error::<Test, ()>::NoVotingRights
@@ -185,7 +185,7 @@ fn propose_works() {
 		assert_ok!(Alliance::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_eq!(*pallet_collective::Proposals::<Test, Instance1>::get(), vec![hash]);
@@ -213,7 +213,7 @@ fn vote_works() {
 		assert_ok!(Alliance::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Alliance::vote(RuntimeOrigin::signed(2), hash, 0, true));
@@ -248,7 +248,7 @@ fn close_works() {
 		assert_ok!(Alliance::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Alliance::vote(RuntimeOrigin::signed(1), hash, 0, true));

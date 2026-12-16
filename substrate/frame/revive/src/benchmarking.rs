@@ -1682,7 +1682,7 @@ mod benchmarks {
 		let caller = whitelisted_caller();
 		T::Currency::set_balance(&caller, caller_funding::<T>());
 		let origin = Origin::EthTransaction(caller);
-		let dispatchable = frame_system::Call::remark { remark: vec![] }.into();
+		let dispatchable = CachedCall::new(frame_system::Call::remark { remark: vec![] }.into());
 		#[extrinsic_call]
 		_(origin, Box::new(dispatchable), vec![42u8; c as usize]);
 		Ok(())
@@ -1818,7 +1818,7 @@ mod benchmarks {
 		let caller = whitelisted_caller();
 		T::Currency::set_balance(&caller, caller_funding::<T>());
 		let origin = RawOrigin::Signed(caller.clone());
-		let dispatchable = frame_system::Call::remark { remark: vec![] }.into();
+		let dispatchable = CachedCall::new(frame_system::Call::remark { remark: vec![] }.into());
 		#[extrinsic_call]
 		_(origin, Box::new(dispatchable));
 	}

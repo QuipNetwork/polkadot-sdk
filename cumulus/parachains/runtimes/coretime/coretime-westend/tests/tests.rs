@@ -409,7 +409,7 @@ fn only_proxies_allowed_to_spend_on_coretime_can_place_on_demand_orders() {
 					RuntimeOrigin::signed(bob.clone()),
 					alice.clone().into(),
 					Some(proxy_type),
-					Box::new(place_order),
+					Box::new(place_order.into()),
 				));
 				System::assert_last_event(
 					pallet_proxy::Event::ProxyExecuted { result: expected }.into(),

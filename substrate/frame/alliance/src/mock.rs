@@ -24,6 +24,7 @@ pub use sp_runtime::{
 	BuildStorage,
 };
 
+use frame_support::dispatch::CachedCall;
 pub use frame_support::{
 	assert_noop, assert_ok, derive_impl, ord_parameter_types, parameter_types,
 	traits::EitherOfDiverse, BoundedVec,
@@ -186,7 +187,7 @@ impl ProposalProvider<AccountId, H256, RuntimeCall> for AllianceProposalProvider
 	fn propose_proposal(
 		who: AccountId,
 		threshold: u32,
-		proposal: Box<RuntimeCall>,
+		proposal: Box<CachedCall<RuntimeCall>>,
 		length_bound: u32,
 	) -> Result<(u32, u32), DispatchError> {
 		AllianceMotion::do_propose_proposed(who, threshold, proposal, length_bound)

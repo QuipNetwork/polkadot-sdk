@@ -572,7 +572,7 @@ pub mod pallet {
 		pub fn control_inherited_account(
 			origin: OriginFor<T>,
 			recovered: AccountIdLookupOf<T>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			let maybe_inheritor = ensure_signed(origin)?;
 			let recovered = T::Lookup::lookup(recovered)?;
@@ -971,7 +971,7 @@ pub mod pallet {
 
 impl<T: Config> Pallet<T> {
 	/// The hash of `call`.
-	pub(crate) fn hash_call(call: &<T as Config>::RuntimeCall) -> HashOf<T> {
+	pub(crate) fn hash_call(call: &impl Encode) -> HashOf<T> {
 		call.using_encoded(T::Hashing::hash)
 	}
 

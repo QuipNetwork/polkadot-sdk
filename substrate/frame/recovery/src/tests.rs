@@ -63,7 +63,7 @@ fn basic_flow_works() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(BalancesCall::transfer_all { dest: FERDIE, keep_alive: false }.into())
+			Box::new(BalancesCall::<Test>::transfer_all { dest: FERDIE, keep_alive: false }.into())
 		));
 
 		// Alice will still have the friend group deposit
@@ -710,7 +710,11 @@ fn control_inherited_account_works() {
 		let call_hash = call.using_encoded(<T as frame_system::Config>::Hashing::hash);
 
 		// Outer call works:
-		assert_ok!(Recovery::control_inherited_account(signed(FERDIE), ALICE, Box::new(call)));
+		assert_ok!(Recovery::control_inherited_account(
+			signed(FERDIE),
+			ALICE,
+			Box::new(call.into())
+		));
 		// Inner call fails:
 		assert_last_event(Event::<T>::RecoveredAccountControlled {
 			recovered: ALICE,
@@ -731,7 +735,7 @@ fn control_inherited_account_not_inheritor_fails() {
 		let call: RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
 
 		assert_noop!(
-			Recovery::control_inherited_account(signed(CHARLIE), ALICE, Box::new(call)),
+			Recovery::control_inherited_account(signed(CHARLIE), ALICE, Box::new(call.into())),
 			Error::<T>::NotInheritor
 		);
 	});
@@ -744,7 +748,7 @@ fn control_inherited_account_no_inheritor_fails() {
 		let call: RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
 
 		assert_noop!(
-			Recovery::control_inherited_account(signed(BOB), ALICE, Box::new(call)),
+			Recovery::control_inherited_account(signed(BOB), ALICE, Box::new(call.into())),
 			Error::<T>::NoInheritor
 		);
 	});
@@ -1390,7 +1394,7 @@ fn inheritor_can_slash_higher_priority_attempts_and_remove_friend_groups() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(RecoveryCall::slash_attempt { friend_group_index: 0 }.into())
+			Box::new(RecoveryCall::<Test>::slash_attempt { friend_group_index: 0 }.into())
 		));
 
 		// BOB's security deposit must NOT have been slashed
@@ -1409,7 +1413,7 @@ fn inheritor_can_slash_higher_priority_attempts_and_remove_friend_groups() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(RecoveryCall::set_friend_groups { friend_groups: vec![] }.into())
+			Box::new(RecoveryCall::<Test>::set_friend_groups { friend_groups: vec![] }.into())
 		));
 
 		// Friend groups must still be intact
@@ -1455,11 +1459,11 @@ fn inheritor_cannot_bypass_filter_via_utility_batch() {
 		// FERDIE wraps the slash inside a utility::batch call to try to bypass the filter
 		let slash_call: RuntimeCall = RecoveryCall::slash_attempt { friend_group_index: 0 }.into();
 		let batch_call: RuntimeCall =
-			pallet_utility::Call::batch { calls: vec![slash_call] }.into();
+			pallet_utility::Call::batch { calls: vec![slash_call.into()] }.into();
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(batch_call),
+			Box::new(batch_call.into()),
 		));
 
 		// The batch dispatched as ALICE, but the inner slash should have still executed

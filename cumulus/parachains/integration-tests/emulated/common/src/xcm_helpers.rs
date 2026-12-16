@@ -22,7 +22,7 @@ use xcm::{prelude::*, DoubleEncoded};
 use xcm_emulator::Chain;
 
 use crate::impls::{bx, Encode};
-use frame_support::dispatch::{DispatchResultWithPostInfo, PostDispatchInfo};
+use frame_support::dispatch::{CachedCall, DispatchResultWithPostInfo, PostDispatchInfo};
 use sp_runtime::traits::{Dispatchable, Hash};
 use xcm::{VersionedLocation, VersionedXcm};
 
@@ -150,7 +150,7 @@ where
 	T::execute_with(|| {
 		let whitelist_call: T::RuntimeCall =
 			pallet_whitelist::Call::<T::Runtime>::dispatch_whitelisted_call_with_preimage {
-				call: Box::new(call.into()),
+				call: Box::new(CachedCall::new(call.into())),
 			}
 			.into();
 		whitelist_call.dispatch(origin)

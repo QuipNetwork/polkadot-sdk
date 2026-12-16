@@ -17,7 +17,7 @@ use crate::OriginCaller;
 use alloc::boxed::Box;
 use core::{cmp::Ordering, marker::PhantomData};
 use frame_support::{
-	dispatch::DispatchResultWithPostInfo,
+	dispatch::{CachedCall, DispatchResultWithPostInfo},
 	traits::{Currency, PrivilegeCmp},
 	weights::Weight,
 };
@@ -47,7 +47,7 @@ where
 	fn propose_proposal(
 		who: AccountIdOf<T>,
 		threshold: u32,
-		proposal: Box<ProposalOf<T, I>>,
+		proposal: Box<CachedCall<ProposalOf<T, I>>>,
 		length_bound: u32,
 	) -> Result<(u32, u32), DispatchError> {
 		pallet_collective::Pallet::<T, I>::do_propose_proposed(

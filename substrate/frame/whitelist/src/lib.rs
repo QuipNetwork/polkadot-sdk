@@ -296,7 +296,7 @@ pub mod pallet {
 		})]
 		pub fn dispatch_whitelisted_call_with_preimage(
 			origin: OriginFor<T>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			let call_hash = T::Hashing::hash_of(&call).into();
 			let call_len = call.encoded_size() as u32;
@@ -315,7 +315,7 @@ pub mod pallet {
 			// Relayer isn't charged; the privileged direct path still pays.
 			let pays_fee = if relayer.is_some() { Pays::No } else { Pays::Yes };
 
-			let call_actual_weight = Self::clean_and_dispatch(call_hash, *call);
+			let call_actual_weight = Self::clean_and_dispatch(call_hash, (*call).into_inner());
 			if let Some(who) = relayer {
 				Self::deposit_event(Event::<T>::DeferredDispatchExecuted { call_hash, who });
 			}
@@ -430,7 +430,7 @@ impl<T: Config> Pallet<T> {
 	/// [`pallet::authorize`] callback for [`Pallet::dispatch_whitelisted_call_with_preimage`].
 	fn authorize_dispatch_whitelisted_call_with_preimage(
 		_source: TransactionSource,
-		call: &Box<<T as Config>::RuntimeCall>,
+		call: &Box<CachedCall<<T as Config>::RuntimeCall>>,
 	) -> TransactionValidityWithRefund {
 		// Probe before hashing: non-opted-in runtimes reject without the wasted hash.
 		Self::ensure_authorized_origin()?;

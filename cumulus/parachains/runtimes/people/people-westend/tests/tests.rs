@@ -362,7 +362,7 @@ fn staking_operator_proxy_manages_session_keys_only() {
 	})));
 	assert!(!operator.filter(&RuntimeCall::Utility(pallet_utility::Call::as_derivative {
 		index: 0,
-		call: Box::new(remark()),
+		call: Box::new(remark().into()),
 	})));
 	assert!(!operator.filter(&RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
 		delegate: AccountId::from(ALICE).into(),

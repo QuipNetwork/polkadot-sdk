@@ -1276,7 +1276,9 @@ impl_runtime_apis! {
 
 				/// `Utility::batch`, so weighing a `Transact` recurses over every nested call.
 				fn batch_call(calls: Vec<RuntimeCall>) -> Option<RuntimeCall> {
-					Some(RuntimeCall::Utility(pallet_utility::Call::<Runtime>::batch { calls }))
+					Some(RuntimeCall::Utility(pallet_utility::Call::<Runtime>::batch {
+						calls: calls.into_iter().map(Into::into).collect(),
+					}))
 				}
 			}
 

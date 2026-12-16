@@ -360,16 +360,17 @@ fn deposit_reserve_asset_works_for_any_xcm_sender() {
 		construct_extrinsic(
 			&client,
 			polkadot_test_runtime::RuntimeCall::Sudo(pallet_sudo::Call::sudo {
-				call: Box::new(polkadot_test_runtime::RuntimeCall::System(
-					frame_system::Call::set_storage {
+				call: Box::new(
+					polkadot_test_runtime::RuntimeCall::System(frame_system::Call::set_storage {
 						items: vec![(
 							polkadot_runtime_parachains::paras::Heads::<
 								polkadot_test_runtime::Runtime,
 							>::hashed_key_for(2000u32),
 							vec![1, 2, 3],
 						)],
-					},
-				)),
+					})
+					.into(),
+				),
 			}),
 			sp_keyring::Sr25519Keyring::Alice,
 			0,

@@ -509,8 +509,8 @@ fn spending_local_in_batch_respects_max_total() {
 		// Respect the `max_total` for the given origin.
 		assert_ok!(RuntimeCall::from(UtilityCall::batch_all {
 			calls: vec![
-				RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 100 }),
-				RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 101 })
+				RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 100 }).into(),
+				RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 101 }).into()
 			]
 		})
 		.dispatch(RuntimeOrigin::signed(10)));
@@ -518,8 +518,10 @@ fn spending_local_in_batch_respects_max_total() {
 		assert_err_ignore_postinfo!(
 			RuntimeCall::from(UtilityCall::batch_all {
 				calls: vec![
-					RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 100 }),
+					RuntimeCall::from(TreasuryCall::spend_local { amount: 2, beneficiary: 100 })
+						.into(),
 					RuntimeCall::from(TreasuryCall::spend_local { amount: 4, beneficiary: 101 })
+						.into()
 				]
 			})
 			.dispatch(RuntimeOrigin::signed(10)),
@@ -539,13 +541,15 @@ fn spending_in_batch_respects_max_total() {
 					amount: 1,
 					beneficiary: Box::new(100),
 					valid_from: None,
-				}),
+				})
+				.into(),
 				RuntimeCall::from(TreasuryCall::spend {
 					asset_kind: Box::new(1),
 					amount: 1,
 					beneficiary: Box::new(101),
 					valid_from: None,
 				})
+				.into()
 			]
 		})
 		.dispatch(RuntimeOrigin::signed(10)));
@@ -558,13 +562,15 @@ fn spending_in_batch_respects_max_total() {
 						amount: 2,
 						beneficiary: Box::new(100),
 						valid_from: None,
-					}),
+					})
+					.into(),
 					RuntimeCall::from(TreasuryCall::spend {
 						asset_kind: Box::new(1),
 						amount: 2,
 						beneficiary: Box::new(101),
 						valid_from: None,
 					})
+					.into()
 				]
 			})
 			.dispatch(RuntimeOrigin::signed(10)),

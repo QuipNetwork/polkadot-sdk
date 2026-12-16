@@ -87,7 +87,7 @@ mod benchmarks {
 				Collective::<T, I>::propose(
 					SystemOrigin::Signed(caller.clone()).into(),
 					threshold,
-					Box::new(proposal.clone()),
+					Box::new(proposal.clone().into()),
 					MAX_BYTES,
 				)?;
 				let hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -155,7 +155,7 @@ mod benchmarks {
 			SystemCall::<T>::remark { remark: id_to_remark_data(1, b as usize) }.into();
 
 		#[extrinsic_call]
-		_(SystemOrigin::Signed(caller), Box::new(proposal.clone()), bytes_in_storage);
+		_(SystemOrigin::Signed(caller), Box::new(proposal.clone().into()), bytes_in_storage);
 
 		let proposal_hash = T::Hashing::hash_of(&proposal);
 		// Note that execution fails due to mis-matched origin
@@ -196,7 +196,7 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(caller),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			bytes_in_storage,
 		);
 
@@ -240,7 +240,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal),
+				Box::new(proposal.into()),
 				bytes_in_storage,
 			)?;
 		}
@@ -255,7 +255,7 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(caller.clone()),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			bytes_in_storage,
 		);
 
@@ -306,7 +306,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -392,7 +392,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -480,7 +480,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -575,7 +575,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -663,7 +663,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -739,7 +739,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -798,7 +798,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
@@ -862,7 +862,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
 			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);

@@ -73,7 +73,10 @@ mod benchmarks {
 		let call_hash = T::Hashing::hash_of(&call);
 
 		#[extrinsic_call]
-		dispatch_whitelisted_call_with_preimage(origin as T::RuntimeOrigin, Box::new(call));
+		dispatch_whitelisted_call_with_preimage(
+			origin as T::RuntimeOrigin,
+			Box::new(CachedCall::new(call)),
+		);
 
 		ensure!(DeferredDispatch::<T>::contains_key(call_hash), "dispatch not deferred");
 		Ok(())
@@ -155,7 +158,7 @@ mod benchmarks {
 			.expect("whitelisting call must be successful");
 
 		#[extrinsic_call]
-		_(frame_system::RawOrigin::Signed(caller), Box::new(call));
+		_(frame_system::RawOrigin::Signed(caller), Box::new(CachedCall::new(call)));
 
 		ensure!(!WhitelistedCall::<T>::contains_key(call_hash), "whitelist not removed");
 		ensure!(!DeferredDispatch::<T>::contains_key(call_hash), "deferred entry not removed");
@@ -236,7 +239,10 @@ mod benchmarks {
 			.expect("whitelisting call must be successful");
 
 		let call: <T as frame_system::Config>::RuntimeCall =
-			Call::<T>::dispatch_whitelisted_call_with_preimage { call: Box::new(call) }.into();
+			Call::<T>::dispatch_whitelisted_call_with_preimage {
+				call: Box::new(CachedCall::new(call)),
+			}
+			.into();
 
 		#[block]
 		{

@@ -236,8 +236,13 @@ where
 	Ok(all_weight)
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckWeight<T>
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckWeight<T>
 where
+	Call: Dispatchable<
+		RuntimeOrigin = T::RuntimeOrigin,
+		Info = DispatchInfo,
+		PostInfo = PostDispatchInfo,
+	>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
 	const IDENTIFIER: &'static str = "CheckWeight";
@@ -245,20 +250,20 @@ where
 	type Pre = ();
 	type Val = u32; // next block length
 
-	fn weight(&self, _: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		<T::ExtensionsWeightInfo as super::WeightInfo>::check_weight()
 	}
 
 	fn validate(
 		&self,
 		origin: T::RuntimeOrigin,
-		_call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
 		let (validity, next_len) = Self::do_validate(info, len)?;
 		Ok((validity, next_len, origin))
 	}
@@ -267,8 +272,8 @@ where
 		self,
 		val: Self::Val,
 		_origin: &T::RuntimeOrigin,
-		_call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		Self::do_prepare(info, len, val)
@@ -276,8 +281,8 @@ where
 
 	fn post_dispatch_details(
 		_pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		_len: usize,
 		_result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
@@ -285,16 +290,16 @@ where
 	}
 
 	fn bare_validate(
-		_call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> frame_support::pallet_prelude::TransactionValidity {
 		Ok(Self::do_validate(info, len)?.0)
 	}
 
 	fn bare_validate_and_prepare(
-		_call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<(), TransactionValidityError> {
 		let (_, next_len) = Self::do_validate(info, len)?;
@@ -302,8 +307,8 @@ where
 	}
 
 	fn bare_post_dispatch(
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &mut PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &mut PostDispatchInfoOf<Call>,
 		_len: usize,
 		_result: &DispatchResult,
 	) -> Result<(), TransactionValidityError> {
@@ -693,13 +698,9 @@ mod tests {
 				info.total_weight() + Weight::from_parts(256, 0)
 			);
 
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
-				pre,
-				&info,
-				&post_info,
-				len,
-				&Ok(())
-			));
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::post_dispatch_details(pre, &info, &post_info, len, &Ok(())));
 			assert_eq!(
 				BlockWeight::<Test>::get().total(),
 				post_info.actual_weight.unwrap() + Weight::from_parts(256, 0)
@@ -734,13 +735,9 @@ mod tests {
 					block_weights().get(DispatchClass::Normal).base_extrinsic,
 			);
 
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
-				pre,
-				&info,
-				&post_info,
-				len,
-				&Ok(())
-			));
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::post_dispatch_details(pre, &info, &post_info, len, &Ok(())));
 			assert_eq!(
 				BlockWeight::<Test>::get().total(),
 				info.total_weight() +
@@ -789,13 +786,9 @@ mod tests {
 			crate::ExtrinsicWeightReclaimed::<Test>::put(accurate_refund);
 
 			// Do the post dispatch
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
-				pre,
-				&info,
-				&post_info,
-				len,
-				&Ok(())
-			));
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::post_dispatch_details(pre, &info, &post_info, len, &Ok(())));
 
 			// Ensure the accurate refund is used
 			assert_eq!(crate::ExtrinsicWeightReclaimed::<Test>::get(), accurate_refund);
@@ -847,13 +840,9 @@ mod tests {
 			crate::ExtrinsicWeightReclaimed::<Test>::put(inaccurate_refund);
 
 			// Do the post dispatch
-			assert_ok!(CheckWeight::<Test>::post_dispatch_details(
-				pre,
-				&info,
-				&post_info,
-				len,
-				&Ok(())
-			));
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::post_dispatch_details(pre, &info, &post_info, len, &Ok(())));
 
 			// Ensure the accurate refund from benchmark is used
 			assert_eq!(

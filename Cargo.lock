@@ -6108,6 +6108,7 @@ dependencies = [
  "cumulus-test-client",
  "cumulus-test-relay-sproof-builder",
  "cumulus-test-runtime",
+ "frame-support",
  "frame-system",
  "frame-system-rpc-runtime-api",
  "futures",
@@ -8148,6 +8149,7 @@ dependencies = [
  "k256",
  "log",
  "macro_magic",
+ "once_cell",
  "parity-scale-codec",
  "paste",
  "pretty_assertions",
@@ -8173,6 +8175,7 @@ dependencies = [
  "sp-trie 29.0.0",
  "sp-weights 27.0.0",
  "tt-call",
+ "typeid",
 ]
 
 [[package]]

@@ -985,7 +985,7 @@ num-integer = { version = "0.1.46", default-features = false }
 num-rational = { version = "0.4.1" }
 num-traits = { version = "0.2.17", default-features = false }
 num_cpus = { version = "1.13.1" }
-once_cell = { version = "1.21.3" }
+once_cell = { version = "1.21.3", default-features = false }
 orchestra = { version = "0.4.0", default-features = false }
 p256 = { version = "0.13.2", default-features = false }
 pallet-accumulate-and-forward = { path = "substrate/frame/accumulate-and-forward", default-features = false }
@@ -1509,6 +1509,7 @@ tt-call = { version = "1.0.8" }
 tuplex = { version = "0.1", default-features = false }
 twox-hash = { version = "1.6.3", default-features = false }
 txtesttool = { version = "0.7.0", package = "substrate-txtesttool" }
+typeid = { version = "1.0.3" }
 unsigned-varint = { version = "0.7.2" }
 url = { version = "2.5.4" }
 verifiable = { version = "0.1", default-features = false }

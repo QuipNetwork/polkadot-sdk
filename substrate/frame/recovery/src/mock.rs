@@ -234,7 +234,7 @@ pub fn can_control_account(
 	recovered: AccountIdLookupOf<Test>,
 ) -> bool {
 	let call: RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
-	Recovery::control_inherited_account(signed(inheritor), recovered, Box::new(call)).is_ok()
+	Recovery::control_inherited_account(signed(inheritor), recovered, Box::new(call.into())).is_ok()
 }
 
 pub fn root_without_events() -> Vec<u8> {

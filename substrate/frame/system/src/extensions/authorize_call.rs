@@ -16,6 +16,7 @@
 // limitations under the License.
 
 use crate::Config;
+use core::borrow::Borrow;
 use frame_support::{
 	dispatch::DispatchInfo,
 	pallet_prelude::{
@@ -59,9 +60,10 @@ impl<T> AuthorizeCall<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for AuthorizeCall<T>
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for AuthorizeCall<T>
 where
-	T::RuntimeCall: Dispatchable<Info = DispatchInfo>,
+	Call: Dispatchable<RuntimeOrigin = T::RuntimeOrigin, Info = DispatchInfo>
+		+ Borrow<T::RuntimeCall>,
 {
 	const IDENTIFIER: &'static str = "AuthorizeCall";
 	type Implicit = ();
@@ -71,13 +73,14 @@ where
 	fn validate(
 		&self,
 		origin: T::RuntimeOrigin,
-		call: &T::RuntimeCall,
+		call: &Call,
 		_info: &DispatchInfo,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Implication,
 		source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
+		let call: &T::RuntimeCall = call.borrow();
 		if !origin.is_transaction_authorized() {
 			if let Some(authorize) = call.authorize(source) {
 				let (validity, unspent) = authorize?;
@@ -98,7 +101,7 @@ where
 		self,
 		val: Self::Val,
 		_origin: &T::RuntimeOrigin,
-		_call: &T::RuntimeCall,
+		_call: &Call,
 		_info: &DispatchInfo,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
@@ -108,14 +111,15 @@ where
 	fn post_dispatch_details(
 		pre: Self::Pre,
 		_info: &DispatchInfo,
-		_post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		_post_info: &PostDispatchInfoOf<Call>,
 		_len: usize,
 		_result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
 		Ok(pre)
 	}
 
-	fn weight(&self, call: &T::RuntimeCall) -> Weight {
+	fn weight(&self, call: &Call) -> Weight {
+		let call: &T::RuntimeCall = call.borrow();
 		call.weight_of_authorize()
 	}
 }

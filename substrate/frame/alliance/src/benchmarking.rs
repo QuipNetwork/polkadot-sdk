@@ -128,7 +128,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal),
+				Box::new(CachedCall::new(proposal)),
 				bytes_in_storage,
 			)?;
 		}
@@ -140,7 +140,7 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(proposer.clone()),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(CachedCall::new(proposal.clone())),
 			bytes_in_storage,
 		);
 
@@ -175,7 +175,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				b,
 			)?;
 			last_hash = proposal_hash::<T, I>(&proposal, threshold);
@@ -241,7 +241,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
 			last_hash = proposal_hash::<T, I>(&proposal, threshold);
@@ -312,7 +312,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
 			last_hash = proposal_hash::<T, I>(&proposal, threshold);
@@ -389,7 +389,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
 			last_hash = proposal_hash::<T, I>(&proposal, threshold);
@@ -456,7 +456,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
 			last_hash = proposal_hash::<T, I>(&proposal, threshold);

@@ -1828,7 +1828,7 @@ mod session_keys {
 				RuntimeOrigin::signed(proxy),
 				stash,
 				None, // no force_proxy_type
-				Box::new(set_keys_call),
+				Box::new(set_keys_call.into()),
 			));
 
 			// WHEN: Proxy calls purge_keys on behalf of stash
@@ -1841,7 +1841,7 @@ mod session_keys {
 				RuntimeOrigin::signed(proxy),
 				stash,
 				None,
-				Box::new(purge_keys_call),
+				Box::new(purge_keys_call.into()),
 			));
 		});
 	}

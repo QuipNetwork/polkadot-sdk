@@ -229,7 +229,7 @@ fn tx_extension_sets_fraction_of_core_mode() {
 			assert_ok!(TxExtension::validate_and_prepare(
 				TxExtension::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -267,7 +267,7 @@ fn tx_extension_large_tx_enables_full_core_usage() {
 			assert_ok!(TxExtension::validate_and_prepare(
 				TxExtension::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -281,7 +281,13 @@ fn tx_extension_large_tx_enables_full_core_usage() {
 			let mut post_info =
 				PostDispatchInfo { actual_weight: None, pays_fee: Default::default() };
 
-			assert_ok!(TxExtension::post_dispatch((), &info, &mut post_info, 0, &Ok(())));
+			assert_ok!(<TxExtension as TransactionExtension<RuntimeCall>>::post_dispatch(
+				(),
+				&info,
+				&mut post_info,
+				0,
+				&Ok(())
+			));
 
 			assert_eq!(
 				crate::BlockWeightMode::<Runtime>::get(),
@@ -317,7 +323,7 @@ fn tx_extension_only_allows_large_operational_tx_to_enable_full_core_usage() {
 				TxExtensionOnlyOperational::validate_and_prepare(
 					TxExtensionOnlyOperational::new(Default::default()),
 					SystemOrigin::Signed(0).into(),
-					&CALL,
+					CALL,
 					&info,
 					100,
 					0,
@@ -337,7 +343,7 @@ fn tx_extension_only_allows_large_operational_tx_to_enable_full_core_usage() {
 			assert_ok!(TxExtensionOnlyOperational::validate_and_prepare(
 				TxExtensionOnlyOperational::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -351,7 +357,13 @@ fn tx_extension_only_allows_large_operational_tx_to_enable_full_core_usage() {
 			let mut post_info =
 				PostDispatchInfo { actual_weight: None, pays_fee: Default::default() };
 
-			assert_ok!(TxExtension::post_dispatch((), &info, &mut post_info, 0, &Ok(())));
+			assert_ok!(<TxExtension as TransactionExtension<RuntimeCall>>::post_dispatch(
+				(),
+				&info,
+				&mut post_info,
+				0,
+				&Ok(())
+			));
 
 			assert_eq!(
 				crate::BlockWeightMode::<Runtime>::get(),
@@ -387,7 +399,7 @@ fn tx_extension_large_tx_with_refund_goes_back_to_fractional() {
 			assert_ok!(TxExtension::validate_and_prepare(
 				TxExtension::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -403,7 +415,13 @@ fn tx_extension_large_tx_with_refund_goes_back_to_fractional() {
 				pays_fee: Default::default(),
 			};
 
-			assert_ok!(TxExtension::post_dispatch((), &info, &mut post_info, 0, &Ok(())));
+			assert_ok!(<TxExtension as TransactionExtension<RuntimeCall>>::post_dispatch(
+				(),
+				&info,
+				&mut post_info,
+				0,
+				&Ok(())
+			));
 
 			assert_matches!(
 				crate::BlockWeightMode::<Runtime>::get(),
@@ -438,7 +456,7 @@ fn tx_extension_large_tx_is_rejected_on_non_first_block() {
 				TxExtension::validate_and_prepare(
 					TxExtension::new(Default::default()),
 					SystemOrigin::Signed(0).into(),
-					&CALL,
+					CALL,
 					&info,
 					100,
 					0,
@@ -476,7 +494,7 @@ fn tx_extension_post_dispatch_to_full_core_because_of_manual_weight() {
 			assert_ok!(TxExtension::validate_and_prepare(
 				TxExtension::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -494,7 +512,13 @@ fn tx_extension_post_dispatch_to_full_core_because_of_manual_weight() {
 
 			let mut post_info =
 				PostDispatchInfo { actual_weight: None, pays_fee: Default::default() };
-			assert_ok!(TxExtension::post_dispatch((), &info, &mut post_info, 0, &Ok(())));
+			assert_ok!(<TxExtension as TransactionExtension<RuntimeCall>>::post_dispatch(
+				(),
+				&info,
+				&mut post_info,
+				0,
+				&Ok(())
+			));
 
 			// Should transition to FullCore due to exceeding limit
 			assert_matches!(
@@ -529,7 +553,7 @@ fn tx_extension_large_tx_after_limit_is_rejected() {
 				TxExtension::validate_and_prepare(
 					TxExtension::new(Default::default()),
 					SystemOrigin::Signed(0).into(),
-					&CALL,
+					CALL,
 					&info,
 					100,
 					0,
@@ -568,7 +592,7 @@ fn tx_extension_large_weight_before_first_tx() {
 				let res = TxExtension::validate_and_prepare(
 					TxExtension::new(Default::default()),
 					SystemOrigin::Signed(0).into(),
-					&CALL,
+					CALL,
 					&info,
 					100,
 					0,
@@ -1104,7 +1128,7 @@ fn post_dispatch_is_taking_block_weight_into_account() {
 			assert_ok!(TxExtension::validate_and_prepare(
 				TxExtension::new(Default::default()),
 				SystemOrigin::Signed(0).into(),
-				&CALL,
+				CALL,
 				&info,
 				100,
 				0,
@@ -1121,7 +1145,13 @@ fn post_dispatch_is_taking_block_weight_into_account() {
 				pays_fee: Default::default(),
 			};
 
-			assert_ok!(TxExtension::post_dispatch((), &info, &mut post_info, 0, &Ok(())));
+			assert_ok!(<TxExtension as TransactionExtension<RuntimeCall>>::post_dispatch(
+				(),
+				&info,
+				&mut post_info,
+				0,
+				&Ok(())
+			));
 
 			assert!(has_use_full_core_digest());
 		});

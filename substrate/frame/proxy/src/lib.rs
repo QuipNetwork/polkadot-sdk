@@ -247,7 +247,7 @@ pub mod pallet {
 			origin: OriginFor<T>,
 			real: AccountIdLookupOf<T>,
 			force_proxy_type: Option<T::ProxyType>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			let who = ensure_signed(origin)?;
 			let real = T::Lookup::lookup(real)?;
@@ -547,7 +547,7 @@ pub mod pallet {
 			delegate: AccountIdLookupOf<T>,
 			real: AccountIdLookupOf<T>,
 			force_proxy_type: Option<T::ProxyType>,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResultWithPostInfo {
 			ensure_signed(origin)?;
 			let delegate = T::Lookup::lookup(delegate)?;
@@ -991,14 +991,14 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// The encoded length of `call` and its hash.
-	pub(crate) fn hash_call(call: &<T as Config>::RuntimeCall) -> (u32, CallHashOf<T>) {
+	pub(crate) fn hash_call(call: &impl Encode) -> (u32, CallHashOf<T>) {
 		call.using_encoded(|encoded| (encoded.len() as u32, T::CallHasher::hash(encoded)))
 	}
 
 	fn do_proxy(
 		def: ProxyDefinition<T::AccountId, T::ProxyType, BlockNumberFor<T>>,
 		real: T::AccountId,
-		call: <T as Config>::RuntimeCall,
+		call: CachedCall<<T as Config>::RuntimeCall>,
 	) -> DispatchResultWithPostInfo {
 		use frame::traits::{InstanceFilter as _, OriginTrait as _};
 		// This is a freshly authenticated new account, the origin restrictions doesn't apply.

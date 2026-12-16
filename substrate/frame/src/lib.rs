@@ -186,7 +186,7 @@ pub mod prelude {
 
 	/// Dispatch types from `frame-support`, other fundamental traits.
 	#[doc(no_inline)]
-	pub use frame_support::dispatch::{GetDispatchInfo, PostDispatchInfo};
+	pub use frame_support::dispatch::{CachedCall, GetDispatchInfo, PostDispatchInfo};
 	pub use frame_support::{
 		defensive, defensive_assert,
 		traits::{

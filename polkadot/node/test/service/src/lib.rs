@@ -343,7 +343,7 @@ impl PolkadotTestNode {
 		caller: Sr25519Keyring,
 		nonce: u32,
 	) -> Result<(), RpcTransactionError> {
-		let sudo = SudoCall::sudo { call: Box::new(call.into()) };
+		let sudo = SudoCall::sudo { call: Box::new(call.into().into()) };
 
 		let extrinsic = construct_extrinsic(&self.client, sudo, caller, nonce);
 		self.rpc_handlers.send_transaction(extrinsic.into()).await.map(drop)

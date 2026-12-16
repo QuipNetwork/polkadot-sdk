@@ -20,6 +20,7 @@ use super::{
 	from_grandpa_chain::make_complex_bridged_grandpa_header_proof, prepare_inbound_xcm,
 	XcmAsPlainPayload,
 };
+use frame_support::dispatch::CachedCall;
 
 use bp_messages::{
 	source_chain::FromBridgedChainMessagesDeliveryProof,
@@ -97,7 +98,10 @@ where
 		dispatch_weight: Weight::from_parts(1000000000, 0),
 	};
 	pallet_utility::Call::<Runtime>::batch_all {
-		calls: vec![submit_grandpa.into(), submit_para_head.into(), submit_message.into()],
+		calls: vec![submit_grandpa.into(), submit_para_head.into(), submit_message.into()]
+			.into_iter()
+			.map(CachedCall::new)
+			.collect(),
 	}
 }
 
@@ -150,7 +154,10 @@ where
 			submit_grandpa.into(),
 			submit_para_head.into(),
 			submit_message_delivery_proof.into(),
-		],
+		]
+		.into_iter()
+		.map(CachedCall::new)
+		.collect(),
 	}
 }
 

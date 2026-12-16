@@ -112,9 +112,14 @@ impl<T, S: core::fmt::Debug> core::fmt::Debug for StorageWeightReclaim<T, S> {
 	}
 }
 
-impl<T: Config + Send + Sync, S: TransactionExtension<T::RuntimeCall>>
-	TransactionExtension<T::RuntimeCall> for StorageWeightReclaim<T, S>
+impl<Call, T: Config + Send + Sync, S: TransactionExtension<Call>> TransactionExtension<Call>
+	for StorageWeightReclaim<T, S>
 where
+	Call: Dispatchable<
+		RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+		Info = DispatchInfo,
+		PostInfo = PostDispatchInfo,
+	>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
 	const IDENTIFIER: &'static str = "StorageWeightReclaim<Use `metadata()`!>";
@@ -141,15 +146,15 @@ where
 		inner
 	}
 
-	fn weight(&self, call: &T::RuntimeCall) -> Weight {
+	fn weight(&self, call: &Call) -> Weight {
 		T::WeightInfo::storage_weight_reclaim().saturating_add(self.0.weight(call))
 	}
 
 	fn validate(
 		&self,
 		origin: T::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		self_implicit: Self::Implicit,
 		inherited_implication: &impl Implication,
@@ -166,8 +171,8 @@ where
 		self,
 		val: Self::Val,
 		origin: &T::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		let (proof_size, inner_val) = val;
@@ -176,8 +181,8 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
@@ -277,24 +282,24 @@ where
 	}
 
 	fn bare_validate(
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> frame_support::pallet_prelude::TransactionValidity {
 		S::bare_validate(call, info, len)
 	}
 
 	fn bare_validate_and_prepare(
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<(), TransactionValidityError> {
 		S::bare_validate_and_prepare(call, info, len)
 	}
 
 	fn bare_post_dispatch(
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &mut PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &mut PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<(), TransactionValidityError> {

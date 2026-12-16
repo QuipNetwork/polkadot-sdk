@@ -1844,7 +1844,7 @@ fn call_token_after_logs(
 		});
 		assert_ok!(pallet_revive::Pallet::<Test>::eth_substrate_call(
 			pallet_revive::Origin::<Test>::EthTransaction(owner).into(),
-			Box::new(call),
+			Box::new(call.into()),
 			vec![],
 		));
 

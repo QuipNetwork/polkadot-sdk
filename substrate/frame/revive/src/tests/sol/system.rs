@@ -226,11 +226,11 @@ fn zero_address_cannot_send_transactions(fixture_type: FixtureType) {
 		);
 		assert_err!(Contracts::map_account(signed.clone()), DispatchError::BadOrigin);
 		assert_err!(
-			Contracts::dispatch_as_fallback_account(signed, remark.clone()),
+			Contracts::dispatch_as_fallback_account(signed, Box::new((*remark.clone()).into())),
 			DispatchError::BadOrigin,
 		);
 		assert_err!(
-			Contracts::eth_substrate_call(eth_signed, remark, vec![]),
+			Contracts::eth_substrate_call(eth_signed, Box::new((*remark).into()), vec![]),
 			DispatchError::BadOrigin,
 		);
 

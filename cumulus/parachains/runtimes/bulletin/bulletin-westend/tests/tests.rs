@@ -783,7 +783,9 @@ fn authorize_account_fee_path_follows_feeless_flag() {
 			});
 			assert_ok_ok(construct_and_apply_extrinsic(
 				Some(alice.pair()),
-				RuntimeCall::Sudo(pallet_sudo::Call::<Runtime>::sudo { call: Box::new(add) }),
+				RuntimeCall::Sudo(pallet_sudo::Call::<Runtime>::sudo {
+					call: Box::new(add.into()),
+				}),
 			));
 			construct_and_apply_extrinsic(Some(authorizer.pair()), call.clone())
 		})
@@ -966,21 +968,25 @@ fn transaction_storage_weight_sanity() {
 fn wrap_call_utility_variants(call: RuntimeCall) -> Vec<(RuntimeCall, &'static str)> {
 	vec![
 		(
-			RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call.clone()] }),
+			RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call.clone().into()] }),
 			"utility::batch",
 		),
 		(
-			RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: vec![call.clone()] }),
+			RuntimeCall::Utility(pallet_utility::Call::batch_all {
+				calls: vec![call.clone().into()],
+			}),
 			"utility::batch_all",
 		),
 		(
-			RuntimeCall::Utility(pallet_utility::Call::force_batch { calls: vec![call.clone()] }),
+			RuntimeCall::Utility(pallet_utility::Call::force_batch {
+				calls: vec![call.clone().into()],
+			}),
 			"utility::force_batch",
 		),
 		(
 			RuntimeCall::Utility(pallet_utility::Call::as_derivative {
 				index: 0,
-				call: Box::new(call),
+				call: Box::new(call.into()),
 			}),
 			"utility::as_derivative",
 		),
@@ -1026,7 +1032,7 @@ fn wrapped_store_requires_authorization() {
 				Some(account.pair()),
 				RuntimeCall::Sudo(pallet_sudo::Call::sudo_as {
 					who: sp_runtime::MultiAddress::Id(account.to_account_id()),
-					call: Box::new(store_call),
+					call: Box::new(store_call.into()),
 				}),
 			);
 			assert!(sudo_as_result.is_ok(), "sudo_as should pass validation");
@@ -1074,7 +1080,7 @@ fn wrapped_store_with_cid_config_requires_authorization() {
 				Some(account.pair()),
 				RuntimeCall::Sudo(pallet_sudo::Call::sudo_as {
 					who: sp_runtime::MultiAddress::Id(account.to_account_id()),
-					call: Box::new(store_call),
+					call: Box::new(store_call.into()),
 				}),
 			);
 			assert!(sudo_as_result.is_ok(), "sudo_as should pass validation");
@@ -1172,8 +1178,9 @@ fn batch_store_with_mixed_preimage_and_account_auth_rejected() {
 			let store_b =
 				RuntimeCall::TransactionStorage(TxStorageCall::<Runtime>::store { data: data_b });
 
-			let batch =
-				RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![store_a, store_b] });
+			let batch = RuntimeCall::Utility(pallet_utility::Call::batch {
+				calls: vec![store_a.into(), store_b.into()],
+			});
 
 			// Batch containing store calls is rejected.
 			assert_eq!(
@@ -1388,7 +1395,7 @@ fn renew_must_be_direct_extrinsic() {
 			Some(account.pair()),
 			RuntimeCall::Sudo(pallet_sudo::Call::sudo_as {
 				who: sp_runtime::MultiAddress::Id(who),
-				call: Box::new(renew_call),
+				call: Box::new(renew_call.into()),
 			}),
 		);
 		assert!(sudo_as_result.is_ok(), "sudo_as should pass validation");
@@ -1426,7 +1433,7 @@ fn wrapped_authorize_account_requires_authorizer_origin() {
 			// Via batch: batch itself is valid, but the inner authorize_account must
 			// fail at dispatch (origin is not Authorizer). Verify via storage state.
 			let batch_call =
-				RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] });
+				RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call.into()] });
 			let _ = construct_and_apply_extrinsic(Some(attacker.pair()), batch_call);
 			assert_eq!(
 				TransactionStorage::account_authorization_extent(who),
@@ -1469,8 +1476,9 @@ fn wrapped_authorize_account_succeeds() {
 				transactions: 10,
 				bytes: 10 * 1024,
 			});
-		let batch_call =
-			RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: vec![authorize_call] });
+		let batch_call = RuntimeCall::Utility(pallet_utility::Call::batch_all {
+			calls: vec![authorize_call.into()],
+		});
 
 		assert_ok_ok(construct_and_apply_extrinsic(Some(account.pair()), batch_call));
 
@@ -1530,13 +1538,13 @@ fn mixed_batch_store_and_authorize_rejected() {
 			// Mixing store + authorize_account in a batch is rejected at validation.
 			for batch_variant in [
 				RuntimeCall::Utility(pallet_utility::Call::batch {
-					calls: vec![store_call.clone(), authorize_call.clone()],
+					calls: vec![store_call.clone().into(), authorize_call.clone().into()],
 				}),
 				RuntimeCall::Utility(pallet_utility::Call::batch_all {
-					calls: vec![store_call.clone(), authorize_call.clone()],
+					calls: vec![store_call.clone().into(), authorize_call.clone().into()],
 				}),
 				RuntimeCall::Utility(pallet_utility::Call::force_batch {
-					calls: vec![store_call.clone(), authorize_call.clone()],
+					calls: vec![store_call.clone().into(), authorize_call.clone().into()],
 				}),
 			] {
 				assert_err!(
@@ -1586,7 +1594,7 @@ fn mixed_batch_store_and_non_storage_call_rejected() {
 				RuntimeCall::System(frame_system::Call::remark { remark: vec![1, 2, 3] });
 
 			let batch_call = RuntimeCall::Utility(pallet_utility::Call::batch {
-				calls: vec![store_call, remark_call],
+				calls: vec![store_call.into(), remark_call.into()],
 			});
 
 			assert_err!(
@@ -1635,7 +1643,8 @@ fn max_recursion_depth_is_enforced() {
 					data: data.clone(),
 				});
 			for _ in 0..=pallet_bulletin_transaction_storage::MAX_WRAPPER_DEPTH {
-				call = RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] });
+				call =
+					RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call.into()] });
 			}
 
 			// Should fail with Call — store inside wrapper is rejected (the depth limit
@@ -1669,7 +1678,8 @@ fn sudo_store_works_for_sudo_key_holder() {
 			RuntimeCall::TransactionStorage(TxStorageCall::<Runtime>::store { data: data.clone() });
 
 		// sudo(store) should work — Root origin is accepted by ensure_authorized.
-		let sudo_call = RuntimeCall::Sudo(pallet_sudo::Call::sudo { call: Box::new(store_call) });
+		let sudo_call =
+			RuntimeCall::Sudo(pallet_sudo::Call::sudo { call: Box::new(store_call.into()) });
 		assert_ok_ok(construct_and_apply_extrinsic(Some(sudo_account.pair()), sudo_call));
 
 		// No account authorization was needed or consumed.
@@ -1786,8 +1796,9 @@ fn xcm_transact_wrapped_store_is_blocked() {
 			let store_call = RuntimeCall::TransactionStorage(TxStorageCall::<Runtime>::store {
 				data: data.clone(),
 			});
-			let batch_call =
-				RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![store_call] });
+			let batch_call = RuntimeCall::Utility(pallet_utility::Call::batch {
+				calls: vec![store_call.into()],
+			});
 
 			let message: Xcm<RuntimeCall> = Xcm::builder_unsafe()
 				.unpaid_execution(Unlimited, None)
@@ -1994,7 +2005,7 @@ fn sudo_round_trips_authorizer_membership() {
 		Balances::mint_into(&bob.to_account_id(), 1_000_000_000_000).unwrap();
 
 		let sudo = |inner: RuntimeCall| -> RuntimeCall {
-			RuntimeCall::Sudo(pallet_sudo::Call::<Runtime>::sudo { call: Box::new(inner) })
+			RuntimeCall::Sudo(pallet_sudo::Call::<Runtime>::sudo { call: Box::new(inner.into()) })
 		};
 		let authorize =
 			RuntimeCall::TransactionStorage(TxStorageCall::<Runtime>::authorize_account {

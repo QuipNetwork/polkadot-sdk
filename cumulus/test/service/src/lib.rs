@@ -993,7 +993,7 @@ impl TestNode {
 
 	/// Register a parachain at this relay chain.
 	pub async fn schedule_upgrade(&self, validation: Vec<u8>) -> Result<(), RpcTransactionError> {
-		let call = frame_system::Call::set_code { code: validation };
+		let call = frame_system::Call::<runtime::Runtime>::set_code { code: validation };
 
 		self.send_extrinsic(
 			runtime::SudoCall::sudo_unchecked_weight {

@@ -18,7 +18,7 @@
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use futures::{future, StreamExt};
-use kitchensink_runtime::{constants::currency::*, BalancesCall, SudoCall};
+use kitchensink_runtime::{constants::currency::*, BalancesCall, Runtime, SudoCall};
 use node_cli::service::{create_extrinsic, fetch_nonce, FullClient, TransactionPool};
 use node_primitives::AccountId;
 use polkadot_sdk::{
@@ -139,7 +139,7 @@ fn create_account_extrinsics(
 					Sr25519Keyring::Alice.pair(),
 					SudoCall::sudo {
 						call: Box::new(
-							BalancesCall::force_set_balance {
+							BalancesCall::<Runtime>::force_set_balance {
 								who: AccountId::from(a.public()).into(),
 								new_free: 0,
 							}
@@ -154,7 +154,7 @@ fn create_account_extrinsics(
 					Sr25519Keyring::Alice.pair(),
 					SudoCall::sudo {
 						call: Box::new(
-							BalancesCall::force_set_balance {
+							BalancesCall::<Runtime>::force_set_balance {
 								who: AccountId::from(a.public()).into(),
 								new_free: 1_000_000 * DOLLARS,
 							}

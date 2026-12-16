@@ -84,7 +84,22 @@ pub mod example {
 		pub fn big_variant(_origin: OriginFor<T>, _arg: [u8; 400]) -> DispatchResult {
 			Ok(())
 		}
+
+		/// Does nothing, and counts in [`super::WeighCount`] how many times it is weighed.
+		#[pallet::call_index(4)]
+		#[pallet::weight({
+			super::WeighCount::set(super::WeighCount::get() + 1);
+			Weight::from_parts(10, 0)
+		})]
+		pub fn counted(_origin: OriginFor<T>) -> DispatchResult {
+			Ok(())
+		}
 	}
+}
+
+parameter_types! {
+	/// How many times `example::counted` has been weighed.
+	pub static WeighCount: u32 = 0;
 }
 
 mod mock_democracy {
@@ -277,13 +292,17 @@ fn as_derivative_works() {
 		let sub_1_0 = derivative_account_id(1, 0);
 		assert_ok!(Balances::transfer_allow_death(RuntimeOrigin::signed(1), sub_1_0, 5));
 		assert_err_ignore_postinfo!(
-			Utility::as_derivative(RuntimeOrigin::signed(1), 1, Box::new(call_transfer(6, 3)),),
+			Utility::as_derivative(
+				RuntimeOrigin::signed(1),
+				1,
+				Box::new(call_transfer(6, 3).into()),
+			),
 			TokenError::FundsUnavailable,
 		);
 		assert_ok!(Utility::as_derivative(
 			RuntimeOrigin::signed(1),
 			0,
-			Box::new(call_transfer(2, 3)),
+			Box::new(call_transfer(2, 3).into()),
 		));
 		assert_eq!(Balances::free_balance(sub_1_0), 2);
 		assert_eq!(Balances::free_balance(2), 13);
@@ -301,7 +320,7 @@ fn as_derivative_handles_weight_refund() {
 		let inner_call = call_foobar(false, start_weight, None);
 		let call = RuntimeCall::Utility(UtilityCall::as_derivative {
 			index: 0,
-			call: Box::new(inner_call),
+			call: Box::new(inner_call.into()),
 		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
@@ -312,7 +331,7 @@ fn as_derivative_handles_weight_refund() {
 		let inner_call = call_foobar(false, start_weight, Some(end_weight));
 		let call = RuntimeCall::Utility(UtilityCall::as_derivative {
 			index: 0,
-			call: Box::new(inner_call),
+			call: Box::new(inner_call.into()),
 		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
@@ -324,7 +343,7 @@ fn as_derivative_handles_weight_refund() {
 		let inner_call = call_foobar(true, start_weight, None);
 		let call = RuntimeCall::Utility(UtilityCall::as_derivative {
 			index: 0,
-			call: Box::new(inner_call),
+			call: Box::new(inner_call.into()),
 		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
@@ -344,7 +363,7 @@ fn as_derivative_handles_weight_refund() {
 		let inner_call = call_foobar(true, start_weight, Some(end_weight));
 		let call = RuntimeCall::Utility(UtilityCall::as_derivative {
 			index: 0,
-			call: Box::new(inner_call),
+			call: Box::new(inner_call.into()),
 		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
@@ -369,10 +388,13 @@ fn as_derivative_filters() {
 			Utility::as_derivative(
 				RuntimeOrigin::signed(1),
 				1,
-				Box::new(RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
-					dest: 2,
-					value: 1
-				})),
+				Box::new(
+					RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+						dest: 2,
+						value: 1
+					})
+					.into()
+				),
 			),
 			DispatchError::from(frame_system::Error::<Test>::CallFiltered),
 		);
@@ -396,13 +418,15 @@ fn batch_with_root_works() {
 					source: 1,
 					dest: 2,
 					value: 5
-				}),
+				})
+				.into(),
 				RuntimeCall::Balances(BalancesCall::force_transfer {
 					source: 1,
 					dest: 2,
 					value: 5
-				}),
-				call, // Check filters are correctly bypassed
+				})
+				.into(),
+				call.into(), // Check filters are correctly bypassed
 			]
 		));
 		assert_eq!(Balances::free_balance(1), 0);
@@ -418,7 +442,7 @@ fn batch_with_signed_works() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::batch(
 			RuntimeOrigin::signed(1),
-			vec![call_transfer(2, 5), call_transfer(2, 5)]
+			vec![call_transfer(2, 5).into(), call_transfer(2, 5).into()]
 		),);
 		assert_eq!(Balances::free_balance(1), 0);
 		assert_eq!(Balances::free_balance(2), 20);
@@ -433,7 +457,8 @@ fn batch_with_signed_filters() {
 			vec![RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
 				dest: 2,
 				value: 1
-			})]
+			})
+			.into()]
 		),);
 		System::assert_last_event(
 			utility::Event::BatchInterrupted {
@@ -452,7 +477,11 @@ fn batch_early_exit_works() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::batch(
 			RuntimeOrigin::signed(1),
-			vec![call_transfer(2, 5), call_transfer(2, 10), call_transfer(2, 5),]
+			vec![
+				call_transfer(2, 5).into(),
+				call_transfer(2, 10).into(),
+				call_transfer(2, 5).into(),
+			]
 		),);
 		assert_eq!(Balances::free_balance(1), 5);
 		assert_eq!(Balances::free_balance(2), 15);
@@ -470,7 +499,7 @@ fn batch_weight_calculation_doesnt_overflow() {
 
 		// 3 * 50% saturates to 100%
 		let batch_call = RuntimeCall::Utility(crate::Call::batch {
-			calls: vec![big_call.clone(), big_call.clone(), big_call.clone()],
+			calls: vec![big_call.clone().into(), big_call.clone().into(), big_call.clone().into()],
 		});
 
 		assert_eq!(batch_call.get_dispatch_info().call_weight, Weight::MAX);
@@ -511,7 +540,9 @@ fn batch_handles_weight_refund() {
 		// Full weight when ok
 		let inner_call = call_foobar(false, start_weight, None);
 		let batch_calls = vec![inner_call; batch_len as usize];
-		let call = RuntimeCall::Utility(UtilityCall::batch { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -520,7 +551,9 @@ fn batch_handles_weight_refund() {
 		// Refund weight when ok
 		let inner_call = call_foobar(false, start_weight, Some(end_weight));
 		let batch_calls = vec![inner_call; batch_len as usize];
-		let call = RuntimeCall::Utility(UtilityCall::batch { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -531,7 +564,9 @@ fn batch_handles_weight_refund() {
 		let good_call = call_foobar(false, start_weight, None);
 		let bad_call = call_foobar(true, start_weight, None);
 		let batch_calls = vec![good_call, bad_call];
-		let call = RuntimeCall::Utility(UtilityCall::batch { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -546,7 +581,9 @@ fn batch_handles_weight_refund() {
 		let bad_call = call_foobar(true, start_weight, Some(end_weight));
 		let batch_calls = vec![good_call, bad_call];
 		let batch_len = batch_calls.len() as u64;
-		let call = RuntimeCall::Utility(UtilityCall::batch { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -559,7 +596,9 @@ fn batch_handles_weight_refund() {
 		let good_call = call_foobar(false, start_weight, Some(end_weight));
 		let bad_call = call_foobar(true, start_weight, Some(end_weight));
 		let batch_calls = vec![good_call, bad_call.clone(), bad_call];
-		let call = RuntimeCall::Utility(UtilityCall::batch { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -581,7 +620,7 @@ fn batch_all_works() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::batch_all(
 			RuntimeOrigin::signed(1),
-			vec![call_transfer(2, 5), call_transfer(2, 5)]
+			vec![call_transfer(2, 5).into(), call_transfer(2, 5).into()]
 		),);
 		assert_eq!(Balances::free_balance(1), 0);
 		assert_eq!(Balances::free_balance(2), 20);
@@ -597,7 +636,11 @@ fn batch_all_revert() {
 		assert_eq!(Balances::free_balance(1), 10);
 		assert_eq!(Balances::free_balance(2), 10);
 		let batch_all_calls = RuntimeCall::Utility(crate::Call::<Test>::batch_all {
-			calls: vec![call_transfer(2, 5), call_transfer(2, 10), call_transfer(2, 5)],
+			calls: vec![
+				call_transfer(2, 5).into(),
+				call_transfer(2, 10).into(),
+				call_transfer(2, 5).into(),
+			],
 		});
 		assert_noop!(
 			batch_all_calls.dispatch(RuntimeOrigin::signed(1)),
@@ -627,7 +670,9 @@ fn batch_all_handles_weight_refund() {
 		// Full weight when ok
 		let inner_call = call_foobar(false, start_weight, None);
 		let batch_calls = vec![inner_call; batch_len as usize];
-		let call = RuntimeCall::Utility(UtilityCall::batch_all { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch_all {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -636,7 +681,9 @@ fn batch_all_handles_weight_refund() {
 		// Refund weight when ok
 		let inner_call = call_foobar(false, start_weight, Some(end_weight));
 		let batch_calls = vec![inner_call; batch_len as usize];
-		let call = RuntimeCall::Utility(UtilityCall::batch_all { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch_all {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_ok!(result);
@@ -647,7 +694,9 @@ fn batch_all_handles_weight_refund() {
 		let good_call = call_foobar(false, start_weight, None);
 		let bad_call = call_foobar(true, start_weight, None);
 		let batch_calls = vec![good_call, bad_call];
-		let call = RuntimeCall::Utility(UtilityCall::batch_all { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch_all {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_err_ignore_postinfo!(result, "The cake is a lie.");
@@ -659,7 +708,9 @@ fn batch_all_handles_weight_refund() {
 		let bad_call = call_foobar(true, start_weight, Some(end_weight));
 		let batch_calls = vec![good_call, bad_call];
 		let batch_len = batch_calls.len() as u64;
-		let call = RuntimeCall::Utility(UtilityCall::batch_all { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch_all {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_err_ignore_postinfo!(result, "The cake is a lie.");
@@ -669,7 +720,9 @@ fn batch_all_handles_weight_refund() {
 		let good_call = call_foobar(false, start_weight, Some(end_weight));
 		let bad_call = call_foobar(true, start_weight, Some(end_weight));
 		let batch_calls = vec![good_call, bad_call.clone(), bad_call];
-		let call = RuntimeCall::Utility(UtilityCall::batch_all { calls: batch_calls });
+		let call = RuntimeCall::Utility(UtilityCall::batch_all {
+			calls: batch_calls.into_iter().map(Into::into).collect(),
+		});
 		let info = call.get_dispatch_info();
 		let result = call.dispatch(RuntimeOrigin::signed(1));
 		assert_err_ignore_postinfo!(result, "The cake is a lie.");
@@ -685,7 +738,11 @@ fn batch_all_handles_weight_refund() {
 fn batch_all_does_not_nest() {
 	new_test_ext().execute_with(|| {
 		let batch_all = RuntimeCall::Utility(UtilityCall::batch_all {
-			calls: vec![call_transfer(2, 1), call_transfer(2, 1), call_transfer(2, 1)],
+			calls: vec![
+				call_transfer(2, 1).into(),
+				call_transfer(2, 1).into(),
+				call_transfer(2, 1).into(),
+			],
 		});
 
 		let info = batch_all.get_dispatch_info();
@@ -694,7 +751,7 @@ fn batch_all_does_not_nest() {
 		assert_eq!(Balances::free_balance(2), 10);
 		// A nested batch_all call will not pass the filter, and fail with `BadOrigin`.
 		assert_noop!(
-			Utility::batch_all(RuntimeOrigin::signed(1), vec![batch_all.clone()]),
+			Utility::batch_all(RuntimeOrigin::signed(1), vec![batch_all.clone().into()]),
 			DispatchErrorWithPostInfo {
 				post_info: PostDispatchInfo {
 					actual_weight: Some(
@@ -709,10 +766,11 @@ fn batch_all_does_not_nest() {
 		// And for those who want to get a little fancy, we check that the filter persists across
 		// other kinds of dispatch wrapping functions... in this case
 		// `batch_all(batch(batch_all(..)))`
-		let batch_nested = RuntimeCall::Utility(UtilityCall::batch { calls: vec![batch_all] });
+		let batch_nested =
+			RuntimeCall::Utility(UtilityCall::batch { calls: vec![batch_all.into()] });
 		// Batch will end with `Ok`, but does not actually execute as we can see from the event
 		// and balances.
-		assert_ok!(Utility::batch_all(RuntimeOrigin::signed(1), vec![batch_nested]));
+		assert_ok!(Utility::batch_all(RuntimeOrigin::signed(1), vec![batch_nested.into()]));
 		System::assert_has_event(
 			utility::Event::BatchInterrupted {
 				index: 0,
@@ -730,11 +788,17 @@ fn batch_limit() {
 	new_test_ext().execute_with(|| {
 		let calls = vec![RuntimeCall::System(SystemCall::remark { remark: vec![] }); 40_000];
 		assert_noop!(
-			Utility::batch(RuntimeOrigin::signed(1), calls.clone()),
+			Utility::batch(
+				RuntimeOrigin::signed(1),
+				calls.clone().into_iter().map(Into::into).collect()
+			),
 			Error::<Test>::TooManyCalls
 		);
 		assert_noop!(
-			Utility::batch_all(RuntimeOrigin::signed(1), calls),
+			Utility::batch_all(
+				RuntimeOrigin::signed(1),
+				calls.into_iter().map(Into::into).collect()
+			),
 			Error::<Test>::TooManyCalls
 		);
 	});
@@ -748,10 +812,10 @@ fn force_batch_works() {
 		assert_ok!(Utility::force_batch(
 			RuntimeOrigin::signed(1),
 			vec![
-				call_transfer(2, 5),
-				call_foobar(true, Weight::from_parts(75, 0), None),
-				call_transfer(2, 10),
-				call_transfer(2, 5),
+				call_transfer(2, 5).into(),
+				call_foobar(true, Weight::from_parts(75, 0), None).into(),
+				call_transfer(2, 10).into(),
+				call_transfer(2, 5).into(),
 			]
 		));
 		System::assert_last_event(utility::Event::BatchCompletedWithErrors.into());
@@ -763,11 +827,14 @@ fn force_batch_works() {
 
 		assert_ok!(Utility::force_batch(
 			RuntimeOrigin::signed(2),
-			vec![call_transfer(1, 5), call_transfer(1, 5),]
+			vec![call_transfer(1, 5).into(), call_transfer(1, 5).into(),]
 		));
 		System::assert_last_event(utility::Event::BatchCompleted.into());
 
-		assert_ok!(Utility::force_batch(RuntimeOrigin::signed(1), vec![call_transfer(2, 50),]),);
+		assert_ok!(Utility::force_batch(
+			RuntimeOrigin::signed(1),
+			vec![call_transfer(2, 50).into(),]
+		),);
 		System::assert_last_event(utility::Event::BatchCompletedWithErrors.into());
 	});
 }
@@ -787,7 +854,7 @@ fn batch_doesnt_work_with_inherents() {
 		// fails because inherents expect the origin to be none.
 		assert_ok!(Utility::batch(
 			RuntimeOrigin::signed(1),
-			vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 }),]
+			vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 }).into(),]
 		));
 		System::assert_last_event(
 			utility::Event::BatchInterrupted {
@@ -805,7 +872,7 @@ fn force_batch_doesnt_work_with_inherents() {
 		// fails because inherents expect the origin to be none.
 		assert_ok!(Utility::force_batch(
 			RuntimeOrigin::root(),
-			vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 }),]
+			vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 }).into(),]
 		));
 		System::assert_last_event(utility::Event::BatchCompletedWithErrors.into());
 	})
@@ -815,7 +882,7 @@ fn force_batch_doesnt_work_with_inherents() {
 fn batch_all_doesnt_work_with_inherents() {
 	new_test_ext().execute_with(|| {
 		let batch_all = RuntimeCall::Utility(UtilityCall::batch_all {
-			calls: vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 })],
+			calls: vec![RuntimeCall::Timestamp(TimestampCall::set { now: 42 }).into()],
 		});
 		let info = batch_all.get_dispatch_info();
 
@@ -837,7 +904,9 @@ fn batch_all_doesnt_work_with_inherents() {
 fn batch_works_with_council_origin() {
 	new_test_ext().execute_with(|| {
 		let proposal = RuntimeCall::Utility(UtilityCall::batch {
-			calls: vec![RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {})],
+			calls: vec![
+				RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {}).into()
+			],
 		});
 		let proposal_len: u32 = proposal.using_encoded(|p| p.len() as u32);
 		let proposal_weight = proposal.get_dispatch_info().call_weight;
@@ -846,7 +915,7 @@ fn batch_works_with_council_origin() {
 		assert_ok!(Council::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 
@@ -874,7 +943,9 @@ fn batch_works_with_council_origin() {
 fn force_batch_works_with_council_origin() {
 	new_test_ext().execute_with(|| {
 		let proposal = RuntimeCall::Utility(UtilityCall::force_batch {
-			calls: vec![RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {})],
+			calls: vec![
+				RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {}).into()
+			],
 		});
 		let proposal_len: u32 = proposal.using_encoded(|p| p.len() as u32);
 		let proposal_weight = proposal.get_dispatch_info().call_weight;
@@ -883,7 +954,7 @@ fn force_batch_works_with_council_origin() {
 		assert_ok!(Council::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 
@@ -912,7 +983,7 @@ fn batch_all_works_with_council_origin() {
 	new_test_ext().execute_with(|| {
 		assert_ok!(Utility::batch_all(
 			RuntimeOrigin::from(pallet_collective::RawOrigin::Members(3, 3)),
-			vec![RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {})]
+			vec![RuntimeCall::Democracy(mock_democracy::Call::external_propose_majority {}).into()]
 		));
 	})
 }
@@ -936,7 +1007,7 @@ fn with_weight_works() {
 		);
 
 		let with_weight_call = Call::<Test>::with_weight {
-			call: upgrade_code_call,
+			call: Box::new((*upgrade_code_call).into()),
 			weight: Weight::from_parts(123, 456),
 		};
 		// Weight after is set by Root.
@@ -957,7 +1028,7 @@ fn dispatch_as_works() {
 		assert_ok!(Utility::dispatch_as(
 			RuntimeOrigin::root(),
 			Box::new(OriginCaller::system(frame_system::RawOrigin::Signed(666))),
-			Box::new(call_transfer(777, 100))
+			Box::new(call_transfer(777, 100).into())
 		));
 		assert_eq!(Balances::free_balance(666), 0);
 		assert_eq!(Balances::free_balance(777), 100);
@@ -966,7 +1037,7 @@ fn dispatch_as_works() {
 		assert_ok!(Utility::dispatch_as(
 			RuntimeOrigin::root(),
 			Box::new(OriginCaller::system(frame_system::RawOrigin::Signed(777))),
-			Box::new(RuntimeCall::Timestamp(TimestampCall::set { now: 0 }))
+			Box::new(RuntimeCall::Timestamp(TimestampCall::set { now: 0 }).into())
 		));
 		assert_eq!(
 			utility_events(),
@@ -987,9 +1058,15 @@ fn if_else_with_root_works() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::if_else(
 			RuntimeOrigin::root(),
-			RuntimeCall::Balances(BalancesCall::force_transfer { source: 1, dest: 2, value: 11 })
-				.into(),
-			call.into(),
+			Box::new(
+				RuntimeCall::Balances(BalancesCall::force_transfer {
+					source: 1,
+					dest: 2,
+					value: 11
+				})
+				.into()
+			),
+			Box::new(call.into()),
 		));
 		assert_eq!(Balances::free_balance(1), 10);
 		assert_eq!(Balances::free_balance(2), 10);
@@ -1010,8 +1087,8 @@ fn if_else_with_signed_works() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::if_else(
 			RuntimeOrigin::signed(1),
-			call_transfer(2, 11).into(),
-			call_transfer(2, 5).into()
+			Box::new(call_transfer(2, 11).into()),
+			Box::new(call_transfer(2, 5).into())
 		));
 		assert_eq!(Balances::free_balance(1), 5);
 		assert_eq!(Balances::free_balance(2), 15);
@@ -1032,8 +1109,8 @@ fn if_else_successful_main_call() {
 		assert_eq!(Balances::free_balance(2), 10);
 		assert_ok!(Utility::if_else(
 			RuntimeOrigin::signed(1),
-			call_transfer(2, 9).into(),
-			call_transfer(2, 1).into()
+			Box::new(call_transfer(2, 9).into()),
+			Box::new(call_transfer(2, 1).into())
 		));
 		assert_eq!(Balances::free_balance(1), 1);
 		assert_eq!(Balances::free_balance(2), 19);
@@ -1051,7 +1128,7 @@ fn dispatch_as_fallible_works() {
 		assert_ok!(Utility::dispatch_as_fallible(
 			RuntimeOrigin::root(),
 			Box::new(OriginCaller::system(frame_system::RawOrigin::Signed(666))),
-			Box::new(call_transfer(777, 100))
+			Box::new(call_transfer(777, 100).into())
 		));
 		assert_eq!(Balances::free_balance(666), 0);
 		assert_eq!(Balances::free_balance(777), 100);
@@ -1060,7 +1137,7 @@ fn dispatch_as_fallible_works() {
 			Utility::dispatch_as_fallible(
 				RuntimeOrigin::root(),
 				Box::new(OriginCaller::system(frame_system::RawOrigin::Signed(777))),
-				Box::new(RuntimeCall::Timestamp(TimestampCall::set { now: 0 }))
+				Box::new(RuntimeCall::Timestamp(TimestampCall::set { now: 0 }).into())
 			),
 			DispatchError::BadOrigin,
 		);
@@ -1075,8 +1152,8 @@ fn if_else_failing_fallback_call() {
 		assert_err_ignore_postinfo!(
 			Utility::if_else(
 				RuntimeOrigin::signed(1),
-				call_transfer(2, 11).into(),
-				call_transfer(2, 11).into()
+				Box::new(call_transfer(2, 11).into()),
+				Box::new(call_transfer(2, 11).into())
 			),
 			TokenError::FundsUnavailable
 		);
@@ -1091,18 +1168,19 @@ fn if_else_with_nested_if_else_works() {
 		assert_eq!(Balances::free_balance(1), 10);
 		assert_eq!(Balances::free_balance(2), 10);
 
-		let main_call = call_transfer(2, 11).into();
-		let fallback_call = call_transfer(2, 5).into();
+		let main_call = Box::new(call_transfer(2, 11).into());
+		let fallback_call = Box::new(call_transfer(2, 5).into());
 
-		let nested_if_else_call =
+		let nested_if_else_call = Box::new(
 			RuntimeCall::Utility(UtilityCall::if_else { main: main_call, fallback: fallback_call })
-				.into();
+				.into(),
+		);
 
 		// Nested `if_else` call.
 		assert_ok!(Utility::if_else(
 			RuntimeOrigin::signed(1),
 			nested_if_else_call,
-			call_transfer(2, 7).into()
+			Box::new(call_transfer(2, 7).into())
 		));
 
 		// inner if_else fallback is executed.
@@ -1111,5 +1189,50 @@ fn if_else_with_nested_if_else_works() {
 
 		// Ensure the correct event was triggered for the main call(nested if_else).
 		System::assert_last_event(utility::Event::IfElseMainSuccess.into());
+	});
+}
+
+fn counted_call() -> RuntimeCall {
+	RuntimeCall::Example(ExampleCall::counted {})
+}
+
+#[test]
+fn nested_calls_are_weighed_once_at_any_depth() {
+	new_test_ext().execute_with(|| {
+		let remark = || RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		// `batch_all` cannot be nested in itself, so it only goes around the others.
+		let batch_all = |call: RuntimeCall| {
+			RuntimeCall::Utility(UtilityCall::batch_all { calls: vec![call.into()] })
+		};
+		let wrappers: [&dyn Fn(RuntimeCall) -> RuntimeCall; 4] = [
+			&|call| RuntimeCall::Utility(UtilityCall::batch { calls: vec![call.into()] }),
+			&|call| RuntimeCall::Utility(UtilityCall::force_batch { calls: vec![call.into()] }),
+			&|call| {
+				RuntimeCall::Utility(UtilityCall::as_derivative {
+					index: 0,
+					call: Box::new(call.into()),
+				})
+			},
+			&|call| {
+				RuntimeCall::Utility(UtilityCall::if_else {
+					main: Box::new(call.into()),
+					fallback: Box::new(remark().into()),
+				})
+			},
+		];
+
+		for wrap in wrappers {
+			for depth in [1, 10, 40] {
+				let call = batch_all((0..depth).fold(counted_call(), |inner, _| wrap(inner)));
+				WeighCount::set(0);
+				// The call is weighed before it is dispatched, as for an extrinsic.
+				let info = call.get_dispatch_info();
+				let result = call.dispatch(RuntimeOrigin::signed(1));
+				assert_ok!(result);
+				assert_eq!(WeighCount::get(), 1, "depth {depth}");
+				// Every level reports the weight it used, so the declared weight is an upper bound.
+				assert!(extract_actual_weight(&result, &info).all_lte(info.call_weight));
+			}
+		}
 	});
 }

@@ -101,7 +101,12 @@ mod benchmarks {
 			frame_system::Call::<T>::remark { remark: vec![] }.into();
 
 		#[extrinsic_call]
-		_(RawOrigin::Signed(caller), real_lookup, Some(T::ProxyType::default()), Box::new(call));
+		_(
+			RawOrigin::Signed(caller),
+			real_lookup,
+			Some(T::ProxyType::default()),
+			Box::new(CachedCall::new(call)),
+		);
 
 		assert_last_event::<T>(Event::ProxyExecuted { result: Ok(()) }.into());
 
@@ -154,7 +159,7 @@ mod benchmarks {
 			delegate_lookup,
 			real_lookup,
 			Some(T::ProxyType::default()),
-			Box::new(call),
+			Box::new(CachedCall::new(call)),
 		);
 
 		assert_last_event::<T>(Event::ProxyExecuted { result: Ok(()) }.into());

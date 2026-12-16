@@ -301,7 +301,7 @@ fn proposal_weight_limit_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 
@@ -311,7 +311,7 @@ fn proposal_weight_limit_works() {
 			Collective::propose(
 				RuntimeOrigin::signed(1),
 				2,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			),
 			Error::<Test, Instance1>::WrongProposalWeight
@@ -331,11 +331,16 @@ fn duplicate_proposal_with_same_threshold_is_rejected() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_noop!(
-			Collective::propose(RuntimeOrigin::signed(2), 3, Box::new(proposal), proposal_len),
+			Collective::propose(
+				RuntimeOrigin::signed(2),
+				3,
+				Box::new(proposal.into()),
+				proposal_len
+			),
 			Error::<Test, Instance1>::DuplicateProposal
 		);
 	});
@@ -353,7 +358,7 @@ fn same_call_with_different_threshold_is_a_distinct_proposal() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(2),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		let hash_3 = Collective::proposal_hash(&proposal, 3);
@@ -361,7 +366,7 @@ fn same_call_with_different_threshold_is_a_distinct_proposal() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		let hash_2 = Collective::proposal_hash(&proposal, 2);
@@ -397,7 +402,7 @@ fn close_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -477,7 +482,7 @@ fn proposal_weight_limit_works_on_approve() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -518,7 +523,7 @@ fn proposal_weight_limit_ignored_on_disapprove() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		// No votes, this proposal wont pass
@@ -550,7 +555,7 @@ fn close_with_prime_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -625,7 +630,7 @@ fn close_with_voting_prime_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -707,7 +712,7 @@ fn close_with_no_prime_but_majority_works() {
 		assert_ok!(CollectiveMajority::propose(
 			RuntimeOrigin::signed(5),
 			5,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_eq!(Balances::balance(&5), ed);
@@ -808,7 +813,7 @@ fn removal_of_old_voters_votes_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -829,7 +834,7 @@ fn removal_of_old_voters_votes_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(2),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(2), hash, 1, true));
@@ -856,7 +861,7 @@ fn removal_of_old_voters_votes_works_with_set_members() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -882,7 +887,7 @@ fn removal_of_old_voters_votes_works_with_set_members() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(2),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(2), hash, 1, true));
@@ -914,7 +919,7 @@ fn propose_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_eq!(*Proposals::<Test, Instance1>::get(), vec![hash]);
@@ -958,7 +963,7 @@ fn limit_active_proposals() {
 			assert_ok!(Collective::propose(
 				RuntimeOrigin::signed(1),
 				3,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			));
 		}
@@ -968,7 +973,7 @@ fn limit_active_proposals() {
 			Collective::propose(
 				RuntimeOrigin::signed(1),
 				3,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			),
 			Error::<Test, Instance1>::TooManyProposals
@@ -988,7 +993,7 @@ fn correct_validate_and_get_proposal() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			length
 		));
 
@@ -1031,7 +1036,7 @@ fn motions_ignoring_non_collective_proposals_works() {
 			Collective::propose(
 				RuntimeOrigin::signed(42),
 				3,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			),
 			Error::<Test, Instance1>::NotMember
@@ -1048,7 +1053,7 @@ fn motions_ignoring_non_collective_votes_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_noop!(
@@ -1068,7 +1073,7 @@ fn motions_ignoring_bad_index_collective_vote_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_noop!(
@@ -1088,7 +1093,7 @@ fn motions_vote_after_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		// Initially there a no votes when the motion is proposed.
@@ -1164,7 +1169,7 @@ fn motions_all_first_vote_free_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len,
 		));
 		assert_eq!(
@@ -1222,7 +1227,7 @@ fn motions_reproposing_disapproved_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(2), hash, 0, false));
@@ -1238,7 +1243,7 @@ fn motions_reproposing_disapproved_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_eq!(*Proposals::<Test, Instance1>::get(), vec![hash]);
@@ -1260,7 +1265,7 @@ fn motions_approval_with_enough_votes_and_lower_voting_threshold_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -1321,7 +1326,7 @@ fn motions_approval_with_enough_votes_and_lower_voting_threshold_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 1, true));
@@ -1399,7 +1404,7 @@ fn motions_disapproval_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -1465,7 +1470,7 @@ fn motions_approval_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_ok!(Collective::vote(RuntimeOrigin::signed(1), hash, 0, true));
@@ -1533,7 +1538,7 @@ fn motion_with_no_votes_closes_with_disapproval() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		assert_eq!(
@@ -1603,7 +1608,7 @@ fn close_disapprove_does_not_care_about_weight_or_len() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		// First we make the proposal succeed
@@ -1635,7 +1640,7 @@ fn disapprove_proposal_works() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			2,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			proposal_len
 		));
 		// Proposal would normally succeed
@@ -1766,7 +1771,7 @@ fn kill_proposal_with_deposit() {
 			assert_ok!(Collective::propose(
 				RuntimeOrigin::signed(1),
 				3,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				proposal_len
 			));
 			assert_eq!(
@@ -1968,7 +1973,7 @@ fn migration_v5_rekeys_active_proposals() {
 			assert_ok!(Collective::propose(
 				RuntimeOrigin::signed(1),
 				*threshold,
-				Box::new(call.clone()),
+				Box::new(call.clone().into()),
 				len
 			));
 		}
@@ -2036,7 +2041,12 @@ fn migration_v5_leaves_inconsistent_entries_in_place() {
 	ExtBuilder::default().build_and_execute(|| {
 		let call = make_proposal(1);
 		let len = call.using_encoded(|p| p.len() as u32);
-		assert_ok!(Collective::propose(RuntimeOrigin::signed(1), 3, Box::new(call.clone()), len));
+		assert_ok!(Collective::propose(
+			RuntimeOrigin::signed(1),
+			3,
+			Box::new(call.clone().into()),
+			len
+		));
 		let old_hashes = downgrade_proposals_to_v4();
 		// Corrupt the entry: a hash in `Proposals` with no votes cannot be re-keyed.
 		Voting::<Test, Instance1>::remove(old_hashes[0]);
@@ -2060,7 +2070,7 @@ fn migration_v5_try_runtime_hooks_pass() {
 			assert_ok!(Collective::propose(
 				RuntimeOrigin::signed(1),
 				*threshold,
-				Box::new(call.clone()),
+				Box::new(call.clone().into()),
 				len
 			));
 		}
@@ -2082,7 +2092,7 @@ fn migration_v5_skips_entry_without_call_and_rekeys_the_rest() {
 			assert_ok!(Collective::propose(
 				RuntimeOrigin::signed(1),
 				3,
-				Box::new(call.clone()),
+				Box::new(call.clone().into()),
 				len
 			));
 		}
@@ -2112,13 +2122,13 @@ fn propose_execute_rejects_identity_of_live_motion() {
 		let proposal = make_proposal(42);
 		let len = proposal.using_encoded(|p| p.len() as u32);
 		// A `ProposalProvider` such as pallet-alliance can store a motion with threshold < 2.
-		assert_ok!(Collective::do_propose_proposed(1, 1, Box::new(proposal.clone()), len));
+		assert_ok!(Collective::do_propose_proposed(1, 1, Box::new(proposal.clone().into()), len));
 		assert!(ProposalOf::<Test, Instance1>::contains_key(Collective::proposal_hash(
 			&proposal, 1
 		)));
 		// Executing the same (call, threshold) directly must not reuse the live motion's hash.
 		assert_noop!(
-			Collective::propose(RuntimeOrigin::signed(1), 1, Box::new(proposal), len),
+			Collective::propose(RuntimeOrigin::signed(1), 1, Box::new(proposal.into()), len),
 			Error::<Test, Instance1>::DuplicateProposal
 		);
 	});
@@ -2133,7 +2143,12 @@ fn migration_v5_post_upgrade_catches_a_lost_deposit() {
 		for i in 1..=3 {
 			let call = make_proposal(i);
 			let len = call.using_encoded(|p| p.len() as u32);
-			assert_ok!(Collective::propose(RuntimeOrigin::signed(1), 3, Box::new(call), len));
+			assert_ok!(Collective::propose(
+				RuntimeOrigin::signed(1),
+				3,
+				Box::new(call.into()),
+				len
+			));
 		}
 		downgrade_proposals_to_v4();
 		let state = migrations::v5::MigrateToV5::<Test, Instance1>::pre_upgrade().unwrap();
@@ -2153,14 +2168,14 @@ fn propose_execute_is_not_blocked_by_a_motion_with_another_threshold() {
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(1),
 			3,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			len
 		));
 		// Executing it directly is a different identity, so a pending motion cannot block it.
 		assert_ok!(Collective::propose(
 			RuntimeOrigin::signed(2),
 			1,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			len
 		));
 		System::assert_last_event(RuntimeEvent::Collective(CollectiveEvent::Executed {
@@ -2169,7 +2184,11 @@ fn propose_execute_is_not_blocked_by_a_motion_with_another_threshold() {
 		}));
 		assert_eq!(Proposals::<Test, Instance1>::get().len(), 1);
 		// `execute` keeps identifying the call by its own hash.
-		assert_ok!(Collective::execute(RuntimeOrigin::signed(1), Box::new(proposal.clone()), len));
+		assert_ok!(Collective::execute(
+			RuntimeOrigin::signed(1),
+			Box::new(proposal.clone().into()),
+			len
+		));
 		System::assert_last_event(RuntimeEvent::Collective(CollectiveEvent::MemberExecuted {
 			proposal_hash: BlakeTwo256::hash_of(&proposal),
 			result: Err(DispatchError::BadOrigin),

@@ -30,7 +30,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use codec::{DecodeLimit, Input, MemTrackingInput};
-use frame_support::MAX_EXTRINSIC_DEPTH;
+use frame_support::{MAX_EXTRINSIC_DEPTH, dispatch::CachedCall};
 use sp_core::{Get, U256};
 use sp_runtime::{
 	SaturatedConversion, Saturating, generic::DEFAULT_MAX_CALL_SIZE,
@@ -211,13 +211,16 @@ impl GenericTransaction {
 				let mut encoded = &data[..];
 				let mut input =
 					MemTrackingInput::new(&mut encoded, DEFAULT_MAX_CALL_SIZE.saturating_add(1));
-				let call = CallOf::<T>::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut input)
-					.ok()
-					.filter(|_| matches!(input.remaining_len(), Ok(Some(0))))
-					.ok_or_else(|| {
-						log::debug!(target: LOG_TARGET, "Failed to decode data as Call");
-						InvalidTransaction::Call
-					})?;
+				let call = CachedCall::<CallOf<T>>::decode_with_depth_limit(
+					MAX_EXTRINSIC_DEPTH,
+					&mut input,
+				)
+				.ok()
+				.filter(|_| matches!(input.remaining_len(), Ok(Some(0))))
+				.ok_or_else(|| {
+					log::debug!(target: LOG_TARGET, "Failed to decode data as Call");
+					InvalidTransaction::Call
+				})?;
 
 				if !value.is_zero() {
 					log::debug!(target: LOG_TARGET, "Runtime pallets address cannot be called with value");
