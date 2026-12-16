@@ -261,10 +261,15 @@ impl<T: Config> Pallet<T> {
 		let (stash, old_total) = (ledger.stash.clone(), ledger.total);
 		let active_era = Rotator::<T>::active_era();
 
-		// Ensure last era slashes are applied. Else we block the withdrawals.
+		// Ensure slashes of the last and the active era are applied. Else we block the
+		// withdrawals.
 		if active_era > 1 {
 			Self::ensure_era_slashes_applied(active_era.saturating_sub(1))?;
 		}
+		ensure!(
+			!UnappliedSlashes::<T>::contains_prefix(active_era),
+			Error::<T>::UnappliedSlashesInActiveEra
+		);
 
 		let earliest_era_to_withdraw = Self::calculate_earliest_withdrawal_era(active_era);
 
@@ -1128,6 +1133,7 @@ impl<T: Config> Pallet<T> {
 		let outcome = if Validators::<T>::contains_key(who) {
 			Validators::<T>::remove(who);
 			let _ = T::VoterList::on_remove(who);
+			LastValidatorEra::<T>::insert(who, Rotator::<T>::planned_era());
 			true
 		} else {
 			false

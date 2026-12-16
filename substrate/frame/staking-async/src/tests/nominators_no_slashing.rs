@@ -693,10 +693,11 @@ fn validator_cannot_switch_to_nominator_to_avoid_slashing() {
 			// Step 4: Try to withdraw in era 3 (when fast unbond would have completed)
 			Session::roll_until_active_era(3);
 			let _ = staking_events_since_last_call();
-			assert_ok!(Staking::withdraw_unbonded(RuntimeOrigin::signed(alice), 0));
-
-			// Verify no withdrawal occurred - funds are still locked
-			assert_eq!(staking_events_since_last_call(), []);
+			// The slash of era 3 is not applied yet, so nothing can be withdrawn.
+			assert_noop!(
+				Staking::withdraw_unbonded(RuntimeOrigin::signed(alice), 0),
+				Error::<Test>::UnappliedSlashesInActiveEra
+			);
 			assert_eq!(
 				Staking::ledger(alice.into()).unwrap().total,
 				1000 // initial stake
@@ -740,4 +741,58 @@ fn validator_cannot_switch_to_nominator_to_avoid_slashing() {
 			assert_eq!(ledger_after_withdraw.total, 1);
 			assert!(ledger_after_withdraw.unlocking.is_empty());
 		});
+}
+
+/// Validator candidates, and stashes that were candidates in the last `BondingDuration` eras, use
+/// the full `BondingDuration`.
+#[test]
+fn validator_candidates_unbond_with_full_bonding_duration() {
+	ExtBuilder::default().set_nominators_slashable(false).build_and_execute(|| {
+		// GIVEN the next era is already planned.
+		while ErasStakersOverview::<Test>::iter_prefix(active_era() + 1).next().is_none() {
+			Session::roll_to_next_session();
+		}
+		let planned_era = current_era();
+		assert_eq!(planned_era, active_era() + 1);
+		let full_unbond_era = active_era() + BondingDuration::get();
+		let _ = staking_events_since_last_call();
+
+		// GIVEN 31 is a validator candidate that is not in the active set.
+		assert!(Validators::<Test>::contains_key(31));
+		assert_eq!(LastValidatorEra::<Test>::get(31), None);
+
+		// WHEN 31 unbonds part of its stake.
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(31), 100));
+
+		// THEN it gets the full bonding duration.
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![Event::Unbonded { stash: 31, amount: 100, era: full_unbond_era }]
+		);
+
+		// WHEN 31 chills.
+		assert_ok!(Staking::chill(RuntimeOrigin::signed(31)));
+
+		// THEN the planned era is recorded.
+		assert_eq!(staking_events_since_last_call(), vec![Event::Chilled { stash: 31 }]);
+		assert_eq!(LastValidatorEra::<Test>::get(31), Some(planned_era));
+
+		// WHEN 31 unbonds again.
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(31), 100));
+
+		// THEN it still gets the full bonding duration.
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![Event::Unbonded { stash: 31, amount: 100, era: full_unbond_era }]
+		);
+
+		// GIVEN 21 is a validator candidate.
+		assert!(Validators::<Test>::contains_key(21));
+
+		// WHEN 21 is force unstaked.
+		assert_ok!(Staking::force_unstake(RuntimeOrigin::root(), 21, 0));
+
+		// THEN no `LastValidatorEra` is left behind.
+		assert_eq!(LastValidatorEra::<Test>::get(21), None);
+	});
 }

@@ -690,7 +690,8 @@ pub mod pallet {
 	/// 2. Switching to nominator role
 	/// 3. Using the shorter nominator unbonding duration to withdraw funds before being slashed
 	///
-	/// Updated when era snapshots are created (in `ErasStakersPaged`/`ErasStakersOverview`).
+	/// Updated when era snapshots are created (in `ErasStakersPaged`/`ErasStakersOverview`) and
+	/// when the stash is removed from `Validators`.
 	/// Cleaned up when the stash is killed (fully withdrawn/reaped).
 	#[pallet::storage]
 	pub type LastValidatorEra<T: Config> = StorageMap<_, Twox64Concat, T::AccountId, EraIndex>;
@@ -1634,6 +1635,9 @@ pub mod pallet {
 		InvalidChillInactiveThreshold,
 		/// `chill_inactive` is disabled, as [`ChillInactiveThreshold`] is not set.
 		ChillInactiveDisabled,
+		/// Unapplied slashes in the active era are blocking this operation.
+		/// See `Call::apply_slash` to apply them.
+		UnappliedSlashesInActiveEra,
 	}
 
 	#[derive(Encode, Decode, DecodeWithMemTracking, PartialEq, Eq, TypeInfo, PalletError)]
@@ -2010,6 +2014,7 @@ pub mod pallet {
 			let mut ledger = Self::ledger(Controller(controller))?;
 			let mut value = value.min(ledger.active);
 			let stash = ledger.stash.clone();
+			let is_validator = Validators::<T>::contains_key(&stash);
 
 			// If unbonding all active stake, chill the stash first to avoid `InsufficientBond`
 			// errors. This matches the behavior of pallet-staking.
@@ -2054,12 +2059,13 @@ pub mod pallet {
 				// wait the full BondingDuration even if they've switched to nominator role.
 				// This prevents validators from avoiding slashing by switching roles and using the
 				// shorter nominator unbonding period.
+				// Validator candidates also wait the full BondingDuration.
 				let active_era = session_rotation::Rotator::<T>::active_era();
 				let was_recent_validator = LastValidatorEra::<T>::get(&stash)
 					.map(|last_era| active_era.saturating_sub(last_era) < T::BondingDuration::get())
 					.unwrap_or(false);
 
-				let unbond_duration = if was_recent_validator {
+				let unbond_duration = if is_validator || was_recent_validator {
 					// Use full bonding duration for recent validators
 					T::BondingDuration::get()
 				} else {

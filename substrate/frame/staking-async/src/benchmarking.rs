@@ -488,7 +488,8 @@ mod benchmarks {
 		// clean up any existing state.
 		clear_validators_and_nominators::<T>();
 
-		let origin_weight = Staking::<T>::min_nominator_bond();
+		let origin_weight =
+			Staking::<T>::min_validator_bond().max(Staking::<T>::min_nominator_bond());
 
 		// setup a worst case list scenario. Note we don't care about the destination position,
 		// because we are just doing an insert into the origin position.
@@ -500,9 +501,12 @@ mod benchmarks {
 			RewardDestination::Staked,
 		)
 		.unwrap();
+		// switching from validator to nominator also removes the validator, so it is the worst
+		// case.
+		Staking::<T>::validate(RawOrigin::Signed(controller.clone()).into(), Default::default())?;
 
 		assert!(!Nominators::<T>::contains_key(&stash));
-		assert!(!T::VoterList::contains(&stash));
+		assert!(Validators::<T>::contains_key(&stash));
 
 		let validators = create_validators::<T>(n, 100).unwrap();
 		whitelist_account!(controller);
@@ -512,6 +516,7 @@ mod benchmarks {
 
 		assert!(Nominators::<T>::contains_key(&stash));
 		assert!(T::VoterList::contains(&stash));
+		assert!(LastValidatorEra::<T>::contains_key(&stash));
 
 		Ok(())
 	}
@@ -521,13 +526,16 @@ mod benchmarks {
 		// clean up any existing state.
 		clear_validators_and_nominators::<T>();
 
-		let origin_weight = Staking::<T>::min_nominator_bond();
+		let origin_weight =
+			Staking::<T>::min_validator_bond().max(Staking::<T>::min_nominator_bond());
 
 		// setup a worst case list scenario. Note that we don't care about the setup of the
 		// destination position because we are doing a removal from the list but no insert.
 		let scenario = ListScenario::<T>::new(origin_weight, true)?;
 		let controller = scenario.origin_controller1.clone();
 		let stash = scenario.origin_stash1;
+		// chilling a validator also records `LastValidatorEra`, so it is the worst case.
+		Staking::<T>::validate(RawOrigin::Signed(controller.clone()).into(), Default::default())?;
 		assert!(T::VoterList::contains(&stash));
 
 		whitelist_account!(controller);
@@ -536,6 +544,7 @@ mod benchmarks {
 		_(RawOrigin::Signed(controller));
 
 		assert!(!T::VoterList::contains(&stash));
+		assert!(LastValidatorEra::<T>::contains_key(&stash));
 
 		Ok(())
 	}
@@ -914,12 +923,18 @@ mod benchmarks {
 		// clean up any existing state.
 		clear_validators_and_nominators::<T>();
 
-		let origin_weight = Staking::<T>::min_nominator_bond();
+		let origin_weight =
+			Staking::<T>::min_validator_bond().max(Staking::<T>::min_nominator_bond());
 
 		// setup a worst case list scenario. Note that we don't care about the setup of the
 		// destination position because we are doing a removal from the list but no insert.
 		let scenario = ListScenario::<T>::new(origin_weight, true)?;
 		let stash = scenario.origin_stash1;
+		// chilling a validator also records `LastValidatorEra`, so it is the worst case.
+		Staking::<T>::validate(
+			RawOrigin::Signed(scenario.origin_controller1.clone()).into(),
+			Default::default(),
+		)?;
 		assert!(T::VoterList::contains(&stash));
 
 		Staking::<T>::set_staking_configs(
@@ -941,6 +956,7 @@ mod benchmarks {
 		_(RawOrigin::Signed(caller), stash.clone());
 
 		assert!(!T::VoterList::contains(&stash));
+		assert!(LastValidatorEra::<T>::contains_key(&stash));
 
 		Ok(())
 	}
