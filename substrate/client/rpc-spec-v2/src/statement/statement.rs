@@ -176,7 +176,7 @@ where
 			return Err(Error::InvalidSubscription);
 		};
 
-		match state.add_filter(topic_filter) {
+		match state.add_filter(topic_filter).await {
 			Ok(filter_id) => Ok(AddFilterResponse::Ok(filter_id_to_string(filter_id))),
 			Err(AddFilterError::LimitReached) => Ok(AddFilterResponse::limit_reached()),
 			Err(AddFilterError::Stopped) => {

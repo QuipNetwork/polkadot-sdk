@@ -1,0 +1,11 @@
+title: 'statement-store: do not block the RPC thread in add_filter'
+doc:
+- audience: Node Dev
+  description: |-
+    `statement_unstable_add_filter` no longer blocks an RPC worker thread while the statement
+    matcher is busy. `SubscriptionHandle::add_filter` is now `async` and has to be awaited.
+crates:
+- name: sc-statement-store
+  bump: major
+- name: sc-rpc-spec-v2
+  bump: patch

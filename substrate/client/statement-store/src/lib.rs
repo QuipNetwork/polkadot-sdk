@@ -7662,7 +7662,7 @@ mod tests {
 				assert_eq!(store.submit(stmt, StatementSource::Local), SubmitResult::New);
 			}
 
-			let filter_id = handle.add_filter(OptimizedTopicFilter::Any).unwrap();
+			let filter_id = handle.add_filter(OptimizedTopicFilter::Any).await.unwrap();
 
 			// The watermark is captured atomically with the filter registration, so statements
 			// submitted after `add_filter` returns sit above it and arrive as live events only.
