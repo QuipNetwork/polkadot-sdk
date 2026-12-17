@@ -1,6 +1,6 @@
 [package]
 name = "sp-authority-discovery"
-version = "26.0.0"
+version = "46.0.0"
 authors.workspace = true
 description = "Authority discovery primitives"
 edition.workspace = true

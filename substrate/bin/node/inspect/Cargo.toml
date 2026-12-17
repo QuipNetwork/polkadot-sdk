@@ -1,6 +1,6 @@
 [package]
 name = "staging-node-inspect"
-version = "0.12.0"
+version = "0.42.0"
 authors.workspace = true
 description = "Substrate node block inspection tool."
 edition.workspace = true

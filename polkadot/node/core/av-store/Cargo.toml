@@ -1,7 +1,7 @@
 [package]
 name = "polkadot-node-core-av-store"
 description = "The Availability Store subsystem. Wrapper over the DB that stores availability data and chunks."
-version = "7.0.0"
+version = "38.0.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

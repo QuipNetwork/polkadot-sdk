@@ -1,6 +1,6 @@
 [package]
 name = "sc-state-db"
-version = "0.30.0"
+version = "0.47.0"
 authors.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"

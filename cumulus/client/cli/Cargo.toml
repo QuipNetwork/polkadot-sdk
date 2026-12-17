@@ -1,6 +1,6 @@
 [package]
 name = "cumulus-client-cli"
-version = "0.7.0"
+version = "0.37.0"
 authors.workspace = true
 edition.workspace = true
 description = "Parachain node CLI utilities."

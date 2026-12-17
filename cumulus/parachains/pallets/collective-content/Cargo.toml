@@ -1,6 +1,6 @@
 [package]
 name = "pallet-collective-content"
-version = "0.6.0"
+version = "0.30.0"
 authors = ["Parity Technologies <admin@parity.io>"]
 edition.workspace = true
 description = "Managed content"

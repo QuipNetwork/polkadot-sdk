@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-node-core-dispute-coordinator"
-version = "7.0.0"
+version = "38.0.0"
 description = "The node-side components that participate in disputes"
 authors.workspace = true
 edition.workspace = true

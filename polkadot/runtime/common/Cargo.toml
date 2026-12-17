@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-runtime-common"
-version = "7.0.0"
+version = "36.0.0"
 description = "Pallets and constants used in Relay Chain networks."
 authors.workspace = true
 edition.workspace = true

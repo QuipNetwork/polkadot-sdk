@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-approval-distribution"
-version = "7.0.0"
+version = "38.0.0"
 description = "Polkadot Approval Distribution subsystem for the distribution of assignments and approvals for approval checks on candidates over the network."
 authors.workspace = true
 edition.workspace = true

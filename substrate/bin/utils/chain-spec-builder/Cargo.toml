@@ -1,6 +1,6 @@
 [package]
 name = "staging-chain-spec-builder"
-version = "1.6.1"
+version = "24.0.0"
 authors.workspace = true
 edition.workspace = true
 build = "build.rs"

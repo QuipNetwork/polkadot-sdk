@@ -1,6 +1,6 @@
 [package]
 name = "bridge-runtime-common"
-version = "0.7.0"
+version = "0.33.0"
 description = "Common types and functions that may be used by substrate-based runtimes of all bridged chains"
 authors.workspace = true
 edition.workspace = true

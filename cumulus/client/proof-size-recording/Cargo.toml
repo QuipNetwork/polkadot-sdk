@@ -1,7 +1,7 @@
 [package]
 authors.workspace = true
 name = "cumulus-client-proof-size-recording"
-version = "0.1.0"
+version = "0.7.0"
 edition.workspace = true
 description = "Storage proof size recording utilities."
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"

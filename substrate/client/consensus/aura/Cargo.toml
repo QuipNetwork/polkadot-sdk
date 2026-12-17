@@ -1,6 +1,6 @@
 [package]
 name = "sc-consensus-aura"
-version = "0.34.0"
+version = "0.63.0"
 authors.workspace = true
 description = "Aura consensus algorithm for substrate"
 edition.workspace = true

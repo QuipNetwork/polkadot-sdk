@@ -1,6 +1,6 @@
 [package]
 name = "pallet-delegated-staking"
-version = "1.0.0"
+version = "18.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"

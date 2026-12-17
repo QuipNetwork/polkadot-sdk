@@ -1,6 +1,6 @@
 [package]
 name = "cumulus-client-network"
-version = "0.7.0"
+version = "0.38.0"
 authors.workspace = true
 description = "Cumulus-specific networking protocol"
 edition.workspace = true

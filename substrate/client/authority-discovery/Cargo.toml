@@ -1,6 +1,6 @@
 [package]
 name = "sc-authority-discovery"
-version = "0.34.0"
+version = "0.64.0"
 authors.workspace = true
 edition.workspace = true
 build = "build.rs"

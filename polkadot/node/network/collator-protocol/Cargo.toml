@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-collator-protocol"
-version = "7.0.0"
+version = "38.0.0"
 description = "Polkadot Collator Protocol subsystem. Allows collators and validators to talk to each other."
 authors.workspace = true
 edition.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-parachain-bin"
-version = "4.0.0"
+version = "6.0.0"
 authors.workspace = true
 edition.workspace = true
 build = "build.rs"
@@ -8,6 +8,7 @@ description = "Runs a polkadot parachain node"
 license = "Apache-2.0"
 homepage.workspace = true
 repository.workspace = true
+publish = false
 
 [lints]
 workspace = true

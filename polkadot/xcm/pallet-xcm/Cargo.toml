@@ -1,6 +1,6 @@
 [package]
 name = "pallet-xcm"
-version = "7.0.0"
+version = "33.0.0"
 description = "A pallet for handling XCM programs."
 authors.workspace = true
 edition.workspace = true

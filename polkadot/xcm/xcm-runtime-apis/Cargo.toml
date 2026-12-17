@@ -1,6 +1,6 @@
 [package]
 name = "xcm-runtime-apis"
-version = "0.1.1"
+version = "0.19.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"

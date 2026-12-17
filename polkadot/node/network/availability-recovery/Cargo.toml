@@ -1,7 +1,7 @@
 [package]
 name = "polkadot-availability-recovery"
 description = "The Availability Recovery subsystem. Handles requests for recovering the availability data of included candidates."
-version = "7.0.0"
+version = "38.0.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

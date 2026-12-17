@@ -1,6 +1,6 @@
 [package]
 name = "sp-virtualization-test-fixture"
-version = "1.0.0"
+version = "0.6.0"
 license = "Apache-2.0"
 authors.workspace = true
 edition.workspace = true

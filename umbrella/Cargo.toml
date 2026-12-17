@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-sdk"
-version = "0.1.0"
+version = "2612.0.0"
 description = "Polkadot SDK umbrella crate."
 license = "Apache-2.0"
 

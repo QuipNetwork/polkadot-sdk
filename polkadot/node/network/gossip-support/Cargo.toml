@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-gossip-support"
-version = "7.0.0"
+version = "38.0.0"
 description = "Polkadot Gossip Support subsystem. Responsible for keeping track of session changes and issuing a connection request to the relevant validators on every new session."
 authors.workspace = true
 edition.workspace = true

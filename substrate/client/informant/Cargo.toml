@@ -1,6 +1,6 @@
 [package]
 name = "sc-informant"
-version = "0.33.0"
+version = "0.62.0"
 authors.workspace = true
 description = "Substrate informant."
 edition.workspace = true

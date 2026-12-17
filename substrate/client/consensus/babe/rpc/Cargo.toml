@@ -1,6 +1,6 @@
 [package]
 name = "sc-consensus-babe-rpc"
-version = "0.34.0"
+version = "0.64.0"
 authors.workspace = true
 description = "RPC extensions for the BABE consensus algorithm"
 edition.workspace = true

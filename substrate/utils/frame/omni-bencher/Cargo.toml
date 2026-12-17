@@ -1,6 +1,6 @@
 [package]
 name = "frame-omni-bencher"
-version = "0.1.0"
+version = "0.32.0"
 description = "Freestanding benchmark runner for any Polkadot runtime."
 authors.workspace = true
 edition.workspace = true

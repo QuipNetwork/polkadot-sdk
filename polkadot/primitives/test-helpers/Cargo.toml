@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-primitives-test-helpers"
-version = "1.0.0"
+version = "0.8.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

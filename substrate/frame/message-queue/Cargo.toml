@@ -2,7 +2,7 @@
 authors.workspace = true
 edition.workspace = true
 name = "pallet-message-queue"
-version = "31.0.0"
+version = "55.0.0"
 license = "Apache-2.0"
 homepage.workspace = true
 repository.workspace = true

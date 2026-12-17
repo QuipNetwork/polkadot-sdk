@@ -1,6 +1,6 @@
 [package]
 name = "fp-coretime"
-version = "0.1.0"
+version = "0.4.0"
 description = "Primitives for Polkadot Coretime"
 authors.workspace = true
 homepage.workspace = true

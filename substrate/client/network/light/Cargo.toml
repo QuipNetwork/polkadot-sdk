@@ -1,7 +1,7 @@
 [package]
 description = "Substrate light network protocol"
 name = "sc-network-light"
-version = "0.33.0"
+version = "0.62.0"
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
 authors.workspace = true
 edition.workspace = true

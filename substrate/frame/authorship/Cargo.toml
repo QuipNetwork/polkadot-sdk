@@ -1,6 +1,6 @@
 [package]
 name = "pallet-authorship"
-version = "28.0.0"
+version = "51.0.0"
 description = "Block and Uncle Author tracking for the FRAME"
 authors.workspace = true
 edition.workspace = true

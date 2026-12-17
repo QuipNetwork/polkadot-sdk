@@ -1,6 +1,6 @@
 [package]
 name = "cumulus-primitives-parachain-inherent"
-version = "0.7.0"
+version = "0.29.0"
 authors.workspace = true
 edition.workspace = true
 description = "Inherent that needs to be present in every parachain block. Contains messages and a relay chain storage-proof."
