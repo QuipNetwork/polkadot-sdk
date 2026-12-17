@@ -4446,10 +4446,8 @@ to = "0.1.0"
 [[crate]]
 # cumulus/polkadot-parachain
 name = "polkadot-parachain-bin"
-from = "5.0.0"
+from = "6.0.0"
 to = "6.0.0"
-bump = "major"
-reason = "changed"
 
 [[crate]]
 # substrate/frame/revive/dev-node/node
