@@ -60,6 +60,7 @@ pub trait WeightInfo {
 	fn check_tx_version() -> Weight;
 	fn check_weight() -> Weight;
 	fn weight_reclaim() -> Weight;
+	fn decode_extrinsic(l: u32, ) -> Weight;
 }
 
 /// Weights for `frame_system_extensions` using the Substrate node and recommended hardware.
@@ -145,6 +146,11 @@ impl<T: crate::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(1_u64))
 			.saturating_add(T::DbWeight::get().writes(1_u64))
 	}
+	// Placeholder, not a benchmark result.
+	/// The range of component `l` is `[0, 100000]`.
+	fn decode_extrinsic(l: u32, ) -> Weight {
+		Weight::from_parts(124_515, 0).saturating_mul(l.into())
+	}
 }
 
 // For backwards compatibility and tests.
@@ -228,5 +234,10 @@ impl WeightInfo for () {
 		Weight::from_parts(4_747_000, 1489)
 			.saturating_add(RocksDbWeight::get().reads(1_u64))
 			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	// Placeholder, not a benchmark result.
+	/// The range of component `l` is `[0, 100000]`.
+	fn decode_extrinsic(l: u32, ) -> Weight {
+		Weight::from_parts(124_515, 0).saturating_mul(l.into())
 	}
 }

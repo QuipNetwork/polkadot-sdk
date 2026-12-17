@@ -298,6 +298,59 @@ fn tx_extension_large_tx_enables_full_core_usage() {
 		});
 }
 
+/// An extrinsic that `CheckWeight` would reject on the fractional limit gets the full core, also
+/// when only its base weight takes it over the limit.
+#[test]
+fn tx_extension_enables_full_core_for_what_check_weight_would_reject() {
+	let mode_after = |weight_over_limit: i64| {
+		TestExtBuilder::new()
+			.number_of_cores(2)
+			.first_block_in_core(true)
+			.build()
+			.execute_with(|| {
+				initialize_block_finished();
+
+				let block_weights = inside_pre_validate::using(&mut true, || {
+					<Runtime as frame_system::Config>::BlockWeights::get()
+				});
+				let operational = block_weights.get(DispatchClass::Operational);
+				let max_extrinsic = operational.max_extrinsic.unwrap().ref_time();
+				// The call weight at which the pre-dispatch weight is exactly the limit.
+				let at_limit = max_extrinsic - operational.base_extrinsic.ref_time();
+				let info = DispatchInfo {
+					call_weight: Weight::from_parts(
+						at_limit.saturating_add_signed(weight_over_limit),
+						0,
+					),
+					class: DispatchClass::Operational,
+					..Default::default()
+				};
+
+				System::set_extrinsic_index(1);
+
+				assert_ok!(TxExtension::validate_and_prepare(
+					TxExtension::new(Default::default()),
+					SystemOrigin::Signed(0).into(),
+					CALL,
+					&info,
+					100,
+					0,
+				));
+
+				crate::BlockWeightMode::<Runtime>::get()
+			})
+	};
+
+	assert_matches!(mode_after(0), Some(BlockWeightMode::FractionOfCore { .. }));
+	// Within the limit without the base weight, over it with the base weight.
+	assert_matches!(mode_after(1), Some(BlockWeightMode::PotentialFullCore { .. }));
+	// Over the limit without the base weight.
+	assert_matches!(
+		mode_after(WEIGHT_REF_TIME_PER_SECOND as i64),
+		Some(BlockWeightMode::PotentialFullCore { .. })
+	);
+}
+
 #[test]
 fn tx_extension_only_allows_large_operational_tx_to_enable_full_core_usage() {
 	TestExtBuilder::new()

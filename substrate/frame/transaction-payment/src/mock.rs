@@ -43,6 +43,8 @@ pub(crate) const CALL: &<Runtime as frame_system::Config>::RuntimeCall =
 
 parameter_types! {
 	pub(crate) static ExtrinsicBaseWeight: Weight = Weight::zero();
+	/// Reference time of decoding one byte of an extrinsic.
+	pub static DecodeRefTimePerByte: u64 = 0;
 }
 
 pub struct BlockWeights;
@@ -68,6 +70,8 @@ parameter_types! {
 
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Runtime {
+	type ExtensionsWeightInfo =
+		frame_system::config_preludes::TestExtensionsWeight<DecodeRefTimePerByte>;
 	type BlockWeights = BlockWeights;
 	type Block = Block;
 	type AccountData = pallet_balances::AccountData<Self::AccountId>;

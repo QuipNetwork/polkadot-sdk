@@ -381,3 +381,43 @@ pub mod pallet {
 		}
 	}
 }
+
+/// This pallet's part in the call-tree walk of `ValidateAuthorizedCalls`: it validates nothing,
+/// since a promotion is authorized by its own hook, and marks the promotion calls as blob calls.
+pub struct PromotionLeaves<T>(core::marker::PhantomData<T>);
+
+impl<T: Config> pallet_bulletin_transaction_storage::extension::LeafValidator<T>
+	for PromotionLeaves<T>
+where
+	<T as frame::deps::frame_system::Config>::RuntimeCall: frame::traits::IsSubType<Call<T>>,
+{
+	fn validate_leaf(
+		_who: &T::AccountId,
+		_call: &<T as frame::deps::frame_system::Config>::RuntimeCall,
+		_depth: u32,
+	) -> Result<
+		pallet_bulletin_transaction_storage::extension::LeafValidation<T>,
+		frame::deps::sp_runtime::transaction_validity::TransactionValidityError,
+	> {
+		Ok(None)
+	}
+
+	fn prepare_leaf(
+		_who: &T::AccountId,
+		_call: &<T as frame::deps::frame_system::Config>::RuntimeCall,
+		_depth: u32,
+	) -> Result<bool, frame::deps::sp_runtime::transaction_validity::TransactionValidityError> {
+		Ok(false)
+	}
+
+	fn leaf_weight(
+		_call: &<T as frame::deps::frame_system::Config>::RuntimeCall,
+	) -> frame::prelude::Weight {
+		frame::prelude::Weight::zero()
+	}
+
+	fn is_blob_call(call: &<T as frame::deps::frame_system::Config>::RuntimeCall) -> bool {
+		use frame::traits::IsSubType;
+		matches!(call.is_sub_type(), Some(Call::promote { .. } | Call::promote_v2 { .. }))
+	}
+}

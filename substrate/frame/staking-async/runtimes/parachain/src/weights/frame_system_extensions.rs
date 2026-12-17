@@ -151,4 +151,9 @@ impl<T: frame_system::Config> frame_system::ExtensionsWeightInfo for WeightInfo<
 			.saturating_add(T::DbWeight::get().reads(2))
 			.saturating_add(T::DbWeight::get().writes(2))
 	}
+	// Placeholder, not a benchmark result.
+	/// The range of component `l` is `[0, 100000]`.
+	fn decode_extrinsic(l: u32, ) -> Weight {
+		Weight::from_parts(124_515, 0).saturating_mul(l.into())
+	}
 }

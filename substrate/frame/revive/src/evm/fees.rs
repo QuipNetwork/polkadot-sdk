@@ -260,11 +260,10 @@ where
 	}
 
 	fn fixed_fee(encoded_len: u32) -> BalanceOf<E::Config> {
-		Self::weight_to_fee(
-			&<E::Config as frame_system::Config>::BlockWeights::get()
-				.get(DispatchClass::Normal)
-				.base_extrinsic,
-		)
+		Self::weight_to_fee(&frame_system::Pallet::<E::Config>::base_extrinsic_weight(
+			DispatchClass::Normal,
+			encoded_len as usize,
+		))
 		.saturating_add(Self::length_to_fee(encoded_len))
 	}
 

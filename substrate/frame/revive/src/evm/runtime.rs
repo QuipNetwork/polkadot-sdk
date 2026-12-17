@@ -447,8 +447,8 @@ mod test {
 		evm::*,
 		test_utils::*,
 		tests::{
-			Address, ExtBuilder, RuntimeCall, RuntimeOrigin, SignedExtra, Test, TestSigner,
-			UncheckedExtrinsic,
+			Address, ExtBuilder, ExtrinsicByteWeight, RuntimeCall, RuntimeOrigin, SignedExtra,
+			Test, TestSigner, UncheckedExtrinsic,
 		},
 	};
 	use frame_support::traits::fungible::Mutate;
@@ -827,13 +827,46 @@ mod test {
 				Pallet::<Test>::eth_pre_dispatch_weight(signed_transaction.signed_payload())
 					.unwrap();
 			let info = <Test as Config>::FeeInfo::dispatch_info(&call);
-			let expected = frame_system::calculate_consumed_extrinsic_weight::<CallOf<Test>>(
+			let expected = frame_system::extrinsic_pre_dispatch_weight::<Test>(
 				&<Test as frame_system::Config>::BlockWeights::get(),
 				&info,
 				encoded_len as usize,
 			);
 
 			assert_eq!(reported, expected);
+		});
+	}
+
+	/// The fee of an eth transaction covers the decode weight, and the gas estimate covers that
+	/// fee.
+	#[test]
+	fn eth_fee_and_pre_dispatch_weight_include_the_decode_weight() {
+		ExtrinsicByteWeight::set(Weight::from_parts(1_000, 1));
+		let builder = UncheckedExtrinsicBuilder::call_with(H160::from([1u8; 20]));
+		let (encoded_len, call, _, _, _, signed_transaction) = builder.check().unwrap();
+
+		ExtBuilder::default().build().execute_with(|| {
+			let decode =
+				frame_system::Pallet::<Test>::decode_extrinsic_weight(encoded_len as usize);
+			assert!(decode.all_gt(Weight::zero()));
+
+			let base_extrinsic = <Test as frame_system::Config>::BlockWeights::get()
+				.get(frame_support::dispatch::DispatchClass::Normal)
+				.base_extrinsic;
+			assert_eq!(
+				<Test as Config>::FeeInfo::fixed_fee(encoded_len),
+				<Test as Config>::FeeInfo::weight_to_fee(&(base_extrinsic + decode)) +
+					<Test as Config>::FeeInfo::length_to_fee(encoded_len),
+			);
+
+			let info = <Test as Config>::FeeInfo::dispatch_info(&call);
+			let without_decode =
+				info.total_weight() + base_extrinsic + Weight::from_parts(0, encoded_len.into());
+			assert_eq!(
+				Pallet::<Test>::eth_pre_dispatch_weight(signed_transaction.signed_payload())
+					.unwrap(),
+				without_decode + decode,
+			);
 		});
 	}
 

@@ -46,9 +46,11 @@ use sp_runtime::{
 /// 1. Only the first block of a core is allowed to change its block weight.
 ///
 /// 2. Any `inherent` or any transaction up to `MAX_TRANSACTION_TO_CONSIDER` requires more block
-///    weight than the target extrinsic weight. Target extrinsic weight is the max weight for the
-///    respective extrinsic class. The priority to determine the target e weight is the following,
-///    we start checking if
+///    weight than the target extrinsic weight, counting its [pre-dispatch
+///    weight](frame_system::extrinsic_pre_dispatch_weight) as
+///    [`CheckWeight`](frame_system::CheckWeight) does. Target extrinsic weight is the max weight
+///    for the respective extrinsic class. The priority to determine the target e weight is the
+///    following, we start checking if
 ///    [`WeightsPerClass::max_extrinsic`](frame_system::limits::WeightsPerClass::max_extrinsic) is
 ///    set, after this
 ///    [`WeightsPerClass::max_total`](frame_system::limits::WeightsPerClass::max_total) and if both
@@ -202,11 +204,10 @@ where
 							"Inherent block logic took longer than the target block weight, \
 							`DynamicMaxBlockWeightHooks` not registered as `PreInherents` hook!",
 						);
-					} else if info
-						.total_weight()
-						// The extrinsic lengths counts towards the POV size
-						.saturating_add(Weight::from_parts(0, len as u64))
-						.any_gt(target_weight)
+					} else if
+						// What `CheckWeight` compares with the same limit.
+						frame_system::extrinsic_pre_dispatch_weight::<Config>(&block_weights, info, len)
+							.any_gt(target_weight)
 					{
 						// When `ALLOW_NORMAL` is `true`, we want to allow all classes of transactions. Inherents are always allowed.
 						let class_allowed = ALLOW_NORMAL || matches!(info.class, DispatchClass::Operational | DispatchClass::Mandatory);

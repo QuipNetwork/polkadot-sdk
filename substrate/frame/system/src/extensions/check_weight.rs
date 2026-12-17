@@ -18,9 +18,9 @@
 use crate::{limits::BlockWeights, Config, Pallet, LOG_TARGET};
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
-	dispatch::{DispatchInfo, PostDispatchInfo},
+	dispatch::{DispatchClass, DispatchInfo, PostDispatchInfo},
 	pallet_prelude::TransactionSource,
-	traits::Get,
+	traits::{Get, IsSubType},
 };
 use scale_info::TypeInfo;
 use sp_runtime::{
@@ -52,15 +52,17 @@ impl<T: Config + Send + Sync> CheckWeight<T>
 where
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
-	/// Checks if the current extrinsic does not exceed the maximum weight a single extrinsic
-	/// with given `DispatchClass` can have.
-	fn check_extrinsic_weight(
+	/// Checks that the pre-dispatch weight of the extrinsic does not exceed the `max_extrinsic` of
+	/// its class.
+	fn check_pre_dispatch_weight(
 		info: &DispatchInfoOf<T::RuntimeCall>,
 		len: usize,
+		decode_weight: Weight,
 	) -> Result<(), TransactionValidityError> {
-		let max = T::BlockWeights::get().get(info.class).max_extrinsic;
+		let block_weights = T::BlockWeights::get();
+		let max = block_weights.get(info.class).max_extrinsic;
 		let total_weight_including_length =
-			info.total_weight().saturating_add_proof_size(len as u64);
+			pre_dispatch_weight(&block_weights, info, len, decode_weight);
 		match max {
 			Some(max) if total_weight_including_length.any_gt(max) => {
 				log::debug!(
@@ -115,12 +117,21 @@ where
 		info: &DispatchInfoOf<T::RuntimeCall>,
 		len: usize,
 	) -> Result<(ValidTransaction, u32), TransactionValidityError> {
+		Self::validate_extrinsic(info, len, Pallet::<T>::decode_extrinsic_weight(len))
+	}
+
+	/// [`Self::do_validate`] for an extrinsic that takes `decode_weight` to decode.
+	fn validate_extrinsic(
+		info: &DispatchInfoOf<T::RuntimeCall>,
+		len: usize,
+		decode_weight: Weight,
+	) -> Result<(ValidTransaction, u32), TransactionValidityError> {
 		// If they return `Ok`, then it is below the limit.
 		let next_len = Self::check_block_length(info, len)?;
 		// during validation we skip block limit check. Since the `validate_transaction`
 		// call runs on an empty block anyway, by this we prevent `on_initialize` weight
 		// consumption from causing false negatives.
-		Self::check_extrinsic_weight(info, len)?;
+		Self::check_pre_dispatch_weight(info, len, decode_weight)?;
 
 		Ok((Default::default(), next_len))
 	}
@@ -133,10 +144,21 @@ where
 		len: usize,
 		next_len: u32,
 	) -> Result<(), TransactionValidityError> {
+		Self::prepare_extrinsic(info, len, next_len, Pallet::<T>::decode_extrinsic_weight(len))
+	}
+
+	/// [`Self::do_prepare`] for an extrinsic that takes `decode_weight` to decode.
+	fn prepare_extrinsic(
+		info: &DispatchInfoOf<T::RuntimeCall>,
+		len: usize,
+		next_len: u32,
+		decode_weight: Weight,
+	) -> Result<(), TransactionValidityError> {
 		let all_weight = Pallet::<T>::block_weight();
 		let maximum_weight = T::BlockWeights::get();
+		let extrinsic_weight = pre_dispatch_weight(&maximum_weight, info, len, decode_weight);
 		let next_weight =
-			calculate_consumed_weight::<T::RuntimeCall>(&maximum_weight, all_weight, info, len)?;
+			accrue_extrinsic_weight(&maximum_weight, all_weight, extrinsic_weight, info.class)?;
 		// Extrinsic weight already checked in `validate`.
 
 		crate::BlockSize::<T>::put(next_len);
@@ -153,7 +175,46 @@ where
 	}
 }
 
-/// Returns the weight that `CheckWeight` books for an extrinsic before dispatch.
+/// Returns the weight that `CheckWeight` books for an extrinsic before dispatch: its call and
+/// extensions, its base weight, the weight of decoding it, and its length as proof size.
+///
+/// `CheckWeight` books less for `apply_authorized_upgrade`: it leaves the code out of the length
+/// that it charges the decoding weight for.
+pub fn extrinsic_pre_dispatch_weight<T: Config>(
+	maximum_weight: &BlockWeights,
+	info: &DispatchInfo,
+	len: usize,
+) -> Weight {
+	pre_dispatch_weight(maximum_weight, info, len, Pallet::<T>::decode_extrinsic_weight(len))
+}
+
+/// [`extrinsic_pre_dispatch_weight`] for an extrinsic that takes `decode_weight` to decode.
+fn pre_dispatch_weight(
+	maximum_weight: &BlockWeights,
+	info: &DispatchInfo,
+	len: usize,
+	decode_weight: Weight,
+) -> Weight {
+	info.total_weight()
+		.saturating_add(maximum_weight.get(info.class).base_extrinsic)
+		.saturating_add(decode_weight)
+		.saturating_add_proof_size(len as u64)
+}
+
+/// The weight of decoding the extrinsic of `call`.
+///
+/// The code of `apply_authorized_upgrade` is a byte blob that decodes as a copy, so its bytes
+/// are left out of the length.
+fn decode_weight<T: Config, Call: IsSubType<crate::Call<T>>>(call: &Call, len: usize) -> Weight {
+	let code_len = match call.is_sub_type() {
+		Some(crate::Call::apply_authorized_upgrade { code }) => code.len(),
+		_ => 0,
+	};
+	Pallet::<T>::decode_extrinsic_weight(len.saturating_sub(code_len))
+}
+
+/// Like [`extrinsic_pre_dispatch_weight`], without the weight of decoding the extrinsic.
+#[deprecated(note = "Use `extrinsic_pre_dispatch_weight`, which includes the decoding weight")]
 pub fn calculate_consumed_extrinsic_weight<Call>(
 	maximum_weight: &BlockWeights,
 	info: &DispatchInfoOf<Call>,
@@ -167,27 +228,23 @@ where
 		.saturating_add_proof_size(len as u64)
 }
 
-/// Checks if the current extrinsic can fit into the block with respect to block weight limits.
+/// Checks if an extrinsic of `class` with `extrinsic_weight` can fit into the block with respect to
+/// block weight limits.
 ///
 /// Upon successes, it returns the new block weight as a `Result`.
-pub fn calculate_consumed_weight<Call>(
+fn accrue_extrinsic_weight(
 	maximum_weight: &BlockWeights,
 	mut all_weight: crate::ConsumedWeight,
-	info: &DispatchInfoOf<Call>,
-	len: usize,
-) -> Result<crate::ConsumedWeight, TransactionValidityError>
-where
-	Call: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
-{
-	// Also consider extrinsic length as proof weight.
-	let extrinsic_weight = calculate_consumed_extrinsic_weight::<Call>(maximum_weight, info, len);
-	let limit_per_class = maximum_weight.get(info.class);
+	extrinsic_weight: Weight,
+	class: DispatchClass,
+) -> Result<crate::ConsumedWeight, TransactionValidityError> {
+	let limit_per_class = maximum_weight.get(class);
 
 	// add the weight. If class is unlimited, use saturating add instead of checked one.
 	if limit_per_class.max_total.is_none() && limit_per_class.reserved.is_none() {
-		all_weight.accrue(extrinsic_weight, info.class)
+		all_weight.accrue(extrinsic_weight, class)
 	} else {
-		all_weight.checked_accrue(extrinsic_weight, info.class).map_err(|_| {
+		all_weight.checked_accrue(extrinsic_weight, class).map_err(|_| {
 			log::debug!(
 				target: LOG_TARGET,
 				"All weight checked add overflow.",
@@ -197,7 +254,7 @@ where
 		})?;
 	}
 
-	let per_class = *all_weight.get(info.class);
+	let per_class = *all_weight.get(class);
 
 	// Check if we don't exceed per-class allowance
 	match limit_per_class.max_total {
@@ -239,10 +296,10 @@ where
 impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckWeight<T>
 where
 	Call: Dispatchable<
-		RuntimeOrigin = T::RuntimeOrigin,
-		Info = DispatchInfo,
-		PostInfo = PostDispatchInfo,
-	>,
+			RuntimeOrigin = T::RuntimeOrigin,
+			Info = DispatchInfo,
+			PostInfo = PostDispatchInfo,
+		> + IsSubType<crate::Call<T>>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 {
 	const IDENTIFIER: &'static str = "CheckWeight";
@@ -257,14 +314,15 @@ where
 	fn validate(
 		&self,
 		origin: T::RuntimeOrigin,
-		_call: &Call,
+		call: &Call,
 		info: &DispatchInfoOf<Call>,
 		len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
 	) -> ValidateResult<Self::Val, Call> {
-		let (validity, next_len) = Self::do_validate(info, len)?;
+		let (validity, next_len) =
+			Self::validate_extrinsic(info, len, decode_weight::<T, _>(call, len))?;
 		Ok((validity, next_len, origin))
 	}
 
@@ -272,11 +330,11 @@ where
 		self,
 		val: Self::Val,
 		_origin: &T::RuntimeOrigin,
-		_call: &Call,
+		call: &Call,
 		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
-		Self::do_prepare(info, len, val)
+		Self::prepare_extrinsic(info, len, val, decode_weight::<T, _>(call, len))
 	}
 
 	fn post_dispatch_details(
@@ -290,20 +348,21 @@ where
 	}
 
 	fn bare_validate(
-		_call: &Call,
+		call: &Call,
 		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> frame_support::pallet_prelude::TransactionValidity {
-		Ok(Self::do_validate(info, len)?.0)
+		Ok(Self::validate_extrinsic(info, len, decode_weight::<T, _>(call, len))?.0)
 	}
 
 	fn bare_validate_and_prepare(
-		_call: &Call,
+		call: &Call,
 		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<(), TransactionValidityError> {
-		let (_, next_len) = Self::do_validate(info, len)?;
-		Self::do_prepare(info, len, next_len)
+		let decode_weight = decode_weight::<T, _>(call, len);
+		let (_, next_len) = Self::validate_extrinsic(info, len, decode_weight)?;
+		Self::prepare_extrinsic(info, len, next_len, decode_weight)
 	}
 
 	fn bare_post_dispatch(
@@ -332,7 +391,7 @@ impl<T: Config + Send + Sync> core::fmt::Debug for CheckWeight<T> {
 mod tests {
 	use super::*;
 	use crate::{
-		mock::{new_test_ext, RuntimeBlockWeights, System, Test, CALL},
+		mock::{new_test_ext, DecodeRefTimePerByte, RuntimeBlockWeights, System, Test, CALL},
 		BlockSize, BlockWeight, DispatchClass,
 	};
 	use core::marker::PhantomData;
@@ -341,6 +400,27 @@ mod tests {
 
 	fn block_weights() -> crate::limits::BlockWeights {
 		<Test as crate::Config>::BlockWeights::get()
+	}
+
+	impl CheckWeight<Test> {
+		/// Checks the pre-dispatch weight of the extrinsic of `info` and `len`.
+		fn check_extrinsic_weight(
+			info: &DispatchInfo,
+			len: usize,
+		) -> Result<(), TransactionValidityError> {
+			Self::check_pre_dispatch_weight(info, len, System::decode_extrinsic_weight(len))
+		}
+	}
+
+	/// Checks if the extrinsic of `info` and `len` can fit into the block.
+	fn calculate_consumed_weight<T: Config>(
+		maximum_weight: &BlockWeights,
+		all_weight: crate::ConsumedWeight,
+		info: &DispatchInfo,
+		len: usize,
+	) -> Result<crate::ConsumedWeight, TransactionValidityError> {
+		let extrinsic_weight = extrinsic_pre_dispatch_weight::<T>(maximum_weight, info, len);
+		accrue_extrinsic_weight(maximum_weight, all_weight, extrinsic_weight, info.class)
 	}
 
 	fn normal_weight_limit() -> Weight {
@@ -709,6 +789,239 @@ mod tests {
 	}
 
 	#[test]
+	fn base_extrinsic_weight_grows_with_the_length() {
+		new_test_ext().execute_with(|| {
+			for class in DispatchClass::all() {
+				let base_extrinsic = block_weights().get(*class).base_extrinsic;
+
+				DecodeRefTimePerByte::set(0);
+				assert_eq!(System::base_extrinsic_weight(*class, 10), base_extrinsic);
+
+				DecodeRefTimePerByte::set(3);
+				assert_eq!(System::base_extrinsic_weight(*class, 0), base_extrinsic);
+				assert_eq!(
+					System::base_extrinsic_weight(*class, 10),
+					base_extrinsic + Weight::from_parts(30, 0)
+				);
+			}
+			assert_eq!(System::decode_extrinsic_weight(10), Weight::from_parts(30, 0));
+			// The length is capped at `u32::MAX`.
+			assert_eq!(
+				System::decode_extrinsic_weight(usize::MAX),
+				Weight::from_parts(3 * u32::MAX as u64, 0)
+			);
+		})
+	}
+
+	#[test]
+	fn decode_weight_is_booked_for_every_class_and_not_refunded() {
+		for class in DispatchClass::all() {
+			new_test_ext().execute_with(|| {
+				DecodeRefTimePerByte::set(2);
+				// Without the weight of the block itself.
+				BlockWeight::<Test>::kill();
+				let info = DispatchInfo {
+					call_weight: Weight::from_parts(512, 0),
+					class: *class,
+					..Default::default()
+				};
+				// The call reports no weight used.
+				let post_info = PostDispatchInfo {
+					actual_weight: Some(Weight::zero()),
+					pays_fee: Default::default(),
+				};
+				let len = 20_usize;
+				// The base weight, 2 per byte, and the length as proof size.
+				let without_call =
+					block_weights().get(*class).base_extrinsic + Weight::from_parts(40, 20);
+
+				let pre = CheckWeight::<Test>(PhantomData)
+					.validate_and_prepare(Some(1).into(), CALL, &info, len, 0)
+					.unwrap()
+					.0;
+				assert_eq!(
+					*BlockWeight::<Test>::get().get(*class),
+					info.total_weight() + without_call
+				);
+
+				assert_ok!(<CheckWeight<Test> as TransactionExtension<
+					<Test as Config>::RuntimeCall,
+				>>::post_dispatch_details(pre, &info, &post_info, len, &Ok(())));
+				assert_eq!(*BlockWeight::<Test>::get().get(*class), without_call);
+			});
+		}
+	}
+
+	#[test]
+	fn base_and_decode_weight_count_towards_the_maximum_extrinsic_weight() {
+		new_test_ext().execute_with(|| {
+			DecodeRefTimePerByte::set(2);
+			let len = 20_usize;
+
+			for class in DispatchClass::non_mandatory() {
+				let weights = block_weights();
+				let weights = weights.get(*class);
+				// The limit minus the base weight, 2 per byte and the length as proof size.
+				let call_weight = weights.max_extrinsic.unwrap() -
+					weights.base_extrinsic -
+					Weight::from_parts(40, 20);
+				let info =
+					|call_weight| DispatchInfo { call_weight, class: *class, ..Default::default() };
+
+				assert_ok!(CheckWeight::<Test>::do_validate(&info(call_weight), len));
+				assert_err!(
+					CheckWeight::<Test>::do_validate(
+						&info(call_weight + Weight::from_parts(1, 0)),
+						len
+					),
+					InvalidTransaction::ExhaustsResources
+				);
+				// One more byte adds its decode weight.
+				assert_err!(
+					CheckWeight::<Test>::do_validate(&info(call_weight), len + 1),
+					InvalidTransaction::ExhaustsResources
+				);
+			}
+		})
+	}
+
+	#[test]
+	fn extrinsic_too_long_for_the_maximum_extrinsic_weight_is_rejected() {
+		new_test_ext().execute_with(|| {
+			let weights = block_weights();
+			let weights = weights.get(DispatchClass::Normal);
+			let max_call_weight = weights.max_extrinsic.unwrap() - weights.base_extrinsic;
+			let len = 20_usize;
+			// Fits on its own, but not with 2 more for each of the 20 bytes.
+			let info = DispatchInfo {
+				call_weight: max_call_weight.set_proof_size(0) - Weight::from_parts(39, 0),
+				..Default::default()
+			};
+
+			assert_ok!(CheckWeight::<Test>::do_validate(&info, len));
+
+			DecodeRefTimePerByte::set(2);
+			assert_err!(
+				CheckWeight::<Test>::do_validate(&info, len),
+				InvalidTransaction::ExhaustsResources
+			);
+
+			DecodeRefTimePerByte::set(1);
+			assert_ok!(CheckWeight::<Test>::do_validate(&info, len));
+		})
+	}
+
+	/// An operational call with `code`, and the length of an extrinsic 20 bytes longer than the
+	/// code.
+	fn call_with_code(
+		call: impl FnOnce(Vec<u8>) -> crate::Call<Test>,
+		code_len: usize,
+	) -> (<Test as Config>::RuntimeCall, DispatchInfo, usize) {
+		let info = DispatchInfo {
+			call_weight: Weight::from_parts(100, 0),
+			class: DispatchClass::Operational,
+			..Default::default()
+		};
+		(call(vec![0; code_len]).into(), info, code_len + 20)
+	}
+
+	#[test]
+	fn authorized_upgrade_is_not_charged_for_decoding_its_code() {
+		let (upgrade, info, len) =
+			call_with_code(|code| crate::Call::apply_authorized_upgrade { code }, 100);
+		// The base weight, 2 for each of the 20 bytes that are not code, and the whole length as
+		// proof size.
+		let booked = info.total_weight() +
+			block_weights().get(DispatchClass::Operational).base_extrinsic +
+			Weight::from_parts(40, 120);
+
+		new_test_ext().execute_with(|| {
+			DecodeRefTimePerByte::set(2);
+			BlockWeight::<Test>::kill();
+			let block_size = System::block_size();
+
+			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+				Some(1).into(),
+				&upgrade,
+				&info,
+				len,
+				0
+			));
+			assert_eq!(*BlockWeight::<Test>::get().get(DispatchClass::Operational), booked);
+			assert_eq!(System::block_size(), block_size + len as u32);
+		});
+
+		new_test_ext().execute_with(|| {
+			DecodeRefTimePerByte::set(2);
+			BlockWeight::<Test>::kill();
+
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::bare_validate_and_prepare(&upgrade, &info, len));
+			assert_eq!(*BlockWeight::<Test>::get().get(DispatchClass::Operational), booked);
+		});
+	}
+
+	#[test]
+	fn authorized_upgrade_fits_where_its_length_would_not() {
+		new_test_ext().execute_with(|| {
+			// 2 for each of the 1044 bytes is more than the maximum extrinsic weight.
+			DecodeRefTimePerByte::set(2);
+			let (upgrade, info, len) =
+				call_with_code(|code| crate::Call::apply_authorized_upgrade { code }, 1024);
+			let (remark, ..) = call_with_code(|remark| crate::Call::remark { remark }, 1024);
+
+			assert_err!(
+				CheckWeight::<Test>(PhantomData)
+					.validate_and_prepare(Some(1).into(), &remark, &info, len, 0)
+					.map(|_| ()),
+				InvalidTransaction::ExhaustsResources
+			);
+			assert_err!(
+				<CheckWeight<Test> as TransactionExtension<<Test as Config>::RuntimeCall>>::bare_validate(
+					&remark, &info, len
+				),
+				InvalidTransaction::ExhaustsResources
+			);
+
+			assert_ok!(<CheckWeight<Test> as TransactionExtension<
+				<Test as Config>::RuntimeCall,
+			>>::bare_validate(&upgrade, &info, len));
+			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+				Some(1).into(),
+				&upgrade,
+				&info,
+				len,
+				0
+			));
+		})
+	}
+
+	#[test]
+	fn set_code_is_charged_for_its_whole_length() {
+		new_test_ext().execute_with(|| {
+			DecodeRefTimePerByte::set(2);
+			BlockWeight::<Test>::kill();
+			let (set_code, info, len) = call_with_code(|code| crate::Call::set_code { code }, 100);
+
+			assert_ok!(CheckWeight::<Test>(PhantomData).validate_and_prepare(
+				Some(1).into(),
+				&set_code,
+				&info,
+				len,
+				0
+			));
+			// The base weight, 2 for each of the 120 bytes, and the length as proof size.
+			assert_eq!(
+				*BlockWeight::<Test>::get().get(DispatchClass::Operational),
+				info.total_weight() +
+					block_weights().get(DispatchClass::Operational).base_extrinsic +
+					Weight::from_parts(240, 120)
+			);
+		})
+	}
+
+	#[test]
 	fn signed_ext_check_weight_actual_weight_higher_than_max_is_capped() {
 		new_test_ext().execute_with(|| {
 			let info =
@@ -944,19 +1257,14 @@ mod tests {
 		};
 
 		// when
-		assert_ok!(calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
+		assert_ok!(calculate_consumed_weight::<Test>(
 			&maximum_weight,
 			all_weight.clone(),
 			&mandatory1,
 			0
 		));
 		assert_err!(
-			calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-				&maximum_weight,
-				all_weight,
-				&mandatory2,
-				0
-			),
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight, &mandatory2, 0),
 			InvalidTransaction::ExhaustsResources
 		);
 	}
@@ -966,7 +1274,9 @@ mod tests {
 		new_test_ext().execute_with(|| {
 			// Test that check_extrinsic_weight properly includes length in proof size check
 			let weights = block_weights();
-			let max_extrinsic = weights.get(DispatchClass::Normal).max_extrinsic.unwrap();
+			let weights = weights.get(DispatchClass::Normal);
+			// The most the call may weigh: the limit without the base weight.
+			let max_extrinsic = weights.max_extrinsic.unwrap() - weights.base_extrinsic;
 
 			let max_proof_size = max_extrinsic.proof_size() as usize;
 			// Extrinsic weight that fits without length
@@ -1070,46 +1380,30 @@ mod tests {
 		};
 
 		// Using 0 length extrinsics.
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-			&maximum_weight,
-			all_weight.clone(),
-			&normal,
-			0,
-		)
-		.unwrap();
+		let consumed =
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight.clone(), &normal, 0)
+				.unwrap();
 
 		assert_eq!(consumed.total().saturating_sub(all_weight.total()), normal.total_weight());
 
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-			&maximum_weight,
-			all_weight.clone(),
-			&mandatory,
-			0,
-		)
-		.unwrap();
+		let consumed =
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight.clone(), &mandatory, 0)
+				.unwrap();
 		assert_eq!(consumed.total().saturating_sub(all_weight.total()), mandatory.total_weight());
 
 		// Using non zero length extrinsics.
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-			&maximum_weight,
-			all_weight.clone(),
-			&normal,
-			100,
-		)
-		.unwrap();
+		let consumed =
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight.clone(), &normal, 100)
+				.unwrap();
 		// Must account for the len in the proof size
 		assert_eq!(
 			consumed.total().saturating_sub(all_weight.total()),
 			normal.total_weight().add_proof_size(100)
 		);
 
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-			&maximum_weight,
-			all_weight.clone(),
-			&mandatory,
-			100,
-		)
-		.unwrap();
+		let consumed =
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight.clone(), &mandatory, 100)
+				.unwrap();
 		// Must account for the len in the proof size
 		assert_eq!(
 			consumed.total().saturating_sub(all_weight.total()),
@@ -1117,17 +1411,13 @@ mod tests {
 		);
 
 		// Using oversized zero length extrinsics.
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
-			&maximum_weight,
-			all_weight.clone(),
-			&normal,
-			2000,
-		);
+		let consumed =
+			calculate_consumed_weight::<Test>(&maximum_weight, all_weight.clone(), &normal, 2000);
 		// errors out
 		assert_eq!(consumed, Err(InvalidTransaction::ExhaustsResources.into()));
 
 		// Using oversized zero length extrinsics.
-		let consumed = calculate_consumed_weight::<<Test as Config>::RuntimeCall>(
+		let consumed = calculate_consumed_weight::<Test>(
 			&maximum_weight,
 			all_weight.clone(),
 			&mandatory,

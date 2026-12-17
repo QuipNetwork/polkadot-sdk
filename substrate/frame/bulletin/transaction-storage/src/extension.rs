@@ -29,6 +29,7 @@ use frame::{
 	prelude::*,
 	traits::{AsSystemOriginSigner, Implication, OriginTrait},
 };
+use frame_support::dispatch::DispatchInfo;
 
 type RuntimeCallOf<T> = <T as frame_system::Config>::RuntimeCall;
 
@@ -119,6 +120,12 @@ pub trait LeafValidator<T: Config> {
 
 	/// Contribution to the extension's declared weight for the top-level `call`.
 	fn leaf_weight(call: &RuntimeCallOf<T>) -> Weight;
+
+	/// Whether the top-level `call` carries its data as one blob. Such an extrinsic decodes as a
+	/// copy, so [`ValidateAuthorizedCalls`] gives its decode weight back.
+	fn is_blob_call(_call: &RuntimeCallOf<T>) -> bool {
+		false
+	}
 }
 
 #[impl_trait_for_tuples::impl_for_tuples(4)]
@@ -155,6 +162,15 @@ impl<T: Config> LeafValidator<T> for Tuple {
 		let mut weight = Weight::zero();
 		for_tuples!( #( weight = weight.saturating_add(Tuple::leaf_weight(call)); )* );
 		weight
+	}
+
+	fn is_blob_call(call: &RuntimeCallOf<T>) -> bool {
+		for_tuples!( #(
+			if Tuple::is_blob_call(call) {
+				return true;
+			}
+		)* );
+		false
 	}
 }
 
@@ -204,6 +220,10 @@ where
 			_ => Weight::zero(),
 		}
 	}
+
+	fn is_blob_call(call: &RuntimeCallOf<T>) -> bool {
+		matches!(call.is_sub_type(), Some(Call::store { .. } | Call::store_with_cid_config { .. }))
+	}
 }
 
 /// Validates authorization-gated Bulletin calls in a single walk over the call tree.
@@ -213,6 +233,10 @@ where
 /// combines the leaves' validity; `prepare()` repeats the walk consuming. The origin
 /// is rewritten once, after the walk, to [`Origin::Authorized`] with the last
 /// claimed scope. A store-only runtime wires `L = (StorageLeaves<Runtime>,)`.
+///
+/// `prepare()` also gives back the decode weight that `frame_system::CheckWeight` booked for
+/// an extrinsic whose call is a [`LeafValidator::is_blob_call`], so this extension has to come
+/// after `CheckWeight`.
 #[derive(Encode, Decode, DecodeWithMemTracking, scale_info::TypeInfo)]
 #[codec(encode_bound())]
 #[codec(decode_bound())]
@@ -287,7 +311,8 @@ where
 
 impl<Call, T, I, L> TransactionExtension<Call> for ValidateAuthorizedCalls<T, I, L>
 where
-	Call: Dispatchable<RuntimeOrigin = T::RuntimeOrigin> + Borrow<RuntimeCallOf<T>>,
+	Call: Dispatchable<RuntimeOrigin = T::RuntimeOrigin, Info = DispatchInfo>
+		+ Borrow<RuntimeCallOf<T>>,
 	T: Config + Send + Sync,
 	I: CallInspector<T> + Send + Sync + 'static,
 	L: LeafValidator<T> + Send + Sync + 'static,
@@ -356,12 +381,21 @@ where
 		val: Self::Val,
 		_origin: &T::RuntimeOrigin,
 		call: &Call,
-		_info: &DispatchInfoOf<Call>,
-		_len: usize,
+		info: &DispatchInfoOf<Call>,
+		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		let call: &RuntimeCallOf<T> = call.borrow();
-		let Some(who) = val else { return Ok(()) };
-		Self::walk(call, 0, &mut |leaf, depth| L::prepare_leaf(&who, leaf, depth))
+		if let Some(who) = val {
+			Self::walk(call, 0, &mut |leaf, depth| L::prepare_leaf(&who, leaf, depth))?;
+		}
+		// `CheckWeight` booked the decode weight for the length of the extrinsic.
+		if L::is_blob_call(call) {
+			let decode_weight = frame_system::Pallet::<T>::decode_extrinsic_weight(len);
+			frame_system::BlockWeight::<T>::mutate(|weight| {
+				weight.reduce(decode_weight, info.class)
+			});
+		}
+		Ok(())
 	}
 }
 

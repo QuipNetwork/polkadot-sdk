@@ -1,0 +1,61 @@
+title: Account for the weight of decoding an extrinsic
+doc:
+- audience: Runtime Dev
+  description: |-
+    `CheckWeight` now books `ExtensionsWeightInfo::decode_extrinsic(len)` for every extrinsic, as part of `frame_system::Pallet::base_extrinsic_weight(class, len)`, so base fees grow with length. `WeightsPerClass::max_extrinsic` now bounds the whole pre-dispatch weight, `base_extrinsic` included.
+
+    What to do:
+    - Benchmark `frame_system_extensions` again to get `decode_extrinsic`, which has no default.
+    - Return a batch call, such as `utility.batch`, from `frame_system_benchmarking::Config::batch_call`.
+    - Replace the deprecated `frame_system::calculate_consumed_extrinsic_weight` with `frame_system::extrinsic_pre_dispatch_weight`.
+    - If you set `max_extrinsic` by hand, add `base_extrinsic` to it.
+    - Generic code using `CheckWeight` with a call type other than `RuntimeCall` needs `IsSubType<frame_system::Call<Runtime>>` on it.
+    - Bulletin: put `ValidateAuthorizedCalls` after `CheckWeight` and add `pallet_bulletin_hop_promotion::PromotionLeaves` to its leaf validators.
+
+    The code of `system.apply_authorized_upgrade` is not charged decode weight.
+- audience: Runtime User
+  description: |-
+    The base fee of a transaction grows with its encoded length.
+crates:
+- name: frame-system
+  bump: major
+- name: frame-system-benchmarking
+  bump: minor
+- name: frame-executive
+  bump: none
+- name: pallet-transaction-payment
+  bump: patch
+- name: pallet-revive
+  bump: patch
+- name: cumulus-pallet-parachain-system
+  bump: patch
+- name: bridge-runtime-common
+  bump: patch
+- name: pallet-bulletin-transaction-storage
+  bump: minor
+- name: pallet-bulletin-hop-promotion
+  bump: minor
+- name: cumulus-pallet-weight-reclaim
+  bump: none
+- name: asset-hub-rococo-runtime
+  bump: patch
+- name: asset-hub-westend-runtime
+  bump: patch
+- name: bridge-hub-rococo-runtime
+  bump: patch
+- name: bridge-hub-westend-runtime
+  bump: patch
+- name: bp-bridge-hub-westend
+  bump: patch
+- name: collectives-westend-runtime
+  bump: patch
+- name: coretime-westend-runtime
+  bump: patch
+- name: glutton-westend-runtime
+  bump: patch
+- name: people-westend-runtime
+  bump: patch
+- name: rococo-runtime
+  bump: patch
+- name: westend-runtime
+  bump: patch

@@ -396,10 +396,44 @@ parameter_types! {
 	// Non-zero, so tests fail when a DB access is not charged.
 	pub const TestDbWeight: frame_support::weights::RuntimeDbWeight =
 		frame_support::weights::RuntimeDbWeight { read: 100, write: 300 };
+	/// Weight per byte of an extrinsic in [`SystemExtensionsWeight`].
+	pub static ExtrinsicByteWeight: Weight = Weight::zero();
+}
+
+/// Implements the named weight functions with the weights of `()`.
+macro_rules! weights_of_unit {
+	($($name:ident),* $(,)?) => {
+		$(
+			fn $name() -> Weight {
+				<() as frame_system::ExtensionsWeightInfo>::$name()
+			}
+		)*
+	};
+}
+
+/// The weights of `()`, with a decode weight of [`ExtrinsicByteWeight`] per byte of an extrinsic.
+pub struct SystemExtensionsWeight;
+impl frame_system::ExtensionsWeightInfo for SystemExtensionsWeight {
+	weights_of_unit!(
+		check_genesis,
+		check_mortality_mortal_transaction,
+		check_mortality_immortal_transaction,
+		check_non_zero_sender,
+		check_nonce,
+		check_spec_version,
+		check_tx_version,
+		check_weight,
+		weight_reclaim,
+	);
+
+	fn decode_extrinsic(l: u32) -> Weight {
+		ExtrinsicByteWeight::get().saturating_mul(l.into())
+	}
 }
 
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
+	type ExtensionsWeightInfo = SystemExtensionsWeight;
 	type Block = Block;
 	type BlockWeights = BlockWeights;
 	type DbWeight = TestDbWeight;

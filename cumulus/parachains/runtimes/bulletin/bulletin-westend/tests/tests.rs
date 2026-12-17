@@ -96,6 +96,7 @@ fn construct_extrinsic(
 			(
 				pallet_bulletin_transaction_storage::extension::StorageLeaves<Runtime>,
 				pallet_bulletin_data_renewal::extension::RenewalLeaves<Runtime>,
+				pallet_bulletin_hop_promotion::PromotionLeaves<Runtime>,
 			),
 		>::default(),
 		pallet_bulletin_transaction_storage::extension::AllowanceBasedPriority::<Runtime>::default(
@@ -925,6 +926,83 @@ fn promote_priority_is_below_store_and_renew() {
 	let renew = <Runtime as pallet_bulletin_data_renewal::Config>::RenewTxParams::get().priority;
 	assert!(promote < store, "promote ({promote}) must be below store priority ({store})");
 	assert!(promote < renew, "promote ({promote}) must be below renew priority ({renew})");
+}
+
+/// Applies `call` and returns the reference time it leaves booked in the normal class, and the
+/// decode weight for the length of its extrinsic.
+fn booked_and_decode_ref_time(
+	account: Option<sp_core::sr25519::Pair>,
+	call: RuntimeCall,
+) -> (u64, u64) {
+	let normal_ref_time = || {
+		System::block_weight()
+			.get(frame_support::dispatch::DispatchClass::Normal)
+			.ref_time()
+	};
+	let xt = construct_extrinsic(account, call).unwrap();
+	let len = xt.encode().len();
+	let before = normal_ref_time();
+	assert_ok_ok(bulletin_westend_runtime::Executive::apply_extrinsic(xt));
+	(
+		normal_ref_time() - before,
+		frame_system::Pallet::<Runtime>::decode_extrinsic_weight(len).ref_time(),
+	)
+}
+
+/// A store or a promotion is one blob, which decodes as a copy, so it does not keep the decode
+/// weight. Any other call does.
+#[test]
+fn blob_calls_give_the_decode_weight_back() {
+	sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+		.execute_with(|| {
+			use frame_support::traits::fungible::Mutate;
+			const BLOB_SIZE: usize = 1024 * 1024;
+			let alice = Sr25519Keyring::Alice;
+			let who: AccountId = alice.to_account_id();
+			assert_ok!(TransactionStorage::authorize_account(
+				RuntimeOrigin::root(),
+				who.clone(),
+				0,
+				4 * BLOB_SIZE as u64
+			));
+			Balances::mint_into(&who, 1_000_000_000_000_000).unwrap();
+			advance_block();
+
+			let (booked, decode) = booked_and_decode_ref_time(
+				Some(alice.pair()),
+				RuntimeCall::TransactionStorage(TxStorageCall::<Runtime>::store {
+					data: vec![1u8; BLOB_SIZE],
+				}),
+			);
+			assert!(decode > 0);
+			assert!(booked < decode, "a store keeps {booked} of a decode weight of {decode}");
+
+			let data = vec![2u8; BLOB_SIZE];
+			let submit_timestamp = 1_700_000_000_000;
+			pallet_timestamp::Now::<Runtime>::put(submit_timestamp);
+			let signature = alice.sign(&pallet_bulletin_hop_promotion::signing_payload(
+				&sp_io::hashing::blake2_256(&data),
+				submit_timestamp,
+			));
+			let (booked, decode) = booked_and_decode_ref_time(
+				None,
+				RuntimeCall::HopPromotion(
+					pallet_bulletin_hop_promotion::Call::<Runtime>::promote {
+						signer: sp_runtime::MultiSigner::Sr25519(alice.public()),
+						signature: sp_runtime::MultiSignature::Sr25519(signature),
+						submit_timestamp,
+						data,
+					},
+				),
+			);
+			assert!(booked < decode, "a promotion keeps {booked} of a decode weight of {decode}");
+
+			let (booked, decode) = booked_and_decode_ref_time(
+				Some(alice.pair()),
+				RuntimeCall::System(frame_system::Call::remark { remark: vec![3u8; 100_000] }),
+			);
+			assert!(booked >= decode, "a remark keeps {booked} of a decode weight of {decode}");
+		});
 }
 
 /// Both tag on the bare content hash, and no pallet sees the other's params — the storage

@@ -155,11 +155,14 @@ const DEFAULT_NORMAL_RATIO: Perbill = Perbill::from_percent(75);
 /// `DispatchClass`-specific weight configuration.
 #[derive(Debug, Clone, codec::Encode, codec::Decode, TypeInfo)]
 pub struct WeightsPerClass {
-	/// Base weight of single extrinsic of given class.
+	/// Base weight of single extrinsic of given class, without the weight of decoding it.
 	pub base_extrinsic: Weight,
-	/// Maximal weight of single extrinsic. Should NOT include `base_extrinsic` cost.
+	/// Maximal weight of single extrinsic before dispatch, as
+	/// [`extrinsic_pre_dispatch_weight`] returns it.
 	///
 	/// `None` indicates that this class of extrinsics doesn't have a limit.
+	///
+	/// [`extrinsic_pre_dispatch_weight`]: crate::extrinsic_pre_dispatch_weight
 	pub max_extrinsic: Option<Weight>,
 	/// Block maximal total weight for all extrinsics of given class.
 	///
@@ -301,15 +304,12 @@ impl BlockWeights {
 			);
 			// Max extrinsic can't be greater than max_for_class.
 			error_assert!(
-				weights
-					.max_extrinsic
-					.unwrap_or(Weight::zero())
-					.all_lte(max_for_class.saturating_sub(base_for_class)),
+				weights.max_extrinsic.unwrap_or(Weight::zero()).all_lte(max_for_class),
 				&mut error,
 				"[{:?}] {:?} (max_extrinsic) can't be greater than {:?} (max for class)",
 				class,
 				weights.max_extrinsic,
-				max_for_class.saturating_sub(base_for_class),
+				max_for_class,
 			);
 			// Max extrinsic should not be 0
 			error_assert!(
@@ -475,10 +475,8 @@ impl BlockWeightsBuilder {
 			for class in DispatchClass::all() {
 				let per_class = weights.per_class.get_mut(*class);
 				if per_class.max_extrinsic.is_none() && init_cost.is_some() {
-					per_class.max_extrinsic = per_class
-						.max_total
-						.map(|x| x.saturating_sub(init_weight))
-						.map(|x| x.saturating_sub(per_class.base_extrinsic));
+					per_class.max_extrinsic =
+						per_class.max_total.map(|x| x.saturating_sub(init_weight));
 				}
 			}
 		}
@@ -513,5 +511,25 @@ mod tests {
 		assert_eq!(*length.max.get(DispatchClass::Operational), 1_000);
 		assert_eq!(*length.max.get(DispatchClass::Mandatory), 1_000);
 		assert!(length.max_header_size.is_none());
+	}
+
+	#[test]
+	fn max_extrinsic_is_derived_with_the_base_extrinsic_weight() {
+		let weights = BlockWeights::builder()
+			.base_block(Weight::zero())
+			.for_class(DispatchClass::all(), |weights| {
+				weights.base_extrinsic = Weight::from_parts(5, 0);
+			})
+			.for_class(DispatchClass::non_mandatory(), |weights| {
+				weights.max_total = Some(Weight::from_parts(1_000, 1_000));
+			})
+			.avg_block_initialization(Perbill::from_percent(10))
+			.build_or_panic();
+
+		// A tenth of the block is kept for its initialization, nothing for the base weight.
+		for class in DispatchClass::non_mandatory() {
+			assert_eq!(weights.get(*class).max_extrinsic, Some(Weight::from_parts(900, 900)));
+		}
+		assert_eq!(weights.get(DispatchClass::Mandatory).max_extrinsic, None);
 	}
 }

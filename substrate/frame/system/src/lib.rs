@@ -169,6 +169,8 @@ pub mod weights;
 
 pub mod migrations;
 
+#[allow(deprecated)]
+pub use extensions::check_weight::calculate_consumed_extrinsic_weight;
 pub use extensions::{
 	authorize_call::AuthorizeCall,
 	check_genesis::CheckGenesis,
@@ -177,7 +179,7 @@ pub use extensions::{
 	check_nonce::{CheckNonce, ValidNonceInfo},
 	check_spec_version::CheckSpecVersion,
 	check_tx_version::CheckTxVersion,
-	check_weight::{calculate_consumed_extrinsic_weight, CheckWeight},
+	check_weight::{extrinsic_pre_dispatch_weight, CheckWeight},
 	weight_reclaim::WeightReclaim,
 	weights::SubstrateWeight as SubstrateExtensionsWeight,
 	WeightInfo as ExtensionsWeightInfo,
@@ -306,7 +308,7 @@ pub mod pallet {
 	/// Default implementations of [`DefaultConfig`], which can be used to implement [`Config`].
 	pub mod config_preludes {
 		use super::{inject_runtime_type, DefaultConfig};
-		use frame_support::{derive_impl, traits::Get};
+		use frame_support::{derive_impl, traits::Get, weights::Weight};
 
 		/// A predefined adapter that covers `BlockNumberFor<T>` for `Config::Block::BlockNumber` of
 		/// the types `u32`, `u64`, and `u128`.
@@ -317,6 +319,49 @@ pub mod pallet {
 		impl<I: From<u32>, C: Get<u32>> Get<I> for TestBlockHashCount<C> {
 			fn get() -> I {
 				C::get().into()
+			}
+		}
+
+		/// The weights of `()`, with `RefTimePerByte` as the reference time of decoding one byte
+		/// of an extrinsic.
+		///
+		/// It is zero by default, so the length of an extrinsic does not change the fees and
+		/// weights tests expect.
+		pub struct TestExtensionsWeight<RefTimePerByte = ()>(
+			core::marker::PhantomData<RefTimePerByte>,
+		);
+		impl<RefTimePerByte: Get<u64>> crate::ExtensionsWeightInfo
+			for TestExtensionsWeight<RefTimePerByte>
+		{
+			fn check_genesis() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_genesis()
+			}
+			fn check_mortality_mortal_transaction() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_mortality_mortal_transaction()
+			}
+			fn check_mortality_immortal_transaction() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_mortality_immortal_transaction()
+			}
+			fn check_non_zero_sender() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_non_zero_sender()
+			}
+			fn check_nonce() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_nonce()
+			}
+			fn check_spec_version() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_spec_version()
+			}
+			fn check_tx_version() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_tx_version()
+			}
+			fn check_weight() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_weight()
+			}
+			fn weight_reclaim() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::weight_reclaim()
+			}
+			fn decode_extrinsic(l: u32) -> Weight {
+				Weight::from_parts(RefTimePerByte::get().saturating_mul(l.into()), 0)
 			}
 		}
 
@@ -340,7 +385,7 @@ pub mod pallet {
 			type OnNewAccount = ();
 			type OnKilledAccount = ();
 			type SystemWeightInfo = ();
-			type ExtensionsWeightInfo = ();
+			type ExtensionsWeightInfo = TestExtensionsWeight;
 			type SS58Prefix = ();
 			type Version = ();
 			type BlockWeights = ();
@@ -2350,6 +2395,19 @@ impl<T: Config> Pallet<T> {
 	/// Increment a particular account's nonce by 1.
 	pub fn inc_account_nonce(who: impl EncodeLike<T::AccountId>) {
 		Account::<T>::mutate(who, |a| a.nonce += T::Nonce::one());
+	}
+
+	/// The base extrinsic weight of `class` plus [`Self::decode_extrinsic_weight`].
+	pub fn base_extrinsic_weight(class: DispatchClass, len: usize) -> Weight {
+		T::BlockWeights::get()
+			.get(class)
+			.base_extrinsic
+			.saturating_add(Self::decode_extrinsic_weight(len))
+	}
+
+	/// The weight of decoding an extrinsic of `len` bytes.
+	pub fn decode_extrinsic_weight(len: usize) -> Weight {
+		T::ExtensionsWeightInfo::decode_extrinsic(u32::try_from(len).unwrap_or(u32::MAX))
 	}
 
 	/// Note what the extrinsic data of the current extrinsic index is.
