@@ -65,15 +65,16 @@ pub struct UncheckedExtrinsic<
 	Signature,
 	E: EthExtra,
 	const MAX_CALL_SIZE: usize = DEFAULT_MAX_CALL_SIZE,
->(
-	pub generic::UncheckedExtrinsic<
-		Address,
-		CallOf<E::Config>,
-		Signature,
-		E::Extension,
-		MAX_CALL_SIZE,
-	>,
-);
+>(pub Inner<Address, Signature, E, MAX_CALL_SIZE>);
+
+/// The extrinsic [`UncheckedExtrinsic`] wraps.
+type Inner<Address, Signature, E, const MAX_CALL_SIZE: usize> = generic::UncheckedExtrinsic<
+	Address,
+	CallOf<<E as EthExtra>::Config>,
+	Signature,
+	<E as EthExtra>::Extension,
+	MAX_CALL_SIZE,
+>;
 
 impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> TypeInfo
 	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
