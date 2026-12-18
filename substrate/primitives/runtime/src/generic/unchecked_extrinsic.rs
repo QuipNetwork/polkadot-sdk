@@ -291,15 +291,15 @@ impl<
 /// `Vec<u8>`, but requires some logic to extract the signature and payload.
 ///
 /// See [`UncheckedExtrinsic::encode`] and [`UncheckedExtrinsic::decode`].
-impl<Address, Call, Signature, Extension> TypeInfo
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize> TypeInfo
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	Address: StaticTypeInfo,
 	Call: StaticTypeInfo,
 	Signature: StaticTypeInfo,
 	Extension: StaticTypeInfo,
 {
-	type Identity = UncheckedExtrinsic<Address, Call, Signature, Extension>;
+	type Identity = UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>;
 
 	fn type_info() -> Type {
 		Type::builder()
@@ -444,8 +444,8 @@ impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize>
 	}
 }
 
-impl<Address, Call, Signature, Extension> ExtrinsicLike
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize> ExtrinsicLike
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 {
 	fn is_signed(&self) -> Option<bool> {
 		Some(matches!(self.preamble, Preamble::Signed(..)))
@@ -456,8 +456,8 @@ impl<Address, Call, Signature, Extension> ExtrinsicLike
 	}
 }
 
-impl<Address, Call, Signature, Extra> ExtrinsicCall
-	for UncheckedExtrinsic<Address, Call, Signature, Extra>
+impl<Address, Call, Signature, Extra, const MAX_CALL_SIZE: usize> ExtrinsicCall
+	for UncheckedExtrinsic<Address, Call, Signature, Extra, MAX_CALL_SIZE>
 {
 	type Call = Call;
 
@@ -474,8 +474,9 @@ impl<Address, Call, Signature, Extra> ExtrinsicCall
 // transactions by adding an extension to validate signatures, as they are currently validated in
 // the `Checkable` implementation for `Signed` transactions.
 
-impl<LookupSource, AccountId, Call, Signature, Extension, Lookup> Checkable<Lookup>
-	for UncheckedExtrinsic<LookupSource, Call, Signature, Extension>
+impl<LookupSource, AccountId, Call, Signature, Extension, Lookup, const MAX_CALL_SIZE: usize>
+	Checkable<Lookup>
+	for UncheckedExtrinsic<LookupSource, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	LookupSource: Member + MaybeDisplay,
 	Call: Encode + Member + Dispatchable,
@@ -536,15 +537,25 @@ where
 	}
 }
 
-impl<Address, Call: Dispatchable, Signature, Extension: TransactionExtension<Call>>
-	ExtrinsicMetadata for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		Address,
+		Call: Dispatchable,
+		Signature,
+		Extension: TransactionExtension<Call>,
+		const MAX_CALL_SIZE: usize,
+	> ExtrinsicMetadata for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 {
 	const VERSIONS: &'static [u8] = &[LEGACY_EXTRINSIC_FORMAT_VERSION, EXTRINSIC_FORMAT_VERSION];
 	type TransactionExtensions = Extension;
 }
 
-impl<Address, Call: Dispatchable, Signature, Extension: TransactionExtension<Call>>
-	UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		Address,
+		Call: Dispatchable,
+		Signature,
+		Extension: TransactionExtension<Call>,
+		const MAX_CALL_SIZE: usize,
+	> UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 {
 	/// Returns the weight of the extension of this transaction, if present. If the transaction
 	/// doesn't use any extension, the weight returned is equal to zero.
@@ -575,8 +586,8 @@ where
 }
 
 #[docify::export(unchecked_extrinsic_encode_impl)]
-impl<Address, Call, Signature, Extension> Encode
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize> Encode
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	Preamble<Address, Signature, Extension>: Encode,
 	Call: Encode,
@@ -597,8 +608,8 @@ where
 	}
 }
 
-impl<Address, Call, Signature, Extension> EncodeLike
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize> EncodeLike
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	Address: Encode,
 	Signature: Encode,
@@ -608,8 +619,13 @@ where
 }
 
 #[cfg(feature = "serde")]
-impl<Address: Encode, Signature: Encode, Call: Encode, Extension: Encode> serde::Serialize
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		Address: Encode,
+		Signature: Encode,
+		Call: Encode,
+		Extension: Encode,
+		const MAX_CALL_SIZE: usize,
+	> serde::Serialize for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 {
 	fn serialize<S>(&self, seq: S) -> Result<S::Ok, S::Error>
 	where
@@ -620,8 +636,15 @@ impl<Address: Encode, Signature: Encode, Call: Encode, Extension: Encode> serde:
 }
 
 #[cfg(feature = "serde")]
-impl<'a, Address: Decode, Signature: Decode, Call: DecodeWithMemTracking, Extension: Decode>
-	serde::Deserialize<'a> for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		'a,
+		Address: Decode,
+		Signature: Decode,
+		Call: DecodeWithMemTracking,
+		Extension: Decode,
+		const MAX_CALL_SIZE: usize,
+	> serde::Deserialize<'a>
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 {
 	fn deserialize<D>(de: D) -> Result<Self, D::Error>
 	where
@@ -726,13 +749,15 @@ where
 {
 }
 
-impl<Address, Call, Signature, Extension>
-	From<UncheckedExtrinsic<Address, Call, Signature, Extension>> for OpaqueExtrinsic
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize>
+	From<UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>> for OpaqueExtrinsic
 where
 	Preamble<Address, Signature, Extension>: Encode,
 	Call: Encode,
 {
-	fn from(extrinsic: UncheckedExtrinsic<Address, Call, Signature, Extension>) -> Self {
+	fn from(
+		extrinsic: UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>,
+	) -> Self {
 		Self::from_blob(extrinsic.encode_without_prefix())
 	}
 }
@@ -1234,6 +1259,35 @@ mod tests {
 			Ex::decode(&mut &encoded[..]).unwrap_err().to_string(),
 			"Could not decode `FakeDispatchable.0`:\n\tHeap memory limit exceeded while decoding\n"
 		);
+	}
+
+	/// A non-default `MAX_CALL_SIZE`: the extrinsic is usable at it (encodes, decodes, checks),
+	/// the limit is its own rather than the default, and the type's metadata is the default's.
+	#[test]
+	fn non_default_max_call_size_is_honoured() {
+		const LIMIT: usize = 1024;
+		type SmallEx = UncheckedExtrinsic<TestAccountId, TestCall, TestSig, DummyExtension, LIMIT>;
+
+		// At the limit: decodes, and encodes as the default-limit extrinsic does.
+		let ux = SmallEx::new_bare(Call::Raw(vec![0u8; LIMIT]).into());
+		let encoded = ux.encode();
+		assert_eq!(encoded, Ex::new_bare(Call::Raw(vec![0u8; LIMIT]).into()).encode());
+		assert_eq!(SmallEx::decode(&mut &encoded[..]), Ok(ux.clone()));
+		assert_eq!(
+			ux.check(&IdentityLookup::<TestAccountId>::default()),
+			Ok(CEx { format: ExtrinsicFormat::Bare, function: Call::Raw(vec![0u8; LIMIT]).into() })
+		);
+
+		// One byte over: fails for this limit, while the default limit still decodes it.
+		let encoded = SmallEx::new_bare(Call::Raw(vec![0u8; LIMIT + 1]).into()).encode();
+		assert_eq!(
+			SmallEx::decode(&mut &encoded[..]).unwrap_err().to_string(),
+			"Could not decode `FakeDispatchable.0`:\n\tHeap memory limit exceeded while decoding\n"
+		);
+		assert!(Ex::decode(&mut &encoded[..]).is_ok());
+
+		// The limit is not part of the type's metadata.
+		assert_eq!(SmallEx::type_info(), Ex::type_info());
 	}
 
 	/// Ensures that a decoded extrinsic encodes to the exact same encoded bytes from what it was
