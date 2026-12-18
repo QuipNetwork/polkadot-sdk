@@ -699,8 +699,15 @@ impl<'a, E: Ext, M: ?Sized + Memory<E::T>> Runtime<'a, E, M> {
 		let input_data = if flags.contains(CallFlags::CLONE_INPUT) {
 			let input = self.input_data.as_ref().ok_or(Error::<E::T>::InputForwarded)?;
 			charge_gas!(self, RuntimeCosts::CallInputCloned(input.len() as u32))?;
+			if precompile.is_some() {
+				charge_gas!(self, RuntimeCosts::PrecompileDecode(input.len() as u32))?;
+			}
 			input.clone()
 		} else if flags.contains(CallFlags::FORWARD_INPUT) {
+			if precompile.is_some() {
+				let input = self.input_data.as_ref().ok_or(Error::<E::T>::InputForwarded)?;
+				charge_gas!(self, RuntimeCosts::PrecompileDecode(input.len() as u32))?;
+			}
 			self.input_data.take().ok_or(Error::<E::T>::InputForwarded)?
 		} else {
 			if precompile.is_some() {
