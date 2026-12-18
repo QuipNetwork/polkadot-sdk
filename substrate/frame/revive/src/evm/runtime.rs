@@ -16,33 +16,33 @@
 // limitations under the License.
 //! Runtime types for integrating `pallet-revive` with the EVM.
 use crate::{
-	AccountIdOf, AddressMapper, BalanceOf, CallOf, Config, LOG_TARGET, Pallet, Zero,
 	evm::{
-		CreateCallMode,
 		api::{GenericTransaction, TransactionSigned},
 		fees::InfoT,
+		CreateCallMode,
 	},
+	AccountIdOf, AddressMapper, BalanceOf, CallOf, Config, Pallet, Zero, LOG_TARGET,
 };
 use codec::{Decode, DecodeWithMemTracking, Encode};
 use frame_support::{
 	dispatch::{DispatchInfo, GetDispatchInfo},
 	traits::{
-		InherentBuilder, IsSubType, SignedTransactionBuilder,
 		fungible::Balanced,
 		tokens::{Fortitude, Precision, Preservation},
+		InherentBuilder, IsSubType, SignedTransactionBuilder,
 	},
 };
 use pallet_transaction_payment::Config as TxConfig;
 use scale_info::{StaticTypeInfo, TypeInfo};
 use sp_core::U256;
 use sp_runtime::{
-	Debug, OpaqueExtrinsic, Weight,
-	generic::{self, CheckedExtrinsic, ExtrinsicFormat},
+	generic::{self, CheckedExtrinsic, ExtrinsicFormat, DEFAULT_MAX_CALL_SIZE},
 	traits::{
 		Checkable, ExtrinsicCall, ExtrinsicLike, ExtrinsicMetadata, LazyExtrinsic,
 		TransactionExtension,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError},
+	Debug, OpaqueExtrinsic, Weight,
 };
 
 /// Used to set the weight limit argument of a `eth_call` or `eth_instantiate_with_code` call.
@@ -55,57 +55,98 @@ pub trait SetWeightLimit {
 
 /// Wraps [`generic::UncheckedExtrinsic`] to support checking unsigned
 /// [`crate::Call::eth_transact`] extrinsic.
+///
+/// `MAX_CALL_SIZE` is passed to the wrapped extrinsic: the most heap its call may count while
+/// decoding. It defaults to [`DEFAULT_MAX_CALL_SIZE`], as the wrapped extrinsic's does, and is
+/// not part of the type's metadata.
 #[derive(Encode, Decode, DecodeWithMemTracking, Clone, PartialEq, Eq, Debug)]
-pub struct UncheckedExtrinsic<Address, Signature, E: EthExtra>(
-	pub generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>,
+pub struct UncheckedExtrinsic<
+	Address,
+	Signature,
+	E: EthExtra,
+	const MAX_CALL_SIZE: usize = DEFAULT_MAX_CALL_SIZE,
+>(
+	pub  generic::UncheckedExtrinsic<
+		Address,
+		CallOf<E::Config>,
+		Signature,
+		E::Extension,
+		MAX_CALL_SIZE,
+	>,
 );
 
-impl<Address, Signature, E: EthExtra> TypeInfo for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> TypeInfo
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 where
 	Address: StaticTypeInfo,
 	Signature: StaticTypeInfo,
 	E::Extension: StaticTypeInfo,
 {
-	type Identity =
-		generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>;
+	type Identity = generic::UncheckedExtrinsic<
+		Address,
+		CallOf<E::Config>,
+		Signature,
+		E::Extension,
+		MAX_CALL_SIZE,
+	>;
 	fn type_info() -> scale_info::Type {
-		generic::UncheckedExtrinsic::<Address, CallOf<E::Config>, Signature, E::Extension>::type_info()
+		generic::UncheckedExtrinsic::<
+			Address,
+			CallOf<E::Config>,
+			Signature,
+			E::Extension,
+			MAX_CALL_SIZE,
+		>::type_info()
 	}
 }
 
-impl<Address, Signature, E: EthExtra>
-	From<generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>>
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
+	From<
+		generic::UncheckedExtrinsic<
+			Address,
+			CallOf<E::Config>,
+			Signature,
+			E::Extension,
+			MAX_CALL_SIZE,
+		>,
+	> for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn from(
-		utx: generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>,
+		utx: generic::UncheckedExtrinsic<
+			Address,
+			CallOf<E::Config>,
+			Signature,
+			E::Extension,
+			MAX_CALL_SIZE,
+		>,
 	) -> Self {
 		Self(utx)
 	}
 }
 
-impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra> ExtrinsicLike
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra, const MAX_CALL_SIZE: usize> ExtrinsicLike
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn is_bare(&self) -> bool {
 		ExtrinsicLike::is_bare(&self.0)
 	}
 }
 
-impl<Address, Signature, E: EthExtra> ExtrinsicMetadata
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> ExtrinsicMetadata
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	const VERSIONS: &'static [u8] = generic::UncheckedExtrinsic::<
 		Address,
 		CallOf<E::Config>,
 		Signature,
 		E::Extension,
+		MAX_CALL_SIZE,
 	>::VERSIONS;
 	type TransactionExtensions = E::Extension;
 }
 
-impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra> ExtrinsicCall
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra, const MAX_CALL_SIZE: usize> ExtrinsicCall
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	type Call = CallOf<E::Config>;
 
@@ -118,19 +159,24 @@ impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra> ExtrinsicCall
 	}
 }
 
-impl<LookupSource, Signature, E, Lookup> Checkable<Lookup>
-	for UncheckedExtrinsic<LookupSource, Signature, E>
+impl<LookupSource, Signature, E, Lookup, const MAX_CALL_SIZE: usize> Checkable<Lookup>
+	for UncheckedExtrinsic<LookupSource, Signature, E, MAX_CALL_SIZE>
 where
 	E: EthExtra,
 	Self: Encode,
 	<E::Config as frame_system::Config>::Nonce: TryFrom<U256>,
 	CallOf<E::Config>: SetWeightLimit,
 	// required by Checkable for `generic::UncheckedExtrinsic`
-	generic::UncheckedExtrinsic<LookupSource, CallOf<E::Config>, Signature, E::Extension>:
-		Checkable<
-				Lookup,
-				Checked = CheckedExtrinsic<AccountIdOf<E::Config>, CallOf<E::Config>, E::Extension>,
-			>,
+	generic::UncheckedExtrinsic<
+		LookupSource,
+		CallOf<E::Config>,
+		Signature,
+		E::Extension,
+		MAX_CALL_SIZE,
+	>: Checkable<
+		Lookup,
+		Checked = CheckedExtrinsic<AccountIdOf<E::Config>, CallOf<E::Config>, E::Extension>,
+	>,
 {
 	type Checked = CheckedExtrinsic<AccountIdOf<E::Config>, CallOf<E::Config>, E::Extension>;
 
@@ -158,16 +204,16 @@ where
 	}
 }
 
-impl<Address, Signature, E: EthExtra> GetDispatchInfo
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> GetDispatchInfo
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn get_dispatch_info(&self) -> DispatchInfo {
 		self.0.get_dispatch_info()
 	}
 }
 
-impl<Address: Encode, Signature: Encode, E: EthExtra> serde::Serialize
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address: Encode, Signature: Encode, E: EthExtra, const MAX_CALL_SIZE: usize> serde::Serialize
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn serialize<S>(&self, seq: S) -> Result<S::Ok, S::Error>
 	where
@@ -177,8 +223,8 @@ impl<Address: Encode, Signature: Encode, E: EthExtra> serde::Serialize
 	}
 }
 
-impl<'a, Address: Decode, Signature: Decode, E: EthExtra> serde::Deserialize<'a>
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<'a, Address: Decode, Signature: Decode, E: EthExtra, const MAX_CALL_SIZE: usize>
+	serde::Deserialize<'a> for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn deserialize<D>(de: D) -> Result<Self, D::Error>
 	where
@@ -190,8 +236,8 @@ impl<'a, Address: Decode, Signature: Decode, E: EthExtra> serde::Deserialize<'a>
 	}
 }
 
-impl<Address, Signature, E: EthExtra> SignedTransactionBuilder
-	for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> SignedTransactionBuilder
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
@@ -211,7 +257,8 @@ where
 	}
 }
 
-impl<Address, Signature, E: EthExtra> InherentBuilder for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> InherentBuilder
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
@@ -222,21 +269,23 @@ where
 	}
 }
 
-impl<Address, Signature, E: EthExtra> From<UncheckedExtrinsic<Address, Signature, E>>
-	for OpaqueExtrinsic
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
+	From<UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>> for OpaqueExtrinsic
 where
 	Address: Encode,
 	Signature: Encode,
 	E::Extension: Encode,
 {
-	fn from(extrinsic: UncheckedExtrinsic<Address, Signature, E>) -> Self {
+	fn from(extrinsic: UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>) -> Self {
 		extrinsic.0.into()
 	}
 }
 
-impl<Address, Signature, E: EthExtra> LazyExtrinsic for UncheckedExtrinsic<Address, Signature, E>
+impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> LazyExtrinsic
+	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 where
-	generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>: LazyExtrinsic,
+	generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension, MAX_CALL_SIZE>:
+		LazyExtrinsic,
 {
 	fn decode_unprefixed(data: &[u8]) -> Result<Self, codec::Error> {
 		Ok(Self(LazyExtrinsic::decode_unprefixed(data)?))
@@ -372,12 +421,12 @@ pub trait EthExtra {
 mod test {
 	use super::*;
 	use crate::{
-		EthTransactInfo, RUNTIME_PALLETS_ADDR, Weight,
 		evm::*,
 		test_utils::*,
 		tests::{
 			Address, ExtBuilder, RuntimeCall, RuntimeOrigin, SignedExtra, Test, UncheckedExtrinsic,
 		},
+		EthTransactInfo, Weight, RUNTIME_PALLETS_ADDR,
 	};
 	use frame_support::{error::LookupError, traits::fungible::Mutate};
 	use pallet_revive_fixtures::compile_module;
@@ -396,6 +445,41 @@ mod test {
 				_ => Err(LookupError),
 			}
 		}
+	}
+
+	/// At a non-default `MAX_CALL_SIZE` the wrapper decodes up to its own limit, encodes and
+	/// checks as the default does, and has the default wrapper's metadata.
+	#[test]
+	fn non_default_max_call_size_is_honoured() {
+		const LIMIT: usize = 1024;
+		type SmallUxt = super::UncheckedExtrinsic<
+			Address,
+			crate::tests::Signature,
+			crate::tests::EthExtraImpl,
+			LIMIT,
+		>;
+		// A remark's call counts its bytes, and nothing else, against the limit.
+		let remark = |n: usize| -> RuntimeCall {
+			frame_system::Call::remark { remark: vec![0u8; n] }.into()
+		};
+
+		let ux: SmallUxt = generic::UncheckedExtrinsic::new_bare(remark(LIMIT)).into();
+		let encoded = ux.encode();
+		let default: UncheckedExtrinsic =
+			generic::UncheckedExtrinsic::new_bare(remark(LIMIT)).into();
+		assert_eq!(encoded, default.encode());
+		assert_eq!(SmallUxt::decode(&mut &encoded[..]), Ok(ux.clone()));
+		assert!(ux.check(&TestContext).is_ok());
+
+		// One byte over: fails for this limit, while the default wrapper still decodes it.
+		let over: UncheckedExtrinsic =
+			generic::UncheckedExtrinsic::new_bare(remark(LIMIT + 1)).into();
+		let encoded = over.encode();
+		let err = SmallUxt::decode(&mut &encoded[..]).unwrap_err().to_string();
+		assert!(err.contains("Heap memory limit exceeded"), "{err}");
+		assert_eq!(UncheckedExtrinsic::decode(&mut &encoded[..]), Ok(over));
+
+		assert_eq!(SmallUxt::type_info(), UncheckedExtrinsic::type_info());
 	}
 
 	/// A builder for creating an unchecked extrinsic, and test that the check function works.
