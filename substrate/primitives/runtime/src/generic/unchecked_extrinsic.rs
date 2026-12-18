@@ -1273,18 +1273,24 @@ mod tests {
 		let encoded = ux.encode();
 		assert_eq!(encoded, Ex::new_bare(Call::Raw(vec![0u8; LIMIT]).into()).encode());
 		assert_eq!(SmallEx::decode(&mut &encoded[..]), Ok(ux.clone()));
+		// Block import decodes through `LazyExtrinsic`, from the unprefixed bytes.
+		assert_eq!(SmallEx::decode_unprefixed(&ux.encode_without_prefix()), Ok(ux.clone()));
 		assert_eq!(
 			ux.check(&IdentityLookup::<TestAccountId>::default()),
 			Ok(CEx { format: ExtrinsicFormat::Bare, function: Call::Raw(vec![0u8; LIMIT]).into() })
 		);
 
-		// One byte over: fails for this limit, while the default limit still decodes it.
-		let encoded = SmallEx::new_bare(Call::Raw(vec![0u8; LIMIT + 1]).into()).encode();
-		assert_eq!(
-			SmallEx::decode(&mut &encoded[..]).unwrap_err().to_string(),
-			"Could not decode `FakeDispatchable.0`:\n\tHeap memory limit exceeded while decoding\n"
-		);
+		// One byte over: fails for this limit, while the default limit still decodes it, on both
+		// paths.
+		let over = SmallEx::new_bare(Call::Raw(vec![0u8; LIMIT + 1]).into());
+		let encoded = over.encode();
+		let heap_limit =
+			"Could not decode `FakeDispatchable.0`:\n\tHeap memory limit exceeded while decoding\n";
+		assert_eq!(SmallEx::decode(&mut &encoded[..]).unwrap_err().to_string(), heap_limit);
 		assert!(Ex::decode(&mut &encoded[..]).is_ok());
+		let unprefixed = over.encode_without_prefix();
+		assert_eq!(SmallEx::decode_unprefixed(&unprefixed).unwrap_err().to_string(), heap_limit);
+		assert!(Ex::decode_unprefixed(&unprefixed).is_ok());
 
 		// The limit is not part of the type's metadata.
 		assert_eq!(SmallEx::type_info(), Ex::type_info());

@@ -469,6 +469,13 @@ mod test {
 			generic::UncheckedExtrinsic::new_bare(remark(LIMIT)).into();
 		assert_eq!(encoded, default.encode());
 		assert_eq!(SmallUxt::decode(&mut &encoded[..]), Ok(ux.clone()));
+		// Block import decodes through `LazyExtrinsic`, from the bytes after the length prefix.
+		let unprefixed = |bytes: &[u8]| -> alloc::vec::Vec<u8> {
+			let mut input = bytes;
+			codec::Compact::<u32>::decode(&mut input).expect("a length prefix");
+			input.to_vec()
+		};
+		assert_eq!(SmallUxt::decode_unprefixed(&unprefixed(&encoded)), Ok(ux.clone()));
 		assert!(ux.check(&TestContext).is_ok());
 
 		// One byte over: fails for this limit, while the default wrapper still decodes it.
@@ -477,7 +484,10 @@ mod test {
 		let encoded = over.encode();
 		let err = SmallUxt::decode(&mut &encoded[..]).unwrap_err().to_string();
 		assert!(err.contains("Heap memory limit exceeded"), "{err}");
-		assert_eq!(UncheckedExtrinsic::decode(&mut &encoded[..]), Ok(over));
+		assert_eq!(UncheckedExtrinsic::decode(&mut &encoded[..]), Ok(over.clone()));
+		let err = SmallUxt::decode_unprefixed(&unprefixed(&encoded)).unwrap_err().to_string();
+		assert!(err.contains("Heap memory limit exceeded"), "{err}");
+		assert_eq!(UncheckedExtrinsic::decode_unprefixed(&unprefixed(&encoded)), Ok(over));
 
 		assert_eq!(SmallUxt::type_info(), UncheckedExtrinsic::type_info());
 	}
