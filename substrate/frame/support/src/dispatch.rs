@@ -407,8 +407,13 @@ where
 }
 
 /// Implementation for unchecked extrinsic.
-impl<Address, Call: Dispatchable, Signature, Extension: TransactionExtension<Call>> GetDispatchInfo
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		Address,
+		Call: Dispatchable,
+		Signature,
+		Extension: TransactionExtension<Call>,
+		const MAX_CALL_SIZE: usize,
+	> GetDispatchInfo for UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	Call: GetDispatchInfo + Dispatchable,
 {
@@ -901,13 +906,15 @@ mod weight_tests {
 		// #[pallet::weight(T::DbWeight::get().reads(3) + T::DbWeight::get().writes(2) +
 		// Weight::from_all(10_000))]
 		let info = Call::<Runtime>::f20 {}.get_dispatch_info();
-		assert_eq!(info.total_weight(), Weight::from_parts(12300, 10000)); // 100*3 + 1000*2 + 10_1000
+		assert_eq!(info.total_weight(), Weight::from_parts(12300, 10000)); // 100*3 + 1000*2 +
+																		   // 10_1000
 		assert_eq!(info.class, DispatchClass::Normal);
 		assert_eq!(info.pays_fee, Pays::Yes);
 
 		// #[pallet::weight(T::DbWeight::get().reads_writes(6, 5) + Weight::from_all(40_000))]
 		let info = Call::<Runtime>::f21 {}.get_dispatch_info();
-		assert_eq!(info.total_weight(), Weight::from_parts(45600, 40000)); // 100*6 + 1000*5 + 40_1000
+		assert_eq!(info.total_weight(), Weight::from_parts(45600, 40000)); // 100*6 + 1000*5 +
+																		   // 40_1000
 		assert_eq!(info.class, DispatchClass::Normal);
 		assert_eq!(info.pays_fee, Pays::Yes);
 	}
@@ -1417,6 +1424,35 @@ mod extension_weight_tests {
 				test();
 			})
 		}
+	}
+
+	/// At a non-default `MAX_CALL_SIZE` the extrinsic has the default's dispatch info and
+	/// encoding, and both builders construct it.
+	#[test]
+	fn non_default_max_call_size_dispatch_info_and_builders() {
+		use crate::traits::{InherentBuilder, SignedTransactionBuilder};
+		use codec::Encode;
+		use sp_runtime::traits::ExtrinsicLike;
+		type SmallUxt = generic::UncheckedExtrinsic<u64, RuntimeCall, (), TxExtension, 1024>;
+
+		ExtBuilder::default().build_and_execute(|| {
+			let call = RuntimeCall::System(frame_system::Call::<ExtRuntime>::f99 {});
+			let ext: TxExtension = (HalfCostIf(false), FreeIfUnder(1500), ActualWeightIs(0));
+			let small = <SmallUxt as SignedTransactionBuilder>::new_signed_transaction(
+				call.clone(),
+				0,
+				(),
+				ext.clone(),
+			);
+			let default = UncheckedExtrinsic::new_signed(call.clone(), 0, (), ext);
+			assert_eq!(small.get_dispatch_info(), default.get_dispatch_info());
+			assert_eq!(small.get_dispatch_info().extension_weight, Weight::from_parts(600, 0));
+			assert_eq!(small.encode(), default.encode());
+
+			let inherent = <SmallUxt as InherentBuilder>::new_inherent(call.clone());
+			assert!(inherent.is_bare());
+			assert_eq!(inherent.encode(), UncheckedExtrinsic::new_bare(call).encode());
+		});
 	}
 
 	#[test]
