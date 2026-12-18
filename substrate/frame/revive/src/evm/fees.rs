@@ -41,7 +41,7 @@ use pallet_transaction_payment::{
 use sp_arithmetic::{FixedPointOperand, SignedRounding};
 use sp_runtime::{
 	FixedPointNumber, FixedU128, SaturatedConversion, Saturating,
-	generic::UncheckedExtrinsic,
+	generic::{DEFAULT_MAX_CALL_SIZE, UncheckedExtrinsic},
 	traits::{
 		Block as BlockT, Dispatchable, ExtensionPostDispatchWeightHandler, TransactionExtension,
 	},
@@ -66,7 +66,12 @@ pub struct BlockRatioFee<const P: u128, const Q: u128, T, B>(PhantomData<(T, B)>
 ///
 /// The reason for this type is to avoid coupling the rest of pallet_revive to
 /// pallet_transaction_payment. This way we bundle all the trait bounds in once place.
-pub struct Info<Address, Signature, Extra>(PhantomData<(Address, Signature, Extra)>);
+///
+/// `MAX_CALL_SIZE` is the decode limit of the runtime's extrinsic, as passed to
+/// [`crate::evm::runtime::UncheckedExtrinsic`]; it defaults to [`DEFAULT_MAX_CALL_SIZE`].
+pub struct Info<Address, Signature, Extra, const MAX_CALL_SIZE: usize = DEFAULT_MAX_CALL_SIZE>(
+	PhantomData<(Address, Signature, Extra)>,
+);
 
 /// A trait that exposes all the transaction payment details to `pallet_revive`.
 ///
@@ -205,16 +210,17 @@ where
 	}
 }
 
-impl<const P: u128, const Q: u128, Address, Signature, E: EthExtra> InfoT<E::Config>
-	for Info<Address, Signature, E>
+impl<const P: u128, const Q: u128, Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
+	InfoT<E::Config> for Info<Address, Signature, E, MAX_CALL_SIZE>
 where
 	E::Config: TxConfig<WeightToFee = BlockRatioFee<P, Q, E::Config, BalanceOf<E::Config>>>,
 	BalanceOf<E::Config>: From<OnChargeTransactionBalanceOf<E::Config>>,
 	<E::Config as frame_system::Config>::RuntimeCall:
 		Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 	CallOf<E::Config>: SetWeightLimit,
-	<<E::Config as SysConfig>::Block as BlockT>::Extrinsic:
-		From<UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension>>,
+	<<E::Config as SysConfig>::Block as BlockT>::Extrinsic: From<
+		UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension, MAX_CALL_SIZE>,
+	>,
 	<<E::Config as TxConfig>::OnChargeTransaction as TxCreditHold<E::Config>>::Credit:
 		SuppressedDrop<Inner = CreditOf<E::Config>>,
 {
@@ -310,7 +316,10 @@ where
 
 	fn encoded_len(eth_transact_call: CallOf<E::Config>) -> u32 {
 		let uxt: <<E::Config as SysConfig>::Block as BlockT>::Extrinsic =
-			UncheckedExtrinsic::new_bare(eth_transact_call).into();
+			UncheckedExtrinsic::<_, _, Signature, E::Extension, MAX_CALL_SIZE>::new_bare(
+				eth_transact_call,
+			)
+			.into();
 		uxt.encoded_size() as u32
 	}
 
@@ -376,7 +385,10 @@ impl<T: Config> InfoT<T> for () {}
 
 mod seal {
 	pub trait Sealed {}
-	impl<Address, Signature, E: super::EthExtra> Sealed for super::Info<Address, Signature, E> {}
+	impl<Address, Signature, E: super::EthExtra, const MAX_CALL_SIZE: usize> Sealed
+		for super::Info<Address, Signature, E, MAX_CALL_SIZE>
+	{
+	}
 	impl Sealed for () {}
 }
 

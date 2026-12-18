@@ -253,7 +253,10 @@ where
 		signature: Signature,
 		tx_ext: E::Extension,
 	) -> Self {
-		generic::UncheckedExtrinsic::new_signed(call, signed, signature, tx_ext).into()
+		generic::UncheckedExtrinsic::<_, _, _, _, MAX_CALL_SIZE>::new_signed(
+			call, signed, signature, tx_ext,
+		)
+		.into()
 	}
 }
 
@@ -265,7 +268,7 @@ where
 	E::Extension: TypeInfo,
 {
 	fn new_inherent(call: Self::Call) -> Self {
-		generic::UncheckedExtrinsic::new_bare(call).into()
+		generic::UncheckedExtrinsic::<_, _, _, _, MAX_CALL_SIZE>::new_bare(call).into()
 	}
 }
 
@@ -490,6 +493,25 @@ mod test {
 		assert_eq!(UncheckedExtrinsic::decode_unprefixed(&unprefixed(&encoded)), Ok(over));
 
 		assert_eq!(SmallUxt::type_info(), UncheckedExtrinsic::type_info());
+	}
+
+	/// The fee code builds the runtime's extrinsic at the runtime's limit (the test runtime's is
+	/// one below the default): an `eth_transact`'s encoded length is the same as at the default.
+	#[test]
+	fn fee_info_encoded_len_at_a_non_default_max_call_size() {
+		use crate::evm::fees::InfoT;
+		assert_ne!(crate::tests::MAX_CALL_SIZE, DEFAULT_MAX_CALL_SIZE);
+		let call: RuntimeCall =
+			crate::Call::<Test>::eth_transact { payload: vec![1u8; 100] }.into();
+		let len = <<Test as crate::Config>::FeeInfo as InfoT<Test>>::encoded_len(call.clone());
+		let default = generic::UncheckedExtrinsic::<
+			Address,
+			RuntimeCall,
+			crate::tests::Signature,
+			SignedExtra,
+		>::new_bare(call)
+		.encoded_size();
+		assert_eq!(len as usize, default);
 	}
 
 	/// A builder for creating an unchecked extrinsic, and test that the check function works.
