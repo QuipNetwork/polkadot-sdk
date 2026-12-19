@@ -277,7 +277,8 @@ impl ChargeLength for EncodedLength {
 /// decode limit alone cannot bound a block, because the allocator reuses a freed block only for an
 /// allocation of the same size class, so extrinsics in distinct classes keep their footprints
 /// side by side. The count comes from the decode the executive already does, so the pool, the
-/// block builder and import all charge the same length.
+/// block builder and import all charge the same length. Inherents are counted the same way,
+/// against the Mandatory class's length.
 pub struct DecodedLength;
 
 impl ChargeLength for DecodedLength {

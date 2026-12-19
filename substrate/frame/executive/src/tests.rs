@@ -1833,3 +1833,36 @@ fn decoded_length_refuses_an_extrinsic_that_decodes_past_the_block_length() {
 		);
 	});
 }
+
+/// The executive's count is exactly the call's own count (what `UncheckedExtrinsic`'s call limit
+/// counts) plus the preamble's, with no double counting through the nested trackers, at every size
+/// (claude_reviewer, E1 review): a count off by any factor fails.
+#[test]
+fn decoded_count_is_the_call_count_plus_the_preamble() {
+	let mut preamble_counts = Vec::new();
+	for n in [0usize, 1, 7, 1_000, 10_000] {
+		let xt = decode_heavy_xt(n);
+		let (_, counted) = Executive::decode_counted(&xt.encode()).expect("decodes");
+		let call = xt.function.encode();
+		let mut input = &call[..];
+		let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+		let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
+		let call_count = tracker.used_mem();
+		assert_eq!(call_count, n * core::mem::size_of::<Vec<u8>>(), "the call counts its vectors");
+		assert!(counted >= call_count, "{counted} < {call_count}");
+		preamble_counts.push(counted - call_count);
+	}
+	assert!(
+		preamble_counts.windows(2).all(|w| w[0] == w[1]),
+		"the executive's count less the call's is the preamble's, the same for every n: \
+		 {preamble_counts:?}"
+	);
+	// The same through `charged_len` under `DecodedLength`.
+	let xt = decode_heavy_xt(10_000);
+	assert_eq!(
+		ExecutiveDecodedLength::charged_len(&xt),
+		xt.encode()
+			.len()
+			.max(10_000 * core::mem::size_of::<Vec<u8>>() + preamble_counts[0])
+	);
+}
