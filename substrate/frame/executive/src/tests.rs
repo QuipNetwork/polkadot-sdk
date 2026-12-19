@@ -126,6 +126,14 @@ mod custom {
 			frame_system::Pallet::<T>::update_code_in_storage(b"new_code");
 			Ok(())
 		}
+
+		/// Takes vectors that expand on decode: an empty `Vec<u8>` is 1 byte encoded and a whole
+		/// `Vec` decoded. For the `DecodedLength` tests.
+		pub fn decode_heavy(origin: OriginFor<T>, items: Vec<Vec<u8>>) -> DispatchResult {
+			frame_system::ensure_signed(origin)?;
+			let _ = items;
+			Ok(())
+		}
 	}
 
 	#[pallet::inherent]
@@ -518,6 +526,19 @@ type Executive = super::Executive<
 	Runtime,
 	AllPalletsWithSystem,
 	CustomOnRuntimeUpgrade,
+>;
+
+/// The test `Executive`, charging each extrinsic at what it decodes to when that is more than its
+/// encoded length.
+#[allow(deprecated)]
+type ExecutiveDecodedLength = super::Executive<
+	Runtime,
+	Block<UncheckedXt>,
+	ChainContext<Runtime>,
+	Runtime,
+	AllPalletsWithSystem,
+	CustomOnRuntimeUpgrade,
+	super::DecodedLength,
 >;
 
 parameter_types! {
@@ -1734,5 +1755,81 @@ fn pending_code_upgrade_build_execute_consistency() {
 
 		assert_eq!(exec_pending_code, build_pending_code, ":pending_code must match");
 		assert_eq!(exec_code, build_code, ":code must match");
+	});
+}
+
+/// A signed `decode_heavy` of `n` empty vectors: about `n` bytes encoded, `n` whole `Vec<u8>`s
+/// decoded.
+fn decode_heavy_xt(n: usize) -> UncheckedXt {
+	UncheckedXt::new_signed(
+		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }),
+		1,
+		1.into(),
+		tx_ext(0, 0),
+	)
+}
+
+#[test]
+fn decoded_length_charges_what_an_extrinsic_decodes_to() {
+	let n = 1_000;
+	let xt = decode_heavy_xt(n);
+	let encoded = xt.encode().len();
+	let decoded = n * core::mem::size_of::<Vec<u8>>();
+	assert!(decoded > encoded);
+	for (charged, apply) in [
+		(Executive::charged_len(&xt), Executive::apply_extrinsic as fn(_) -> _),
+		(ExecutiveDecodedLength::charged_len(&xt), ExecutiveDecodedLength::apply_extrinsic),
+	] {
+		new_test_ext(1).execute_with(|| {
+			Executive::initialize_block(&Header::new_from_number(1));
+			let before = frame_system::Pallet::<Runtime>::block_size();
+			assert_eq!(apply(xt.clone()), Ok(Ok(())));
+			// What `CheckWeight` added to the block's length is the charged length.
+			assert_eq!(frame_system::Pallet::<Runtime>::block_size() - before, charged as u32);
+		});
+	}
+	// The default charges the encoded length; `DecodedLength` what the decode allocates, which
+	// is at least the vectors and more than the encoding.
+	assert_eq!(Executive::charged_len(&xt), encoded);
+	let charged = ExecutiveDecodedLength::charged_len(&xt);
+	assert!(charged >= decoded && charged > encoded, "{charged} for {encoded} B encoded");
+	// A call that does not expand is charged its encoded length either way.
+	let transfer = UncheckedXt::new_signed(call_transfer(2, 69), 1, 1.into(), tx_ext(0, 0));
+	assert_eq!(ExecutiveDecodedLength::charged_len(&transfer), transfer.encode().len());
+}
+
+#[test]
+fn decoded_length_refuses_an_extrinsic_that_decodes_past_the_block_length() {
+	let length: frame_system::limits::BlockLength =
+		<<Runtime as frame_system::Config>::BlockLength as Get<_>>::get();
+	let max = *length.max.get(DispatchClass::Normal) as usize;
+	// Encoded well under the block length, decoded over it (and under the 16 MiB decode limit).
+	let n = max / core::mem::size_of::<Vec<u8>>() + 1;
+	let xt = decode_heavy_xt(n);
+	assert!(xt.encode().len() < max);
+	assert!(n * core::mem::size_of::<Vec<u8>>() > max);
+	new_test_ext(1).execute_with(|| {
+		assert!(Executive::validate_transaction(
+			TransactionSource::External,
+			xt.clone(),
+			Default::default()
+		)
+		.is_ok());
+		assert_eq!(
+			ExecutiveDecodedLength::validate_transaction(
+				TransactionSource::External,
+				xt.clone(),
+				Default::default()
+			),
+			Err(TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources))
+		);
+	});
+	// The block builder refuses it the same way.
+	new_test_ext(1).execute_with(|| {
+		ExecutiveDecodedLength::initialize_block(&Header::new_from_number(1));
+		assert_eq!(
+			ExecutiveDecodedLength::apply_extrinsic(xt),
+			Err(TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources))
+		);
 	});
 }
