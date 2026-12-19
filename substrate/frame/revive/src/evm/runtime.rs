@@ -425,7 +425,7 @@ pub trait EthExtra {
 mod test {
 	use super::*;
 	use crate::{
-		EthTransactInfo, RUNTIME_PALLETS_ADDR, Weight,
+		EthTransactError, EthTransactInfo, RUNTIME_PALLETS_ADDR, Weight,
 		evm::*,
 		test_utils::*,
 		tests::{
@@ -830,6 +830,49 @@ mod test {
 			},
 			_ => panic!("Expected the RuntimeCall::Contracts variant, got: {:?}", call),
 		}
+	}
+
+	/// A call to the runtime-pallets address is decoded under `MaxRuntimePalletsCallSize`: a
+	/// remark counts its bytes, so at the limit it decodes and one byte over it is refused, by the
+	/// decode itself, by the extrinsic's check, and by the dry run (both decode through
+	/// `decode_runtime_pallets_call`).
+	#[test]
+	fn runtime_pallets_call_is_refused_over_its_decode_limit() {
+		crate::tests::MaxRuntimePalletsCallSize::set(1024);
+		let remark = |n: usize| -> Vec<u8> {
+			let call: CallOf<Test> = frame_system::Call::remark { remark: vec![0u8; n] }.into();
+			call.encode()
+		};
+		assert!(crate::evm::decode_runtime_pallets_call::<Test>(&remark(1024)).is_ok());
+		assert!(crate::evm::decode_runtime_pallets_call::<Test>(&remark(1025)).is_err());
+
+		let at = UncheckedExtrinsicBuilder::call_with(RUNTIME_PALLETS_ADDR).data(remark(1024));
+		assert!(at.clone().check().is_ok());
+		// The same transaction, gas estimated at the limit, with one byte more of remark.
+		let over = remark(1025);
+		assert_eq!(
+			at.mutate_estimate_and_check(Box::new(move |tx| tx.input = Bytes(over).into()))
+				.err(),
+			Some(TransactionValidityError::Invalid(InvalidTransaction::Call))
+		);
+
+		ExtBuilder::default().build().execute_with(|| {
+			let account = Account::default();
+			UncheckedExtrinsicBuilder::fund_account(&account);
+			let dry_run = |n: usize| {
+				let mut tx = GenericTransaction::default();
+				tx.to = Some(RUNTIME_PALLETS_ADDR);
+				tx.from = Some(account.address());
+				tx.input = Bytes(remark(n)).into();
+				crate::Pallet::<Test>::dry_run_eth_transact(tx, Default::default())
+			};
+			assert!(dry_run(1024).is_ok(), "{:?}", dry_run(1024));
+			match dry_run(1025) {
+				// `into_call` refuses it first, as it does in the extrinsic's check.
+				Err(EthTransactError::Message(m)) => assert_eq!(m, "Invalid call: Call"),
+				other => panic!("the dry run decodes a call over the limit: {other:?}"),
+			}
+		});
 	}
 
 	/// The raw bytes seen in this test is of a deployment transaction from [eip-2470] which publish

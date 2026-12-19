@@ -338,6 +338,7 @@ parameter_types! {
 	pub const DepositPerItem: BalanceOf<Test> = 2;
 	pub const CodeHashLockupDepositPercent: Perbill = Perbill::from_percent(30);
 	pub static ChainId: u64 = 448;
+	pub static MaxRuntimePalletsCallSize: u32 = u32::MAX;
 }
 
 impl Convert<Weight, BalanceOf<Self>> for Test {
@@ -406,6 +407,7 @@ impl Config for Test {
 	type FindAuthor = Test;
 	type Precompiles = (precompiles::WithInfo<Self>, precompiles::NoInfo<Self>);
 	type FeeInfo = FeeInfo<Address, Signature, EthExtraImpl, MAX_CALL_SIZE>;
+	type MaxRuntimePalletsCallSize = MaxRuntimePalletsCallSize;
 	type DebugEnabled = DebugFlag;
 	type OnBurn = ResolveTo<BurnDestination, Balances>;
 }
