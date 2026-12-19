@@ -941,6 +941,9 @@ where
 	) -> ApplyExtrinsicResult {
 		sp_io::init_tracing();
 		let encoded = uxt.encode();
+		// The extrinsic is decoded again below, with the depth limit; drop this copy first, so the
+		// two decoded copies are not alive at once (QUI-2790 F48).
+		drop(uxt);
 		let encoded_len = encoded.len();
 		sp_tracing::enter_span!(sp_tracing::info_span!("apply_extrinsic",
 			ext=?sp_core::hexdisplay::HexDisplay::from(&encoded)));
@@ -1069,6 +1072,8 @@ where
 		let encoded = within_span! { sp_tracing::Level::TRACE, "using_encoded";
 			uxt.encode()
 		};
+		// As in `do_apply_extrinsic`: drop the argument's copy before decoding again.
+		drop(uxt);
 
 		let (uxt, decoded_mem) =
 			Self::decode_counted(&encoded).map_err(|_| InvalidTransaction::Call)?;
