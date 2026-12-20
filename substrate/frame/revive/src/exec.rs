@@ -60,7 +60,7 @@ use sp_core::{
 use sp_io::{crypto::secp256k1_ecdsa_recover_compressed, hashing::blake2_256};
 use sp_runtime::{
 	DispatchError, SaturatedConversion,
-	traits::{BadOrigin, Saturating, TrailingZeroInput},
+	traits::{BadOrigin, Saturating, TrailingZeroInput, Zero},
 };
 
 #[cfg(test)]
@@ -1628,6 +1628,12 @@ where
 	/// If the destination account does not exist, it is pulled into existence by transferring the
 	/// ED from `origin` to the new account. The total amount transferred to `to` will be ED +
 	/// `value`. This makes the ED fully transparent for contracts.
+	/// The same top-up applies to an account that exists but holds no native balance at all,
+	/// such as one a runtime keeps alive with its own provider reference after it was emptied
+	/// (Quip keeps every account that has signed). Without it, a transfer below the ED to such
+	/// an account would be refused by the currency and revert. Total, not free, balance decides,
+	/// so an account holding only reserved funds is not topped up.
+	/// Sub-plank dust is not native balance and does not count.
 	/// The ED transfer is executed atomically with the actual transfer, avoiding the possibility of
 	/// the ED transfer succeeding but the actual transfer failing. In other words, if the `to` does
 	/// not exist, the transfer does fail and nothing will be sent to `to` if either `origin` can
@@ -1648,7 +1654,7 @@ where
 			return Ok(());
 		}
 
-		if <System<T>>::account_exists(to) {
+		if <System<T>>::account_exists(to) && !T::Currency::total_balance(to).is_zero() {
 			return transfer_with_dust::<T>(from, to, value, preservation);
 		}
 
