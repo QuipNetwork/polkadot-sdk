@@ -589,14 +589,24 @@ impl<T: MinerConfig> BaseMiner<T> {
 
 		// Note the solution might be partial. In either case, this is its least significant page.
 		let mut current_trimming_page = 0;
+		// The order voters are trimmed in, weakest first. A self-vote (a voter voting for itself
+		// alone, as a staking validator does) counts as the strongest, so it goes last: the
+		// verifier rejects a page that leaves out a winner's self-vote (QUI-2811). A self-vote in
+		// the solution is always a winner's, since only winners have edges.
 		let current_trimming_page_stake_of = |current_trimming_page: usize| {
 			Box::new(move |voter_index: &SolutionVoterIndexOf<T>| -> VoteWeight {
 				paged_voters
 					.get(current_trimming_page)
 					.and_then(|page_voters| {
-						page_voters
-							.get((*voter_index).saturated_into::<usize>())
-							.map(|(_, s, _)| *s)
+						page_voters.get((*voter_index).saturated_into::<usize>()).map(
+							|(who, s, targets)| {
+								if targets.len() == 1 && targets.first() == Some(who) {
+									VoteWeight::MAX
+								} else {
+									*s
+								}
+							},
+						)
 					})
 					.unwrap_or_default()
 			})
@@ -1079,9 +1089,12 @@ mod trimming {
 			assert_eq!(
 				supports,
 				vec![
-					// 30 is gone! Note that length trimming starts from lsp, so we trim from this
-					// page only.
-					vec![(40, Support { total: 40, voters: vec![(40, 40)] })],
+					// One self-vote is gone. Note that length trimming starts from lsp, so we trim
+					// from this page only. This page holds only the self-votes of 30 and 40, which
+					// trim last and so tie (QUI-2811): the tie goes by solution order, and 40's is
+					// trimmed where the stake order trimmed 30's. Only one page is checked for a
+					// winner's self-vote, so a multi-page runtime can still lose one this way.
+					vec![(30, Support { total: 30, voters: vec![(30, 30)] })],
 					vec![
 						(30, Support { total: 11, voters: vec![(5, 2), (6, 2), (7, 7)] }),
 						(40, Support { total: 7, voters: vec![(5, 3), (6, 4)] })
@@ -1092,6 +1105,47 @@ mod trimming {
 				.unwrap()
 			);
 		});
+	}
+
+	#[test]
+	fn trim_length_keeps_winners_self_votes() {
+		// QUI-2811, on one page as Quip runs it: the self-votes are the weakest votes, so the
+		// stake order alone would trim them first, and the verifier would reject the result.
+		ExtBuilder::mock_signed()
+			.pages(1)
+			.voter_per_page(sp_runtime::traits::Bounded::max_value())
+			.miner_max_length(10_000)
+			.build_and_execute(|| {
+				let mut current_voters = Voters::get();
+				current_voters.iter_mut().for_each(|(who, stake, targets)| {
+					*stake = if targets.len() == 1 && targets[0] == *who { 1 } else { 10 + *who }
+				});
+				Voters::set(current_voters);
+				roll_to_snapshot_created();
+
+				let untrimmed = mine_full_solution().unwrap();
+				let untrimmed_voters = untrimmed.solution_pages[0].voter_count();
+				// Room for all but about three voters.
+				MinerMaxLength::set(untrimmed.solution_pages.encoded_size() as u32 - 6);
+				let trimmed = mine_full_solution().unwrap();
+				assert!(trimmed.solution_pages[0].voter_count() < untrimmed_voters);
+
+				let supports =
+					crate::verifier::feasibility_check_page_inner_with_snapshot::<Runtime>(
+						trimmed.solution_pages[0].clone(),
+						&crate::Snapshot::<Runtime>::voters(0).unwrap(),
+						&crate::Snapshot::<Runtime>::targets().unwrap(),
+						crate::Snapshot::<Runtime>::desired_targets().unwrap(),
+					)
+					.unwrap();
+				assert_eq!(supports.len(), 2);
+				for (winner, support) in supports.iter() {
+					assert!(
+						support.voters.iter().any(|(v, s)| v == winner && *s == 1),
+						"{winner} keeps its self-vote: {support:?}"
+					);
+				}
+			})
 	}
 
 	#[test]
