@@ -339,75 +339,116 @@ fn transfer_to_nonexistent_account_works() {
 }
 
 #[test]
-fn transfer_to_existing_account_without_balance_is_topped_up() {
+fn transfer_to_existing_account_below_the_ed_is_topped_up() {
 	// A runtime may keep an emptied account alive with its own provider reference (Quip keeps
-	// every account that has signed). A transfer below the ED to it is topped up exactly like a
-	// transfer to an account that does not exist. Total, not free, balance decides.
+	// every account that has signed). A transfer that would leave such an account's free balance
+	// below the ED is topped up exactly like a transfer to an account that does not exist. Free
+	// balance decides, as in the currency; held funds do not count.
 	use frame_support::traits::fungible::MutateHold;
 	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
 		let ed = <Test as Config>::Currency::minimum_balance();
-		let value = ed - 1;
-		let transfer = |to: &AccountIdOf<Test>| {
+		let transfer = |to: &AccountIdOf<Test>, value: U256| {
 			let origin = Origin::from_account_id(ALICE);
 			let config = ExecConfig::new_substrate_tx();
 			let mut meter =
 				TransactionMeter::<Test>::new_from_limits(Default::default(), u128::MAX).unwrap();
+			set_balance(&ALICE, 100 * ed);
 			let result = MockStack::transfer(
 				&origin,
 				&ALICE,
 				to,
-				Pallet::<Test>::convert_native_to_evm(value),
+				value,
 				Preservation::Preserve,
 				&mut meter,
 				&config,
 			);
-			(result, meter.execute_postponed_deposits(&origin, &config).unwrap())
+			let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
+			(result, charged, 100 * ed - get_balance(&ALICE))
+		};
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let reason = HoldReason::StorageDepositReserve.into();
+		let empty = |who: &AccountIdOf<Test>| {
+			System::inc_providers(who);
+			assert!(System::account_exists(who));
+			assert_eq!(<Test as Config>::Currency::total_balance(who), 0);
 		};
 
 		// Exists, but holds nothing: kept alive by another provider only.
-		set_balance(&ALICE, 100 * ed);
-		System::inc_providers(&BOB);
-		assert!(System::account_exists(&BOB));
-		assert_eq!(<Test as Config>::Currency::total_balance(&BOB), 0);
-		let (result, charged) = transfer(&BOB);
+		empty(&BOB);
+		let (result, charged, paid) = transfer(&BOB, native(ed - 1));
 		assert_ok!(result);
-		assert_eq!(get_balance(&BOB), ed + value);
-		assert_eq!(get_balance(&ALICE), 100 * ed - value - ed);
-		assert_eq!(charged, StorageDeposit::Charge(ed));
+		assert_eq!(get_balance(&BOB), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
 
-		// Exists with a free balance: no top-up.
-		set_balance(&ALICE, 100 * ed);
+		// Exists with a free balance of the ED: no top-up.
 		set_balance(&CHARLIE, ed);
-		let (result, charged) = transfer(&CHARLIE);
+		let (result, charged, paid) = transfer(&CHARLIE, native(ed - 1));
 		assert_ok!(result);
-		assert_eq!(get_balance(&CHARLIE), ed + value);
-		assert_eq!(get_balance(&ALICE), 100 * ed - value);
-		assert_eq!(charged, StorageDeposit::Charge(0));
+		assert_eq!(get_balance(&CHARLIE), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed - 1));
 
 		// Does not exist: topped up, unchanged.
-		set_balance(&ALICE, 100 * ed);
 		assert!(!System::account_exists(&DJANGO));
-		let (result, charged) = transfer(&DJANGO);
+		let (result, charged, paid) = transfer(&DJANGO, native(ed - 1));
 		assert_ok!(result);
-		assert_eq!(get_balance(&DJANGO), ed + value);
-		assert_eq!(get_balance(&ALICE), 100 * ed - value - ed);
-		assert_eq!(charged, StorageDeposit::Charge(ed));
+		assert_eq!(get_balance(&DJANGO), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
 
-		// Exists with only held funds: no top-up, so the currency still refuses a free balance
-		// below the ED, as it did before.
-		let reason = HoldReason::StorageDepositReserve.into();
-		set_balance(&ALICE, 100 * ed);
+		// Exists with only held funds (free 0): topped up; held funds do not count.
 		set_balance(&EVE, 2 * ed);
 		// Balances keeps the ED free unless another provider holds the account open.
 		System::inc_providers(&EVE);
-		assert_ok!(<Test as Config>::Currency::hold(&reason, &EVE, ed));
-		assert_ok!(<Test as Config>::Currency::hold(&reason, &EVE, ed));
-		assert_eq!(get_balance(&EVE), 0);
-		assert_eq!(<Test as Config>::Currency::total_balance(&EVE), 2 * ed);
-		let (result, _) = transfer(&EVE);
-		assert_err!(result, <Error<Test>>::TransferFailed);
-		assert_eq!(get_balance(&EVE), 0);
-		assert_eq!(get_balance(&ALICE), 100 * ed);
+		assert_ok!(<Test as Config>::Currency::hold(&reason, &EVE, 2 * ed));
+		assert_eq!(
+			(get_balance(&EVE), <Test as Config>::Currency::total_balance(&EVE)),
+			(0, 2 * ed)
+		);
+		let (result, charged, paid) = transfer(&EVE, native(ed - 1));
+		assert_ok!(result);
+		assert_eq!(get_balance(&EVE), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		// Free between 0 and the ED next to held funds, and free + value still below the ED.
+		let frank = AccountId32::new([6u8; 32]);
+		// Balances drops free dust below the ED unless funds are held, so hold first, then spend.
+		set_balance(&frank, 3 * ed);
+		System::inc_providers(&frank);
+		assert_ok!(<Test as Config>::Currency::hold(&reason, &frank, 2 * ed));
+		assert_ok!(<Test as Config>::Currency::burn_from(
+			&frank,
+			ed - 5,
+			Preservation::Expendable,
+			frame_support::traits::tokens::Precision::Exact,
+			frame_support::traits::tokens::Fortitude::Polite,
+		));
+		assert_eq!(
+			(get_balance(&frank), <Test as Config>::Currency::total_balance(&frank)),
+			(5, 2 * ed + 5)
+		);
+		let (result, charged, paid) = transfer(&frank, native(5));
+		assert_ok!(result);
+		assert_eq!(get_balance(&frank), 5 + ed + 5);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), 5 + ed));
+
+		// Exactly the ED to an existing empty account: free + value reaches the ED, no top-up.
+		let grace = AccountId32::new([7u8; 32]);
+		empty(&grace);
+		let (result, charged, paid) = transfer(&grace, native(ed));
+		assert_ok!(result);
+		assert_eq!(get_balance(&grace), ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed));
+
+		// Dust only (less than one plank) to an existing empty account: no native part, so it
+		// is topped up. The dust goes to revive's dust record; the payer converts one whole plank
+		// to cover it.
+		let heidi = AccountId32::new([8u8; 32]);
+		empty(&heidi);
+		let (result, charged, paid) = transfer(&heidi, U256::from(1));
+		assert_ok!(result);
+		let heidi_total =
+			crate::AccountInfo::<Test>::total_balance(AccountIdOrAddress::AccountId(heidi.clone()));
+		assert_eq!((get_balance(&heidi), heidi_total.deconstruct()), (ed, (ed, 1)));
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + 1));
 	});
 }
 
