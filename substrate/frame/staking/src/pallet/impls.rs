@@ -1433,6 +1433,16 @@ impl<T: Config> Pallet<T> {
 			// If a user runs into this error, they should chill first.
 			ensure!(ledger.active >= min_active_bond, Error::<T>::InsufficientBond);
 
+			// A target of the election in progress keeps the validator minimum whatever its role
+			// now (QUI-2811): chilling does not release it, or the voter snapshot could record a
+			// stash the target snapshot named at the existential deposit. The provider is asked
+			// only when the bond would fall below the minimum.
+			ensure!(
+				ledger.active >= MinValidatorBond::<T>::get() ||
+					!T::ElectionProvider::is_snapshot_target(&stash),
+				Error::<T>::BondLockedForElection
+			);
+
 			// Note: in case there is no current era it is fine to bond one era more.
 			let era = CurrentEra::<T>::get()
 				.unwrap_or(0)

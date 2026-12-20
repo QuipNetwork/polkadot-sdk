@@ -959,6 +959,9 @@ pub mod pallet {
 		Restricted,
 		/// Commission cannot rise while an election is holding a voter snapshot.
 		CommissionChangeDuringElection,
+		/// A target of the election in progress cannot unbond below the minimum validator bond
+		/// until that election is over, even after chilling.
+		BondLockedForElection,
 	}
 
 	#[pallet::hooks]
