@@ -1004,6 +1004,36 @@ impl<AccountId: Clone, Bound: Get<u32>> BoundedSupport<AccountId, Bound> {
 		let post_len = bounded.voters.len();
 		(bounded, (pre_len - post_len) as u32)
 	}
+
+	/// Same as [`Self::sorted_truncate_from`] for the support of `target`, except that `target`'s
+	/// backing of itself (its own stake, the self-vote) is never truncated away (QUI-2811).
+	///
+	/// When truncation would drop the self-vote, the smallest of the kept backers gives up its
+	/// slot to it instead. The self-vote is then the smallest kept backing, so the result stays
+	/// sorted from high to low; when the self-vote is kept anyway, the result is exactly that of
+	/// [`Self::sorted_truncate_from`]. A bound of zero keeps nothing.
+	pub fn sorted_truncate_keeping_self_vote(
+		target: &AccountId,
+		support: sp_npos_elections::Support<AccountId>,
+	) -> (Self, u32)
+	where
+		AccountId: PartialEq,
+	{
+		let self_vote = support.voters.iter().find(|(voter, _)| voter == target).cloned();
+		let (mut bounded, removed) = Self::sorted_truncate_from(support);
+		if let Some((voter, weight)) = self_vote {
+			if !bounded.voters.iter().any(|(v, _)| v == target) {
+				if let Some((_, dropped)) = bounded.voters.pop() {
+					bounded.total -= dropped;
+					// Defensive: one slot was just freed.
+					if bounded.voters.try_push((voter, weight)).is_ok() {
+						bounded.total += weight;
+					}
+				}
+			}
+		}
+		(bounded, removed)
+	}
 }
 
 /// A bounded vector of [`BoundedSupport`].
@@ -1061,11 +1091,15 @@ impl<
 	}
 }
 
-impl<AccountId: Clone, BOuter: Get<u32>, BInner: Get<u32>>
+impl<AccountId: Clone + PartialEq, BOuter: Get<u32>, BInner: Get<u32>>
 	BoundedSupports<AccountId, BOuter, BInner>
 {
 	/// Try and construct a `BoundedSupports` from an unbounded version, and reside to sorting and
 	/// truncating if need ne.
+	///
+	/// Each winner's own backing of itself survives the truncation of its backers (QUI-2811, see
+	/// [`BoundedSupport::sorted_truncate_keeping_self_vote`]): its self-stake is what its
+	/// exposure, and so its slash, is computed from.
 	///
 	/// Two u32s returned are number of winners and backers removed respectively.
 	pub fn sorted_truncate_from(supports: Supports<AccountId>) -> (Self, u32, u32) {
@@ -1081,7 +1115,9 @@ impl<AccountId: Clone, BOuter: Get<u32>, BInner: Get<u32>>
 			.into_iter()
 			.map(|(account, support)| {
 				let (bounded, removed) =
-					BoundedSupport::<AccountId, BInner>::sorted_truncate_from(support);
+					BoundedSupport::<AccountId, BInner>::sorted_truncate_keeping_self_vote(
+						&account, support,
+					);
 				backers_removed += removed;
 				(account, bounded)
 			})
