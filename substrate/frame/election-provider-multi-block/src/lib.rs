@@ -2021,6 +2021,8 @@ impl<T: Config> ElectionProvider for Pallet<T> {
 	/// True from the moment this round's target snapshot names `who` until the round rotates
 	/// (the last page is exported, or the round is force-rotated), emergency included.
 	fn is_snapshot_target(who: &Self::AccountId) -> bool {
+		// `status().is_ok()` only skips the page read at `Off`, where no target page exists; the
+		// rule is the snapshot alone.
 		Self::status().is_ok() &&
 			Snapshot::<T>::targets().is_some_and(|targets| targets.contains(who))
 	}

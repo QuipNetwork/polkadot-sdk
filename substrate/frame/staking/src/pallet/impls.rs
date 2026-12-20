@@ -1436,7 +1436,10 @@ impl<T: Config> Pallet<T> {
 			// A target of the election in progress keeps the validator minimum whatever its role
 			// now (QUI-2811): chilling does not release it, or the voter snapshot could record a
 			// stash the target snapshot named at the existential deposit. The provider is asked
-			// only when the bond would fall below the minimum.
+			// only when the bond would fall below the minimum. Not covered: a signed
+			// `migrate_currency` on a stash still holding a legacy `STAKING_ID` lock can
+			// force-withdraw stake it cannot hold, outside this guard. A chain launched on holds
+			// (Quip runtime 120) has no such lock; a port to a migrated chain must account for it.
 			ensure!(
 				ledger.active >= MinValidatorBond::<T>::get() ||
 					!T::ElectionProvider::is_snapshot_target(&stash),
