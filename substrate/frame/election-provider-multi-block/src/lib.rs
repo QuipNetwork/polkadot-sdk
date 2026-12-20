@@ -2018,6 +2018,13 @@ impl<T: Config> ElectionProvider for Pallet<T> {
 		}
 	}
 
+	/// True from the moment this round's target snapshot names `who` until the round rotates
+	/// (the last page is exported, or the round is force-rotated), emergency included.
+	fn is_snapshot_target(who: &Self::AccountId) -> bool {
+		Self::status().is_ok() &&
+			Snapshot::<T>::targets().is_some_and(|targets| targets.contains(who))
+	}
+
 	#[cfg(feature = "runtime-benchmarks")]
 	fn asap() {
 		// prepare our snapshot so we can "hopefully" run a fallback.
@@ -3086,6 +3093,40 @@ mod election_provider {
 				&unsigned::Call::submit_unsigned { paged_solution: Default::default() }
 			)
 			.is_err()));
+		});
+	}
+
+	#[test]
+	fn is_snapshot_target_holds_from_the_target_snapshot_until_the_round_rotates() {
+		ExtBuilder::full().fallback_mode(FallbackModes::Onchain).build_and_execute(|| {
+			// No election, no guard.
+			assert_eq!(MultiBlock::current_phase(), Phase::Off);
+			assert!(Snapshot::<Runtime>::targets().is_none());
+			assert!(!MultiBlock::is_snapshot_target(&10));
+
+			roll_to_snapshot_created();
+			let round = MultiBlock::round();
+			// Every snapshotted target is held; an account that is not a target is not.
+			for target in [10, 20, 30, 40] {
+				assert!(MultiBlock::is_snapshot_target(&target), "{target}");
+			}
+			assert!(!MultiBlock::is_snapshot_target(&1));
+			assert!(!MultiBlock::is_snapshot_target(&99));
+
+			// Still held through the signed phase and the export of every page but the last.
+			roll_to_signed_open();
+			assert!(MultiBlock::is_snapshot_target(&10));
+			for page in (MultiBlock::lsp() + 1..=MultiBlock::msp()).rev() {
+				MultiBlock::elect(page).unwrap();
+				assert!(MultiBlock::current_phase().is_export());
+				assert!(MultiBlock::is_snapshot_target(&10));
+			}
+
+			// The last page rotates the round: the snapshot is gone and so is the guard.
+			MultiBlock::elect(MultiBlock::lsp()).unwrap();
+			assert_eq!(MultiBlock::current_phase(), Phase::Off);
+			assert_eq!(MultiBlock::round(), round + 1);
+			assert!(!MultiBlock::is_snapshot_target(&10));
 		});
 	}
 

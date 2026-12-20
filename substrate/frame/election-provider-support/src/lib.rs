@@ -529,6 +529,20 @@ pub trait ElectionProvider {
 	///   at most the given weight when called.
 	fn status() -> Result<Option<Weight>, ()>;
 
+	/// Whether `who` is a target in the snapshot of the election in progress.
+	///
+	/// Staking asks this before an `unbond`: a stash that the ongoing election may still elect
+	/// keeps at least the minimum validator bond until the election is over, so the stake that
+	/// the voter snapshot records for it cannot be withdrawn after the target snapshot named it
+	/// (a validator chilling and unbonding between the two would otherwise be elected with its
+	/// own stake at the existential deposit).
+	///
+	/// `false`, the default, means "no guard": a provider that does not override this leaves
+	/// `unbond` as it was.
+	fn is_snapshot_target(_who: &Self::AccountId) -> bool {
+		false
+	}
+
 	/// Signal the election provider that we are about to call `elect` asap, and it should prepare
 	/// itself.
 	#[cfg(any(feature = "runtime-benchmarks", feature = "std"))]
