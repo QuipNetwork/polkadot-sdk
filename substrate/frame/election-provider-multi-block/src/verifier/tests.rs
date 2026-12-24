@@ -190,6 +190,42 @@ mod feasibility_check {
 	}
 
 	#[test]
+	fn winner_must_keep_its_self_vote() {
+		// QUI-2811 (GregoAI 011): a solution that leaves out a winner's self-vote, while other
+		// voters still elect it, records the winner's own stake as zero.
+		ExtBuilder::mock_signed()
+			.pages(1)
+			.voter_per_page(Bounded::max_value())
+			.desired_targets(2)
+			.build_and_execute(|| {
+				roll_to_snapshot_created();
+				let mut paged = mine_full_solution().unwrap();
+				// The mined page is feasible, and 40 (target 3) wins with its self-vote (voter
+				// 11) and other backers.
+				let supports = VerifierPallet::feasibility_check_page_inner(
+					paged.solution_pages[0].clone(),
+					0,
+				)
+				.unwrap();
+				let (_, support) = supports.iter().find(|(w, _)| *w == 40).unwrap();
+				assert!(support.voters.iter().any(|(v, s)| *v == 40 && *s == 40));
+				assert!(support.voters.len() > 1);
+
+				// Drop the self-vote: 40 still wins through the others.
+				let before = paged.solution_pages[0].votes1.len();
+				paged.solution_pages[0].votes1.retain(|(v, t)| !(*v == 11 && *t == 3));
+				assert_eq!(paged.solution_pages[0].votes1.len(), before - 1);
+				assert_noop!(
+					VerifierPallet::feasibility_check_page_inner(
+						paged.solution_pages[0].clone(),
+						0
+					),
+					FeasibilityError::SelfVoteMissing,
+				);
+			})
+	}
+
+	#[test]
 	fn prevents_duplicate_voter_index() {
 		ExtBuilder::mock_signed().pages(1).build_and_execute(|| {
 			roll_to_snapshot_created();

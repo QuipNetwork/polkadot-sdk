@@ -839,6 +839,8 @@ impl<T: Config> Pallet<T> {
 	/// - checks `MaxBackersPerWinner` to be respected IN THIS PAGE.
 	/// - checks the number of winners to be less than or equal to `DesiredTargets` IN THIS PAGE
 	///   ONLY.
+	/// - checks that every winner whose self-vote is on this page is backed by it in full (see
+	///   [`feasibility_check_page_inner_with_snapshot`]).
 	pub(super) fn feasibility_check_page_inner(
 		partial_solution: SolutionOf<T::MinerConfig>,
 		page: PageIndex,
@@ -931,6 +933,29 @@ pub fn feasibility_check_page_inner_with_snapshot<T: MinerConfig>(
 	// Ensure some heuristics. These conditions must hold in the **entire** support, this is
 	// just a single page. But, they must hold in a single page as well.
 	ensure!((supports.len() as u32) <= desired_targets, FeasibilityError::WrongWinnerCount);
+
+	// QUI-2811: a winner whose own voter entry on this page votes for it alone (a staking
+	// validator's self-vote) must be backed by that entry with its whole stake. Dropping the
+	// self-vote, as backer truncation did, would record the winner's own stake as zero in its
+	// exposure, which its slash is computed from. The check sees this page only: a self-vote on
+	// another page of a multi-page snapshot is not checked here, so a runtime using this
+	// provider with more than one page needs a check across pages as well.
+	for (winner, support) in supports.iter() {
+		let Some((_, stake, targets)) = voter_index(winner).and_then(|i| snapshot_voters.get(i))
+		else {
+			continue;
+		};
+		if targets.len() == 1 && targets.first() == Some(winner) {
+			ensure!(
+				support
+					.voters
+					.iter()
+					.any(|(voter, backing)| voter == winner &&
+						*backing == ExtendedBalance::from(*stake)),
+				FeasibilityError::SelfVoteMissing
+			);
+		}
+	}
 
 	// almost-defensive-only: `MaxBackersPerWinner` is already checked. A sane value of
 	// `MaxWinnersPerPage` should be more than any possible value of `desired_targets()`, which
