@@ -52,14 +52,22 @@ fn rejects_weak_keys<S: HybridSignatureScheme>() {
 	));
 }
 
-fn retains_other_key_encodings<S: HybridSignatureScheme>() {
+/// F-02 (pqhybridsign RC): admission follows strict RFC 8032. A mixed-order
+/// key (not small order, not torsion-free) is still admitted with its
+/// encoding retained; a non-canonical encoding (`y >= p`) of a key that is
+/// not small order is now refused, while its canonical encoding is
+/// admitted. pqhybridsign's `tests/ed25519_strict.rs`
+/// (`non_canonical_public_key_and_commitment_encodings_are_rejected`) checks
+/// the same aliases at the library.
+fn admits_mixed_order_and_refuses_noncanonical_keys<S: HybridSignatureScheme>() {
 	let (_, public) = S::from_seed_slice(&[42; 32]).expect("keygen");
 	let mut bytes = public.as_ref().to_vec();
 	let mixed = ED25519_BASEPOINT_POINT + EIGHT_TORSION[1];
 	assert!(!mixed.is_small_order());
 	assert!(!mixed.is_torsion_free());
 	bytes[..32].copy_from_slice(&mixed.compress().to_bytes());
-	assert!(S::public_key_from_bytes(&bytes).is_ok());
+	let parsed = S::public_key_from_bytes(&bytes).expect("mixed-order key");
+	assert_eq!(parsed.as_ref(), bytes.as_slice(), "retain the original encoding");
 	let mut checked = 0;
 	for y in 2..19 {
 		let mut canonical = [0u8; 32];
@@ -77,9 +85,16 @@ fn retains_other_key_encodings<S: HybridSignatureScheme>() {
 				CompressedEdwardsY(alias).decompress(),
 				CompressedEdwardsY(canonical).decompress()
 			);
+			bytes[..32].copy_from_slice(&canonical);
+			assert!(S::public_key_from_bytes(&bytes).is_ok(), "canonical y = {y}, sign {sign:#x}");
 			bytes[..32].copy_from_slice(&alias);
-			let parsed = S::public_key_from_bytes(&bytes).expect("non-small-order alias");
-			assert_eq!(parsed.as_ref(), bytes.as_slice(), "retain the original encoding");
+			assert!(
+				matches!(
+					S::public_key_from_bytes(&bytes),
+					Err(HybridSignatureError::InvalidPublicKey)
+				),
+				"non-canonical alias of y = {y}, sign {sign:#x}"
+			);
 			checked += 1;
 		}
 	}
@@ -97,11 +112,11 @@ fn h2_rejects_all_small_order_keys_and_aliases() {
 }
 
 #[test]
-fn h1_retains_mixed_order_and_noncanonical_public_keys() {
-	retains_other_key_encodings::<Ed25519MlDsa44>();
+fn h1_admits_mixed_order_and_refuses_noncanonical_public_keys() {
+	admits_mixed_order_and_refuses_noncanonical_keys::<Ed25519MlDsa44>();
 }
 
 #[test]
-fn h2_retains_mixed_order_and_noncanonical_public_keys() {
-	retains_other_key_encodings::<Ed25519FnDsa512>();
+fn h2_admits_mixed_order_and_refuses_noncanonical_public_keys() {
+	admits_mixed_order_and_refuses_noncanonical_keys::<Ed25519FnDsa512>();
 }

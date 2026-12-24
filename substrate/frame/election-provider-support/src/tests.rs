@@ -586,6 +586,74 @@ fn support_sorted_truncate_from_works() {
 }
 
 #[test]
+fn support_sorted_truncate_keeping_self_vote_works() {
+	// Target 7 backs itself with the least stake of all.
+	let support = Support { total: 105, voters: vec![(1, 50), (7, 5), (2, 30), (3, 20)] };
+
+	// Truncated: the self-vote takes the slot of the smallest kept backer.
+	let (bounded, backers_removed) =
+		BoundedSupport::<u32, ConstU32<2>>::sorted_truncate_keeping_self_vote(&7, support.clone());
+	assert_eq!(bounded, Support { total: 55, voters: vec![(1, 50), (7, 5)] }.try_into().unwrap());
+	assert_eq!(backers_removed, 2);
+	let (bounded, _) =
+		BoundedSupport::<u32, ConstU32<1>>::sorted_truncate_keeping_self_vote(&7, support.clone());
+	assert_eq!(bounded, Support { total: 5, voters: vec![(7, 5)] }.try_into().unwrap());
+	// A bound of zero keeps nothing.
+	let (bounded, backers_removed) =
+		BoundedSupport::<u32, ConstU32<0>>::sorted_truncate_keeping_self_vote(&7, support.clone());
+	assert_eq!(bounded, Support { total: 0, voters: vec![] }.try_into().unwrap());
+	assert_eq!(backers_removed, 4);
+
+	// Within bounds, or with the self-vote kept anyway, or with no self-vote: exactly as
+	// `sorted_truncate_from`.
+	for (target, bound_3) in [(7, true), (1, false), (99, false)] {
+		let keeping = BoundedSupport::<u32, ConstU32<4>>::sorted_truncate_keeping_self_vote(
+			&target,
+			support.clone(),
+		);
+		assert_eq!(
+			keeping,
+			BoundedSupport::<u32, ConstU32<4>>::sorted_truncate_from(support.clone())
+		);
+		if !bound_3 {
+			let keeping = BoundedSupport::<u32, ConstU32<2>>::sorted_truncate_keeping_self_vote(
+				&target,
+				support.clone(),
+			);
+			assert_eq!(
+				keeping,
+				BoundedSupport::<u32, ConstU32<2>>::sorted_truncate_from(support.clone())
+			);
+		}
+	}
+}
+
+#[test]
+fn supports_sorted_truncate_from_keeps_each_winners_self_vote() {
+	// GregoAI 011: winner 1 is backed by itself with 1 and by three larger nominators.
+	let supports: Supports<u32> = vec![
+		(1, Support { total: 304, voters: vec![(100, 100), (1, 1), (101, 101), (102, 102)] }),
+		(2, Support { total: 201, voters: vec![(100, 100), (101, 101)] }),
+	];
+	let (bounded, winners_removed, backers_removed) =
+		BoundedSupports::<u32, ConstU32<2>, ConstU32<2>>::sorted_truncate_from(supports);
+	assert_eq!(
+		bounded
+			.into_iter()
+			.map(|(k, v)| (k, Support { total: v.total, voters: v.voters.into_inner() }))
+			.collect::<Vec<_>>(),
+		vec![
+			// Within bounds: untouched.
+			(2, Support { total: 201, voters: vec![(100, 100), (101, 101)] }),
+			// The self-vote displaces 101, the smallest backer the plain truncation kept.
+			(1, Support { total: 103, voters: vec![(102, 102), (1, 1)] }),
+		]
+	);
+	assert_eq!(winners_removed, 0);
+	assert_eq!(backers_removed, 2);
+}
+
+#[test]
 fn supports_sorted_truncate_from_works() {
 	let supports: Supports<u32> = vec![
 		(1, Support { total: 303, voters: vec![(100, 100), (101, 101), (102, 102)] }),

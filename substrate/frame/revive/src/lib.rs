@@ -344,6 +344,17 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxEthExtrinsicWeight: Get<FixedU128>;
 
+		/// The most an Ethereum transaction's call to [`RUNTIME_PALLETS_ADDR`] may allocate while
+		/// it is decoded, in bytes as codec counts them (each vector or box at its length times
+		/// the size of its element), like the call decode limit of `UncheckedExtrinsic`.
+		///
+		/// The inner call is decoded from the transaction's input after the extrinsic's own
+		/// decode, so neither that decode's limit nor anything that counts it sees the inner
+		/// call; without this limit only the payload's length bounds what it decodes to. A call
+		/// over it is `InvalidTransaction::Call`. The default keeps the previous behaviour, no
+		/// limit.
+		type MaxRuntimePalletsCallSize: Get<u32>;
+
 		/// Allows debug-mode configuration, such as enabling unlimited contract size.
 		#[pallet::constant]
 		type DebugEnabled: Get<bool>;
@@ -449,6 +460,7 @@ pub mod pallet {
 			type FindAuthor = ();
 			type FeeInfo = ();
 			type MaxEthExtrinsicWeight = MaxEthExtrinsicWeight;
+			type MaxRuntimePalletsCallSize = ConstU32<{ u32::MAX }>;
 			type DebugEnabled = ConstBool<false>;
 			type GasScale = GasScale;
 			type OnBurn = ();
@@ -1873,11 +1885,25 @@ impl<T: Config> Pallet<T> {
 			// A contract call.
 			Some(dest) => {
 				if dest == RUNTIME_PALLETS_ADDR {
-					let Ok(dispatch_call) = <CallOf<T>>::decode(&mut &input[..]) else {
+					let Ok(dispatch_call) = crate::evm::decode_runtime_pallets_call::<T>(&input)
+					else {
 						return Err(EthTransactError::Message(format!(
 							"Failed to decode pallet-call {input:?}"
 						)));
 					};
+
+					// The call's declared weight is all that bounds this dispatch: refuse
+					// one heavier than an Ethereum extrinsic may be before running it,
+					// as a `Revive::call` with a huge `weight_limit` would otherwise run
+					// unbounded on the node serving the dry run (QUI-2541).
+					let call_weight = dispatch_call.get_dispatch_info().total_weight();
+					let max_weight = Self::evm_max_extrinsic_weight();
+					if call_weight.any_gt(max_weight) {
+						return Err(EthTransactError::Message(format!(
+							"pallet-call weight {call_weight:?} exceeds the maximum extrinsic \
+							 weight {max_weight:?}"
+						)));
+					}
 
 					if let Err(result) =
 						dispatch_call.clone().dispatch(RawOrigin::Signed(origin).into())
@@ -2824,7 +2850,11 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						dest,
 						$crate::Pallet::<Self>::convert_native_to_evm(value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: weight_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: weight_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						input_data,
@@ -2850,7 +2880,11 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						<Self as $crate::frame_system::Config>::RuntimeOrigin::signed(origin),
 						$crate::Pallet::<Self>::convert_native_to_evm(value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: weight_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: weight_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						code,

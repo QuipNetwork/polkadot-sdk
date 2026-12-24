@@ -491,3 +491,226 @@ pallet_revive::impl_runtime_apis_plus_revive_traits!(
 		}
 	}
 );
+
+#[cfg(test)]
+mod dry_run_weight_limit_tests {
+	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
+	//! block, so a looping constructor run with `Weight::MAX` returns.
+	use super::*;
+	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV1, Code};
+	use sp_runtime::BuildStorage;
+
+	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
+	const LOOPING_INITCODE: [u8; 3] = [0x5b, 0x5f, 0x56];
+
+	fn alice() -> AccountId {
+		sp_keyring::Sr25519Keyring::Alice.to_account_id()
+	}
+
+	fn new_test_ext() -> sp_io::TestExternalities {
+		let storage = RuntimeGenesisConfig {
+			balances: BalancesConfig {
+				balances: vec![(alice(), genesis_config_presets::ENDOWMENT)],
+				..Default::default()
+			},
+			revive: ReviveConfig { mapped_accounts: vec![alice()], ..Default::default() },
+			..Default::default()
+		}
+		.build_storage()
+		.expect("genesis builds");
+		let mut ext = sp_io::TestExternalities::new(storage);
+		ext.execute_with(|| System::set_block_number(1));
+		ext
+	}
+
+	fn max_block() -> Weight {
+		RuntimeBlockWeights::get().max_block
+	}
+
+	/// Dry-run the looping constructor with `weight_limit`; it must run out of
+	/// gas, and return the weight it consumed.
+	fn instantiate_looping(weight_limit: Option<Weight>) -> Weight {
+		new_test_ext().execute_with(|| {
+			let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::instantiate(
+				alice(),
+				0,
+				weight_limit,
+				None,
+				Code::Upload(LOOPING_INITCODE.to_vec()),
+				vec![],
+				None,
+			);
+			assert_eq!(
+				result.result.map(|_| ()),
+				Err(pallet_revive::Error::<Runtime>::OutOfGas.into()),
+			);
+			result.weight_consumed
+		})
+	}
+
+	/// Twice the block first: without the clamp it overruns the block and
+	/// fails here, where `Weight::MAX` would not return.
+	#[test]
+	fn a_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		for limit in [max_block().saturating_mul(2), Weight::MAX] {
+			let consumed = instantiate_looping(Some(limit));
+			assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+		}
+	}
+
+	/// The `call` dry run clamps too: a looping contract called with twice the
+	/// block, then `Weight::MAX`, runs out of gas within the block.
+	#[test]
+	fn a_call_dry_run_limit_above_the_block_is_clamped_and_returns() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			for limit in [max_block().saturating_mul(2), Weight::MAX] {
+				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::call(
+					alice(),
+					contract,
+					0,
+					Some(limit),
+					None,
+					vec![],
+				);
+				assert_eq!(
+					result.result.map(|_| ()),
+					Err(pallet_revive::Error::<Runtime>::OutOfGas.into()),
+				);
+				let consumed = result.weight_consumed;
+				assert!(consumed.all_lte(max_block()), "{consumed:?} > {:?}", max_block());
+			}
+		});
+	}
+
+	#[test]
+	fn a_dry_run_limit_of_one_block_or_none_is_unchanged() {
+		assert!(instantiate_looping(Some(max_block())).all_lte(max_block()));
+		assert!(instantiate_looping(None).all_lte(max_block()));
+	}
+
+	#[test]
+	fn a_small_dry_run_limit_is_respected() {
+		let limit = max_block() / 100;
+		let consumed = instantiate_looping(Some(limit));
+		assert!(consumed.all_lte(limit), "{consumed:?} > {limit:?}");
+	}
+
+	/// Runtime code that never returns: `JUMPDEST PUSH0 JUMP`, deployed by an
+	/// initcode that copies it out of its own tail and returns it.
+	fn deploy_looping_contract() -> pallet_revive::H160 {
+		let runtime = LOOPING_INITCODE;
+		let len = runtime.len() as u8;
+		let mut initcode =
+			vec![0x60, len, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, len, 0x60, 0x00, 0xf3];
+		initcode.extend_from_slice(&runtime);
+		frame_support::assert_ok!(Revive::instantiate_with_code(
+			RuntimeOrigin::signed(alice()),
+			0,
+			Revive::evm_max_extrinsic_weight(),
+			u128::MAX,
+			initcode,
+			vec![],
+			None,
+		));
+		System::events()
+			.into_iter()
+			.find_map(|record| match record.event {
+				RuntimeEvent::Revive(pallet_revive::Event::Instantiated { contract, .. }) => {
+					Some(contract)
+				},
+				_ => None,
+			})
+			.expect("the looping contract is deployed")
+	}
+
+	/// A transaction to `eth_transact`'s runtime-pallets address carrying a
+	/// `Revive::call` of `contract` with `weight_limit`.
+	fn pallet_call_tx(
+		contract: pallet_revive::H160,
+		weight_limit: Weight,
+	) -> pallet_revive::evm::GenericTransaction {
+		use codec::Encode;
+		use pallet_revive::AddressMapper;
+		let call = RuntimeCall::Revive(pallet_revive::Call::call {
+			dest: contract,
+			value: 0,
+			weight_limit,
+			storage_deposit_limit: u128::MAX,
+			data: vec![],
+		});
+		pallet_revive::evm::GenericTransaction {
+			from: Some(<Runtime as pallet_revive::Config>::AddressMapper::to_address(&alice())),
+			to: Some(pallet_revive::RUNTIME_PALLETS_ADDR),
+			input: call.encode().into(),
+			..Default::default()
+		}
+	}
+
+	/// Dry-run [`pallet_call_tx`] through `eth_transact`.
+	fn eth_dry_run_pallet_call(
+		contract: pallet_revive::H160,
+		weight_limit: Weight,
+	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
+		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), Default::default())
+	}
+
+	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
+		match result {
+			Err(pallet_revive::EthTransactError::Message(message)) => message,
+			other => panic!("expected an error message, got {other:?}"),
+		}
+	}
+
+	#[test]
+	fn an_eth_dry_run_refuses_a_pallet_call_heavier_than_an_extrinsic() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			// Twice the bound first: without the check it runs to `OutOfGas` and
+			// fails here, where `Weight::MAX` would not return.
+			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
+				let message = message(eth_dry_run_pallet_call(contract, limit));
+				assert!(
+					message.starts_with("pallet-call weight") && message.contains("exceeds"),
+					"{message}"
+				);
+			}
+		});
+	}
+
+	#[test]
+	fn an_eth_dry_run_still_dispatches_a_pallet_call_within_an_extrinsic() {
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			let limit = Revive::evm_max_extrinsic_weight() / 100;
+			let message = message(eth_dry_run_pallet_call(contract, limit));
+			assert!(
+				message.starts_with("Failed to dispatch call") && message.contains("OutOfGas"),
+				"{message}"
+			);
+		});
+	}
+
+	/// kimi R9: `trace_call` (`debug_traceCall`) runs the same dry run under a
+	/// tracer, so it is refused the same way and traces nothing.
+	#[test]
+	fn trace_call_refuses_a_pallet_call_heavier_than_an_extrinsic() {
+		use pallet_revive::evm::TracerType;
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			// Twice the bound first: without the check it runs to `OutOfGas`
+			// and returns its call trace, where `Weight::MAX` would not return.
+			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
+				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::trace_call(
+					pallet_call_tx(contract, limit),
+					TracerType::CallTracer(None),
+				);
+				let message = message(result);
+				assert!(
+					message.starts_with("pallet-call weight") && message.contains("exceeds"),
+					"{message}"
+				);
+			}
+		});
+	}
+}

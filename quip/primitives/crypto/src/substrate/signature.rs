@@ -110,6 +110,23 @@ fn hashed_index(paths: &[&str]) -> u32 {
 	u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) & ((1 << 31) - 1)
 }
 
+/// The input-free error for an `AddressUri` parse error (GregoAI wp-2
+/// G-001, design v2.1 item 2).
+///
+/// `AddressUriError` keeps a full copy of the secret URI, phrase and
+/// password included, and `SecretStringError::InvalidFormat` carries it into
+/// `Display` and `Debug`. Only the kind of error is kept, so a caller that
+/// logs or prints a rejected secret URI shows none of it.
+fn input_free(error: &sp_core::crypto::AddressUriError) -> SecretStringError {
+	use sp_core::crypto::AddressUriError;
+	match error {
+		AddressUriError::InvalidCharacterInPhrase(_) => SecretStringError::InvalidPhrase,
+		AddressUriError::InvalidCharacterInPass(_) => SecretStringError::InvalidPassword,
+		AddressUriError::MissingCharacterInHardPath(_) |
+		AddressUriError::MissingCharacterInSoftPath(_) => SecretStringError::InvalidPath,
+	}
+}
+
 /// The component seeds of the key that `phrase` and its hard-junction `paths`
 /// select. The classical seed is the Substrate secret URI `phrase//...`, as
 /// `subkey` and polkadot.js derive it. The post-quantum seed is the QUIP HD
@@ -743,7 +760,7 @@ where
 		s: &str,
 		password_override: Option<&str>,
 	) -> Result<(Self, Option<Self::Seed>), SecretStringError> {
-		let uri = sp_core::crypto::AddressUri::parse(s)?;
+		let uri = sp_core::crypto::AddressUri::parse(s).map_err(|e| input_free(&e))?;
 		let phrase = uri.phrase.unwrap_or(sp_core::crypto::DEV_PHRASE);
 		if let Some(hex) = phrase.strip_prefix("0x") {
 			if uri.pass.is_some() {

@@ -55,6 +55,7 @@ impl Config for Test {
 parameter_types! {
 	pub Bounds: ElectionBounds = ElectionBoundsBuilder::default().build();
 	pub static ElectionStatus: Result<Option<Weight>, ()> = Err(());
+	pub static SnapshotTargets: Vec<u64> = vec![];
 }
 pub struct OnChain;
 type SyncElection = onchain::OnChainExecution<OnChain>;
@@ -90,12 +91,16 @@ impl ElectionProvider for AsyncElection {
 	fn status() -> Result<Option<Weight>, ()> {
 		ElectionStatus::get()
 	}
+	fn is_snapshot_target(who: &u64) -> bool {
+		SnapshotTargets::get().contains(who)
+	}
 }
 fn prefs(percent: u32) -> ValidatorPrefs {
 	ValidatorPrefs { commission: Perbill::from_percent(percent), blocked: false }
 }
 fn ext() -> sp_io::TestExternalities {
 	ElectionStatus::set(Err(()));
+	SnapshotTargets::set(vec![]);
 	let mut storage = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
 	pallet_balances::GenesisConfig::<Test> {
 		balances: vec![(1, 1000), (2, 1000)],
@@ -191,6 +196,114 @@ fn minimum_commission_still_precedes_the_round_guard() {
 		assert_noop!(
 			Staking::validate(RuntimeOrigin::signed(2), prefs(0)),
 			Error::<Test>::CommissionTooLow
+		);
+	});
+}
+
+// QUI-2811 (GregoAI 011): a validator named by the target snapshot must not chill and unbond to
+// the existential deposit before the voter snapshot records its own stake.
+
+fn active(who: u64) -> u128 {
+	Ledger::<Test>::get(who).unwrap().active
+}
+
+#[test]
+fn snapshotted_target_keeps_the_validator_bond_after_chill() {
+	ext().execute_with(|| {
+		MinValidatorBond::<Test>::put(50);
+		ElectionStatus::set(Ok(None));
+		SnapshotTargets::set(vec![1]);
+		assert_ok!(Staking::chill(RuntimeOrigin::signed(1)));
+		assert!(!Validators::<Test>::contains_key(1));
+		// GregoAI's step: all but the existential deposit.
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(1), 99),
+			Error::<Test>::BondLockedForElection
+		);
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(1), 51),
+			Error::<Test>::BondLockedForElection
+		);
+		// Down to the minimum is allowed, and so is rebonding.
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(1), 50));
+		assert_eq!(active(1), 50);
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(1), 1),
+			Error::<Test>::BondLockedForElection
+		);
+		assert_ok!(Staking::rebond(RuntimeOrigin::signed(1), 50));
+		assert_eq!(active(1), 100);
+		// Once the round is over the stash is free to leave.
+		SnapshotTargets::set(vec![]);
+		ElectionStatus::set(Err(()));
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(1), 100));
+		assert_eq!(active(1), 0);
+	});
+}
+
+#[test]
+fn unbonding_everything_cannot_chill_out_of_the_lock() {
+	ext().execute_with(|| {
+		MinValidatorBond::<Test>::put(50);
+		SnapshotTargets::set(vec![1]);
+		// `unbond(value >= total)` chills first; the refusal reverts the chill too.
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(1), 1_000),
+			Error::<Test>::BondLockedForElection
+		);
+		assert!(Validators::<Test>::contains_key(1));
+	});
+}
+
+#[test]
+fn a_target_turned_nominator_keeps_the_validator_bond() {
+	ext().execute_with(|| {
+		MinValidatorBond::<Test>::put(50);
+		MinNominatorBond::<Test>::put(10);
+		assert_ok!(Staking::validate(RuntimeOrigin::signed(2), prefs(0)));
+		SnapshotTargets::set(vec![1]);
+		assert_ok!(Staking::nominate(RuntimeOrigin::signed(1), vec![2]));
+		assert!(Nominators::<Test>::contains_key(1));
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(1), 60),
+			Error::<Test>::BondLockedForElection
+		);
+		// The stash it nominates is not snapshotted, but it is still a validator: its own
+		// minimum applies as before.
+		assert_noop!(
+			Staking::unbond(RuntimeOrigin::signed(2), 60),
+			Error::<Test>::InsufficientBond
+		);
+	});
+}
+
+#[test]
+fn stashes_outside_the_snapshot_unbond_as_before() {
+	ext().execute_with(|| {
+		MinValidatorBond::<Test>::put(50);
+		ElectionStatus::set(Ok(None));
+		// 2 is neither a validator nor a snapshot target: no minimum.
+		SnapshotTargets::set(vec![1]);
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(2), 99));
+		assert_eq!(active(2), 1);
+		// A chilled validator outside the snapshot leaves freely, as today.
+		SnapshotTargets::set(vec![]);
+		assert_ok!(Staking::chill(RuntimeOrigin::signed(1)));
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(1), 99));
+		assert_eq!(active(1), 1);
+	});
+}
+
+#[test]
+fn the_staking_interface_unbond_is_held_too() {
+	use sp_staking::StakingInterface;
+	ext().execute_with(|| {
+		MinValidatorBond::<Test>::put(50);
+		SnapshotTargets::set(vec![1]);
+		assert_ok!(Staking::chill(RuntimeOrigin::signed(1)));
+		assert_noop!(
+			<Staking as StakingInterface>::unbond(&1, 99),
+			Error::<Test>::BondLockedForElection
 		);
 	});
 }
