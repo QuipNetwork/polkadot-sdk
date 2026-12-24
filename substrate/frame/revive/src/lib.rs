@@ -344,6 +344,17 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxEthExtrinsicWeight: Get<FixedU128>;
 
+		/// The most an Ethereum transaction's call to [`RUNTIME_PALLETS_ADDR`] may allocate while
+		/// it is decoded, in bytes as codec counts them (each vector or box at its length times
+		/// the size of its element), like the call decode limit of `UncheckedExtrinsic`.
+		///
+		/// The inner call is decoded from the transaction's input after the extrinsic's own
+		/// decode, so neither that decode's limit nor anything that counts it sees the inner
+		/// call; without this limit only the payload's length bounds what it decodes to. A call
+		/// over it is `InvalidTransaction::Call`. The default keeps the previous behaviour, no
+		/// limit.
+		type MaxRuntimePalletsCallSize: Get<u32>;
+
 		/// Allows debug-mode configuration, such as enabling unlimited contract size.
 		#[pallet::constant]
 		type DebugEnabled: Get<bool>;
@@ -449,6 +460,7 @@ pub mod pallet {
 			type FindAuthor = ();
 			type FeeInfo = ();
 			type MaxEthExtrinsicWeight = MaxEthExtrinsicWeight;
+			type MaxRuntimePalletsCallSize = ConstU32<{ u32::MAX }>;
 			type DebugEnabled = ConstBool<false>;
 			type GasScale = GasScale;
 			type OnBurn = ();
@@ -1873,7 +1885,8 @@ impl<T: Config> Pallet<T> {
 			// A contract call.
 			Some(dest) => {
 				if dest == RUNTIME_PALLETS_ADDR {
-					let Ok(dispatch_call) = <CallOf<T>>::decode(&mut &input[..]) else {
+					let Ok(dispatch_call) = crate::evm::decode_runtime_pallets_call::<T>(&input)
+					else {
 						return Err(EthTransactError::Message(format!(
 							"Failed to decode pallet-call {input:?}"
 						)));

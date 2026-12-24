@@ -142,12 +142,10 @@ impl GenericTransaction {
 
 		let mut call = if let Some(dest) = self.to {
 			if dest == RUNTIME_PALLETS_ADDR {
-				let call =
-					CallOf::<T>::decode_all_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut &data[..])
-						.map_err(|_| {
-						log::debug!(target: LOG_TARGET, "Failed to decode data as Call");
-						InvalidTransaction::Call
-					})?;
+				let call = decode_runtime_pallets_call::<T>(&data).map_err(|_| {
+					log::debug!(target: LOG_TARGET, "Failed to decode data as Call");
+					InvalidTransaction::Call
+				})?;
 
 				if !value.is_zero() {
 					log::debug!(target: LOG_TARGET, "Runtime pallets address cannot be called with value");
@@ -256,4 +254,22 @@ impl GenericTransaction {
 			eth_gas_limit: gas,
 		})
 	}
+}
+
+/// Decode the input of an Ethereum transaction to [`RUNTIME_PALLETS_ADDR`] as a call: nesting
+/// limited to `MAX_EXTRINSIC_DEPTH`, the whole input consumed, and at most
+/// [`Config::MaxRuntimePalletsCallSize`] bytes allocated, as codec counts them.
+pub fn decode_runtime_pallets_call<T: Config>(data: &[u8]) -> Result<CallOf<T>, codec::Error> {
+	let mut input = data;
+	let call = {
+		// The limit is exclusive in codec; add one so a call counting exactly the limit decodes,
+		// as `UncheckedExtrinsic` does for its own call.
+		let limit = (T::MaxRuntimePalletsCallSize::get() as usize).saturating_add(1);
+		let mut counted = codec::MemTrackingInput::new(&mut input, limit);
+		CallOf::<T>::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut counted)?
+	};
+	if !input.is_empty() {
+		return Err("Input buffer has still data left after decoding!".into());
+	}
+	Ok(call)
 }

@@ -63,8 +63,12 @@ pub type SignedExtra = (
 	ChargeTransactionPayment<Test>,
 	crate::evm::tx_extension::SetOrigin<Test>,
 );
+/// The test runtime's decode limit: one byte below the SDK default. It is a distinct limit, so
+/// the whole suite runs the pallet's extrinsic wrapper and fee code at a non-default
+/// `MAX_CALL_SIZE`, without changing any test's outcome.
+pub const MAX_CALL_SIZE: usize = sp_runtime::generic::DEFAULT_MAX_CALL_SIZE - 1;
 pub type UncheckedExtrinsic =
-	crate::evm::runtime::UncheckedExtrinsic<Address, Signature, EthExtraImpl>;
+	crate::evm::runtime::UncheckedExtrinsic<Address, Signature, EthExtraImpl, MAX_CALL_SIZE>;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EthExtraImpl;
@@ -334,6 +338,7 @@ parameter_types! {
 	pub const DepositPerItem: BalanceOf<Test> = 2;
 	pub const CodeHashLockupDepositPercent: Perbill = Perbill::from_percent(30);
 	pub static ChainId: u64 = 448;
+	pub static MaxRuntimePalletsCallSize: u32 = u32::MAX;
 }
 
 impl Convert<Weight, BalanceOf<Self>> for Test {
@@ -401,7 +406,8 @@ impl Config for Test {
 	type ChainId = ChainId;
 	type FindAuthor = Test;
 	type Precompiles = (precompiles::WithInfo<Self>, precompiles::NoInfo<Self>);
-	type FeeInfo = FeeInfo<Address, Signature, EthExtraImpl>;
+	type FeeInfo = FeeInfo<Address, Signature, EthExtraImpl, MAX_CALL_SIZE>;
+	type MaxRuntimePalletsCallSize = MaxRuntimePalletsCallSize;
 	type DebugEnabled = DebugFlag;
 	type OnBurn = ResolveTo<BurnDestination, Balances>;
 }
