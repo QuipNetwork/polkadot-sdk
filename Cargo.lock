@@ -18530,6 +18530,7 @@ name = "quip-crypto-primitives"
 version = "0.1.0"
 dependencies = [
  "array-bytes 6.2.3",
+ "curve25519-dalek",
  "hkdf",
  "parity-scale-codec",
  "pqhybridsign",

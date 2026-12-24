@@ -735,4 +735,70 @@ mod tests {
 		assert!(pair.public().vrf_verify(&upstream, &upstream_signature));
 		assert!(pair.public().vrf_verify(&hybrid.clone_sr25519(), &hybrid_signature));
 	}
+
+	/// G-002 (GregoAI wp-2), ported onto 0.2.0: no surface accepts a key whose
+	/// sr25519 half is the identity.
+	///
+	/// Grego's version signed a VRF proof with a zero sr25519 scalar (public
+	/// half `0·B`, pre-output `0·H`) and checked that every surface refused it.
+	/// At the pqhybridsign RC that proof cannot be made through the library:
+	/// `composite::signing_key_from_secret` refuses a secret whose classical
+	/// public key verification would refuse, so the test pins that first.
+	/// It then checks the verifier side: the suite refuses the key, and with a
+	/// real proof every surface BABE uses refuses it under the identity-half
+	/// key while accepting it under the honest key: `VrfPublic::vrf_verify`
+	/// (sc-consensus-babe and pallet-babe), `make_bytes` (sp-consensus-babe's
+	/// randomness), `vrf_output` and `HybridVrf::vrf_verify`. The ML-DSA-44 half
+	/// stays a real key throughout.
+	#[test]
+	fn the_vrf_refuses_an_identity_sr25519_half() {
+		let pair = Pair::from_seed_slice(&[31u8; MASTER_SEED_LEN]).expect("root pair");
+		let mut weak_secret = pair.secret().to_bytes();
+		weak_secret[..32].fill(0);
+		let mut scratch = [0u8; HYBRID_PK_LEN];
+		assert!(
+			pqhybridsign::composite::signing_key_from_secret::<SrMl44>(
+				weak_secret.as_ref(),
+				&mut scratch
+			)
+			.is_err(),
+			"the signer must refuse a zero sr25519 scalar"
+		);
+
+		let honest_public = pair.public();
+		let mut weak_public = honest_public.clone();
+		AsMut::<[u8]>::as_mut(&mut weak_public)[..32].fill(0);
+		assert!(
+			Sr25519MlDsa44::public_key_from_bytes(weak_public.as_ref()).is_err(),
+			"the suite must refuse the identity half"
+		);
+
+		let sign_data = babe::make_vrf_sign_data(&[12u8; babe::RANDOMNESS_LENGTH], 6, 14);
+		let signature = VrfSecret::vrf_sign(&pair, &sign_data);
+		let accepted = |public: &Public| {
+			let mut by = Vec::new();
+			if VrfPublic::vrf_verify(public, &sign_data, &signature) {
+				by.push("VrfPublic::vrf_verify");
+			}
+			if <Pair as HybridVrf>::vrf_verify(public, &sign_data, &signature) {
+				by.push("HybridVrf::vrf_verify");
+			}
+			if vrf_output(public, &sign_data, &signature).is_some() {
+				by.push("vrf_output");
+			}
+			if make_bytes::<32>(public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
+				.is_some()
+			{
+				by.push("make_bytes");
+			}
+			by
+		};
+		assert_eq!(
+			accepted(&honest_public).len(),
+			4,
+			"control: the honest key passes every surface"
+		);
+		let by = accepted(&weak_public);
+		assert!(by.is_empty(), "identity-half key accepted by {by:?}");
+	}
 }

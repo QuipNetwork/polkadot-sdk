@@ -1,37 +1,41 @@
 //! Junctions on a hybrid pair are pqhybridsign's HKDF junction for every
-//! suite (design note v2 §4); sr25519 and ed25519 hard derivation are gone
-//! (GregoAI wp-2 G-003).
+//! suite (GregoAI wp-2 G-003), ported onto 0.2.0: a pair made from a 32-byte
+//! root seed derives each hard junction with pqhybridsign's
+//! `derive_hard_junction` and keeps the child root as its raw seed; sr25519
+//! and ed25519 hard derivation are not used.
 
 use sp_core::crypto::{DeriveError, DeriveJunction, Pair as PairT};
 
 use super::{ed25519_fndsa512, ed25519_mldsa44, sr25519_fndsa512, sr25519_mldsa44};
 
-const SEED: [u8; 32] = [0x2a; 32];
+const ROOT: [u8; 32] = [0x2a; 32];
 
-/// The seed pqhybridsign's HKDF junction gives for `path` from `seed`.
-fn hkdf_path(seed: [u8; 32], path: &[DeriveJunction]) -> [u8; 32] {
-	path.iter().fold(seed, |parent, junction| {
-		pqhybridsign::derive::derive_hard_junction(&parent, junction.inner()).expect("junction")
+/// The root pqhybridsign's HKDF junction gives for `path` from `root`.
+fn hkdf_path(root: [u8; 32], path: &[DeriveJunction]) -> [u8; 32] {
+	path.iter().fold(root, |parent, junction| {
+		*pqhybridsign::derive::derive_hard_junction(&parent, junction.inner()).expect("junction")
 	})
 }
 
-fn check<P>(suite: &str)
+fn check<P: PairT>(suite: &str)
 where
-	P: PairT<Seed = [u8; 32]>,
 	P::Public: core::fmt::Debug,
 {
-	let root = P::from_seed(&SEED);
+	let root = P::from_seed_slice(&ROOT).expect("root pair");
 	for path in [
 		vec![DeriveJunction::hard(1u64)],
 		vec![DeriveJunction::hard("Alice"), DeriveJunction::hard(7u64)],
-		// Design v2.3 §5: `derive` has no junction limit (the two-junction rule
-		// is SURI parsing's). Three hard junctions are the chained HKDF.
+		// `derive` has no junction limit: three hard junctions are the chained HKDF.
 		vec![DeriveJunction::hard(1u64), DeriveJunction::hard(2u64), DeriveJunction::hard(3u64)],
 	] {
-		let (child, child_seed) = root.derive(path.clone().into_iter(), None).expect("derive");
-		let want = hkdf_path(SEED, &path);
-		assert_eq!(child_seed, Some(want), "{suite}");
-		assert_eq!(child.public(), P::from_seed(&want).public(), "{suite}");
+		let (child, _) = root.derive(path.clone().into_iter(), None).expect("derive");
+		let want = hkdf_path(ROOT, &path);
+		assert_eq!(child.to_raw_vec(), want.to_vec(), "{suite}: the child is the HKDF root");
+		assert_eq!(
+			child.public(),
+			P::from_seed_slice(&want).expect("child pair").public(),
+			"{suite}"
+		);
 	}
 	// A soft junction is refused, anywhere in the path.
 	for path in [
@@ -43,12 +47,14 @@ where
 			"{suite}"
 		);
 	}
-	// A raw seed with junctions goes through the same derivation.
+	// A raw root seed with junctions goes through the same derivation.
 	let raw = format!("0x{}//1", "2a".repeat(32));
 	let (from_suri, _) = P::from_string_with_seed(&raw, None).expect("raw seed SURI");
 	assert_eq!(
 		from_suri.public(),
-		P::from_seed(&hkdf_path(SEED, &[DeriveJunction::hard(1u64)])).public(),
+		P::from_seed_slice(&hkdf_path(ROOT, &[DeriveJunction::hard(1u64)]))
+			.expect("child pair")
+			.public(),
 		"{suite}"
 	);
 }

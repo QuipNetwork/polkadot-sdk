@@ -49,8 +49,9 @@ pub(crate) fn ed25519_small_order_forgery() -> [u8; 64] {
 
 /// Every 32-byte string that decodes to a small-order Edwards point: the
 /// eight torsion points `k·T` for an order-8 `T`, each with its canonical
-/// `y`, the other sign bit, and `y + p` where that fits (`y < 19`). The same
-/// enumeration is checked against zebra in crypto-core's `classical_key`.
+/// `y`, the other sign bit, and `y + p` where that fits (`y < 19`).
+/// crypto-core's `tests/ed25519_key_validation.rs` checks small-order keys and
+/// aliases at the suite.
 pub(crate) fn small_order_ed25519_encodings() -> Vec<[u8; 32]> {
 	// An order-8 point (libsodium's small-order blocklist).
 	let mut t_bytes = [0u8; 32];
