@@ -12,11 +12,13 @@
 
 use sp_core::crypto::CryptoTypeId;
 
-use crate::substrate::signature::{
-    Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
-    SubstrateSignatureScheme,
+use crate::{
+	substrate::signature::{
+		Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
+		SubstrateSignatureScheme,
+	},
+	suite::ed25519_mldsa44::{Ed25519MlDsa44, HYBRID_PK_LEN, HYBRID_SIG_LEN},
 };
-use crate::suite::ed25519_mldsa44::{Ed25519MlDsa44, HYBRID_PK_LEN, HYBRID_SIG_LEN};
 
 /// Unique identifier for the H1 hybrid crypto scheme.
 pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h144");
@@ -26,10 +28,11 @@ pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h144");
 pub struct SubstrateH1;
 
 impl SubstrateSignatureScheme for SubstrateH1 {
-    type Suite = Ed25519MlDsa44;
-    const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
-    const QUIP_HD_SUITE: pqhybridsign::quip_hd::HybridSuite =
-        pqhybridsign::quip_hd::HybridSuite::EdMl44;
+	type Suite = Ed25519MlDsa44;
+	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
+
+	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
+		pqhybridsign::mnemonic::HybridSuite::EdMl44;
 }
 
 /// Substrate-style encoded H1 public key.
@@ -47,63 +50,62 @@ pub type Pair = SignaturePair<SubstrateH1, HYBRID_PK_LEN, HYBRID_SIG_LEN>;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::MASTER_SEED_LEN;
-    use sp_core::Pair as _;
-    use crate::suite::ed25519_mldsa44::Ed25519MlDsa44;
-    use crate::HybridSignatureScheme;
+	use super::*;
+	use crate::{suite::ed25519_mldsa44::Ed25519MlDsa44, HybridSignatureScheme, MASTER_SEED_LEN};
+	use sp_core::Pair as _;
 
-    mod app {
-        use crate::substrate::ed25519_mldsa44 as hybrid;
-        use sp_application_crypto::{app_crypto, key_types::GRANDPA};
+	mod app {
+		use crate::substrate::ed25519_mldsa44 as hybrid;
+		use sp_application_crypto::{app_crypto, key_types::GRANDPA};
 
-        app_crypto!(hybrid, GRANDPA);
-    }
+		app_crypto!(hybrid, GRANDPA);
+	}
 
-    #[test]
-    fn public_and_signature_roundtrip_to_suite_types() {
-        let seed = [5u8; MASTER_SEED_LEN];
-        let (secret, public) = Ed25519MlDsa44::from_seed_slice(&seed).unwrap();
-        let signature = Ed25519MlDsa44::sign_deterministic(&secret, b"hello", b"", b"");
+	#[test]
+	fn public_and_signature_roundtrip_to_suite_types() {
+		let seed = [5u8; MASTER_SEED_LEN];
+		let (secret, public) = Ed25519MlDsa44::from_seed_slice(&seed).unwrap();
+		let signature =
+			Ed25519MlDsa44::sign_deterministic(&secret, b"hello", b"", b"").expect("sign");
 
-        let wrapped_public = Public::from_suite_public(public.clone());
-        let wrapped_signature = Signature::from_suite_signature(signature.clone());
+		let wrapped_public = Public::from_suite_public(public.clone());
+		let wrapped_signature = Signature::from_suite_signature(signature.clone());
 
-        let decoded_public = wrapped_public.to_suite_public().unwrap();
-        let decoded_signature = wrapped_signature.to_suite_signature().unwrap();
+		let decoded_public = wrapped_public.to_suite_public().unwrap();
+		let decoded_signature = wrapped_signature.to_suite_signature().unwrap();
 
-        assert_eq!(decoded_public.as_ref(), public.as_ref());
-        assert_eq!(decoded_signature.as_ref(), signature.as_ref());
-    }
+		assert_eq!(decoded_public.as_ref(), public.as_ref());
+		assert_eq!(decoded_signature.as_ref(), signature.as_ref());
+	}
 
-    #[test]
-    fn pair_sign_and_verify_matches_suite_verification() {
-        let seed = [9u8; MASTER_SEED_LEN];
-        let pair = Pair::from_seed(&seed);
-        let signature = pair.sign(b"hello grandpa");
+	#[test]
+	fn pair_sign_and_verify_matches_suite_verification() {
+		let seed = [9u8; MASTER_SEED_LEN];
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
+		let signature = pair.sign(b"hello grandpa");
 
-        assert!(Pair::verify(&signature, b"hello grandpa", &pair.public()));
-        assert!(!Pair::verify(&signature, b"wrong", &pair.public()));
-    }
+		assert!(Pair::verify(&signature, b"hello grandpa", &pair.public()));
+		assert!(!Pair::verify(&signature, b"wrong", &pair.public()));
+	}
 
-    #[test]
-    fn app_crypto_can_wrap_the_hybrid_types() {
-        let seed = [11u8; MASTER_SEED_LEN];
-        let pair = Pair::from_seed(&seed);
-        let signature: app::Signature = pair.sign(b"quip").into();
-        let public: app::Public = pair.public().into();
+	#[test]
+	fn app_crypto_can_wrap_the_hybrid_types() {
+		let seed = [11u8; MASTER_SEED_LEN];
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
+		let signature: app::Signature = pair.sign(b"quip").into();
+		let public: app::Public = pair.public().into();
 
-        assert!(app::Pair::verify(&signature, b"quip", &public));
-    }
+		assert!(app::Pair::verify(&signature, b"quip", &public));
+	}
 
-    #[test]
-    fn hard_suri_derivation_is_supported() {
-        let pair = Pair::from_string("//Alice", None).unwrap();
-        let pair_again = Pair::from_string("//Alice", None).unwrap();
+	#[test]
+	fn hard_suri_derivation_is_supported() {
+		let pair = Pair::from_string("//Alice", None).unwrap();
+		let pair_again = Pair::from_string("//Alice", None).unwrap();
 
-        assert_eq!(
-            AsRef::<[u8]>::as_ref(&pair.public()),
-            AsRef::<[u8]>::as_ref(&pair_again.public())
-        );
-    }
+		assert_eq!(
+			AsRef::<[u8]>::as_ref(&pair.public()),
+			AsRef::<[u8]>::as_ref(&pair_again.public())
+		);
+	}
 }

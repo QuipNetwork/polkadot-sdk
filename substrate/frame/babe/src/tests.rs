@@ -50,7 +50,8 @@ fn empty_randomness_is_correct() {
 // Generate real hybrid VRF outputs independently of the segment storage.
 fn randomness_outputs(count: u64, first_slot: u64) -> Vec<BabeRandomness> {
 	use quip_crypto_primitives::HybridVrf;
-	let pair = sp_consensus_babe::AuthorityPair::from_seed(&[42; 32]);
+	let pair = sp_consensus_babe::AuthorityPair::from_seed_slice(&[42; 32])
+		.expect("a 32-byte root is a valid hybrid seed; qed");
 	(first_slot..first_slot + count)
 		.map(|slot| {
 			let transcript = sp_consensus_babe::make_vrf_transcript(&[17; 32], slot.into(), 3);

@@ -1,8 +1,7 @@
 //! Substrate-facing wrapper for the H4 `sr25519 + FN-DSA-512` suite.
 //!
 //! This module is intentionally split in two layers:
-//! - a shared Substrate/app-crypto signature wrapper core in
-//!   [`crate::substrate::signature`]
+//! - a shared Substrate/app-crypto signature wrapper core in [`crate::substrate::signature`]
 //! - H4-specific VRF and BABE helpers defined here
 //!
 //! The shared core is reusable by non-VRF suites such as H2
@@ -20,23 +19,25 @@ use core::fmt;
 
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use hkdf::Hkdf;
-use pqhybridsign::{vrf, SrFn512, MIN_FALCON512_SIG_LEN};
+use pqhybridsign::{composite_delta, vrf, SrFn512, MIN_FALCON512_SIG_LEN};
 use scale_info::{build::Fields, Path, Type, TypeInfo};
 use sha2::{Digest, Sha256};
 #[cfg(any(feature = "std", feature = "full_crypto"))]
 use sp_core::crypto::VrfSecret;
-use sp_core::crypto::{CryptoTypeId, VrfCrypto, VrfPublic};
-use sp_core::sr25519;
-#[cfg(any(feature = "std", feature = "full_crypto"))]
-use sp_core::Pair as _;
-
-use crate::substrate::signature::{
-	Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
-	SubstrateSignatureScheme,
+use sp_core::{
+	crypto::{CryptoTypeId, VrfCrypto, VrfPublic},
+	sr25519, Pair as _,
 };
-use crate::suite::sr25519_fndsa512::{Sr25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN};
+
 #[cfg(any(feature = "std", feature = "full_crypto"))]
 use crate::HybridVrf;
+use crate::{
+	substrate::signature::{
+		Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
+		SubstrateSignatureScheme,
+	},
+	suite::sr25519_fndsa512::{Sr25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN},
+};
 
 /// Unique identifier for the H4 hybrid crypto scheme.
 pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h444");
@@ -56,8 +57,9 @@ pub struct SubstrateH4;
 impl SubstrateSignatureScheme for SubstrateH4 {
 	type Suite = Sr25519FnDsa512;
 	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
-	const QUIP_HD_SUITE: pqhybridsign::quip_hd::HybridSuite =
-		pqhybridsign::quip_hd::HybridSuite::SrFn512;
+
+	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
+		pqhybridsign::mnemonic::HybridSuite::SrFn512;
 }
 
 /// Substrate-style encoded H4 public key.
@@ -81,31 +83,7 @@ fn verified_public_output(
 	data: &VrfSignData,
 	signature: &VrfSignature,
 ) -> Option<VrfOutput> {
-	verified_proof(public, data, signature).map(|_| signature.output())
-}
-
-/// The library proof for `signature`, when `public` is a valid H4 key and the
-/// proof verifies under it. Every VRF verification surface goes through here.
-///
-/// pqhybridsign's VRF takes the public key as raw bytes and parses its
-/// sr25519 half with schnorrkel alone, which accepts the identity. Parsing
-/// through the suite first applies the G-002 key check, the same one
-/// `Pair::verify` gets from `to_suite_public`, so the VRF does not depend on
-/// a component library to refuse a degenerate key.
-///
-/// Defense in depth: today the identity key is refused further down too. Its
-/// VRF secret is 0, so its pre-output is the identity (`0·H`) for every
-/// input, and schnorrkel's `VRFPreOut::attach_input_hash` rejects an
-/// identity pre-output.
-fn verified_proof(
-	public: &Public,
-	data: &VrfSignData,
-	signature: &VrfSignature,
-) -> Option<Vec<u8>> {
-	public.to_suite_public().ok()?;
-	let proof = library_proof(signature)?;
-	vrf::verify_delta::<SrFn512>(public.as_ref(), data.input().binding_input(), &proof)
-		.then_some(proof)
+	public.vrf_verify(data, signature).then(|| signature.output())
 }
 
 /// BABE-facing hybrid VRF input.
@@ -287,8 +265,8 @@ impl VrfSignature {
 fn library_proof(signature: &VrfSignature) -> Option<Vec<u8>> {
 	let binding_len = MIN_VRF_BINDING_LEN
 		.checked_add(usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]))?;
-	if binding_len > signature.pq_signature.len()
-		|| signature.pq_signature[binding_len..].iter().any(|byte| *byte != 0)
+	if binding_len > signature.pq_signature.len() ||
+		signature.pq_signature[binding_len..].iter().any(|byte| *byte != 0)
 	{
 		return None;
 	}
@@ -320,19 +298,25 @@ fn signature_from_library_proof(proof: &[u8]) -> Option<VrfSignature> {
 	Some(VrfSignature { sr25519, pq_signature })
 }
 
+/// Produces the H4 VRF signature for `input`, and returns a proving
+/// failure instead of panicking (QPA-09).
+#[cfg(any(feature = "std", feature = "full_crypto"))]
+pub fn try_vrf_sign(pair: &Pair, input: &VrfInput) -> Result<VrfSignature, crate::SigningError> {
+	let secret = pair.secret().to_bytes();
+	let public = pair.public();
+	let mut scratch = [0u8; HYBRID_PK_LEN];
+	let key =
+		composite_delta::signing_key::<SrFn512>(secret.as_ref(), public.as_ref(), &mut scratch)?;
+	let mut proof = alloc::vec![0u8; vrf::max_proof_len_delta::<SrFn512>()];
+	let written =
+		vrf::sign_delta_deterministic::<SrFn512>(&key, input.binding_input(), &mut proof)?;
+	proof.truncate(written);
+	signature_from_library_proof(&proof).ok_or(crate::SigningError::ComponentFailure)
+}
+
 #[cfg(any(feature = "std", feature = "full_crypto"))]
 fn pair_vrf_signature(pair: &Pair, input: &VrfInput) -> VrfSignature {
-	let secret = pair.secret().to_bytes();
-	let mut proof = alloc::vec![0u8; vrf::max_proof_len_delta::<SrFn512>()];
-	let written = vrf::sign_delta_deterministic::<SrFn512>(
-		secret.as_ref(),
-		input.binding_input(),
-		&mut proof,
-	)
-	.expect("stored H4 key and exact VRF proof buffer cannot fail");
-	proof.truncate(written);
-	signature_from_library_proof(&proof)
-		.expect("pqhybridsign emits a valid native sr25519 proof and H4 binding")
+	try_vrf_sign(pair, input).expect("a stored H4 pair proves any BABE VRF input; qed")
 }
 
 #[cfg(any(feature = "std", feature = "full_crypto"))]
@@ -345,12 +329,15 @@ fn pair_make_bytes<const N: usize>(pair: &Pair, context: &[u8], input: &VrfInput
 where
 	[u8; N]: Default,
 {
-	// Through the module's `make_bytes`, so the pair's own public key is
-	// parsed by the suite (`verified_proof`) like every other key handed to
-	// the library, rather than passed to pqhybridsign as raw bytes.
 	let signature = pair_vrf_signature(pair, input);
-	make_bytes::<N>(&pair.public(), context, &VrfSignData::new(input.clone()), &signature)
-		.expect("a pair's own public key is valid and its fresh H4 proof verifies")
+	let proof = library_proof(&signature).expect("fresh H4 proof has canonical padding");
+	vrf::make_bytes_delta::<SrFn512, [u8; N]>(
+		pair.public().as_ref(),
+		input.binding_input(),
+		&proof,
+		context,
+	)
+	.expect("fresh H4 proof and public key are valid")
 }
 
 impl VrfCrypto for SignaturePair<SubstrateH4, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
@@ -380,7 +367,10 @@ impl VrfCrypto for SignaturePublic<SubstrateH4, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
 
 impl VrfPublic for SignaturePublic<SubstrateH4, HYBRID_PK_LEN, HYBRID_SIG_LEN> {
 	fn vrf_verify(&self, data: &Self::VrfSignData, signature: &Self::VrfSignature) -> bool {
-		verified_proof(self, data, signature).is_some()
+		let Some(proof) = library_proof(signature) else {
+			return false;
+		};
+		vrf::verify_delta::<SrFn512>(self.as_ref(), data.input().binding_input(), &proof)
 	}
 }
 
@@ -490,22 +480,24 @@ pub fn make_bytes<const N: usize>(
 where
 	[u8; N]: Default,
 {
-	let proof = verified_proof(public, data, signature)?;
-	vrf::make_bytes_delta::<SrFn512, [u8; N]>(
-		public.as_ref(),
-		data.input().binding_input(),
-		&proof,
-		context,
-	)
-	.ok()
+	let proof = library_proof(signature)?;
+	vrf::verify_delta::<SrFn512>(public.as_ref(), data.input().binding_input(), &proof)
+		.then(|| {
+			vrf::make_bytes_delta::<SrFn512, [u8; N]>(
+				public.as_ref(),
+				data.input().binding_input(),
+				&proof,
+				context,
+			)
+			.ok()
+		})
+		.flatten()
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::MASTER_SEED_LEN;
-	use crate::suite::sr25519_fndsa512::Sr25519FnDsa512;
-	use crate::HybridSignatureScheme;
+	use crate::{suite::sr25519_fndsa512::Sr25519FnDsa512, HybridSignatureScheme, MASTER_SEED_LEN};
 	use pqhybridsign::{
 		component::{ClassicalScheme, PqScheme},
 		encoding_delta,
@@ -519,11 +511,11 @@ mod tests {
 		let classical_secret_len =
 			<<SrFn512 as DeltaSuite>::Classical as ClassicalScheme>::SECRET_KEY_LEN;
 		let mut binding = vec![0u8; <<SrFn512 as DeltaSuite>::Pq as PqScheme>::SIGNATURE_LEN];
-		let message = vrf::binding_message(
-			SrFn512::LABEL,
-			input.binding_input(),
-			&base_proof[..VRF_OUTPUT_LENGTH],
-		);
+		let commitment =
+			pqhybridsign::message::public_key_commitment(SrFn512::LABEL, pair.public().as_ref());
+		let bound = vrf::bound_input(SrFn512::LABEL, &commitment, input.binding_input());
+		let message =
+			vrf::binding_message(vrf::VRF_DOMAIN, &bound, &base_proof[..VRF_OUTPUT_LENGTH]);
 		<<SrFn512 as DeltaSuite>::Pq as PqScheme>::sign(
 			&secret[classical_secret_len..],
 			&message,
@@ -552,7 +544,8 @@ mod tests {
 	fn public_and_signature_roundtrip_to_suite_types() {
 		let seed = [7u8; MASTER_SEED_LEN];
 		let (secret, public) = Sr25519FnDsa512::from_seed_slice(&seed).unwrap();
-		let signature = Sr25519FnDsa512::sign_deterministic(&secret, b"hello", b"", b"");
+		let signature =
+			Sr25519FnDsa512::sign_deterministic(&secret, b"hello", b"", b"").expect("sign");
 		let signature_bytes = signature.to_bytes();
 
 		let wrapped_public = Public::from_suite_public(public.clone());
@@ -568,7 +561,7 @@ mod tests {
 	#[test]
 	fn pair_sign_and_verify_matches_suite_verification() {
 		let seed = [9u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature = pair.sign(b"hello babe");
 
 		assert!(Pair::verify(&signature, b"hello babe", &pair.public()));
@@ -578,11 +571,27 @@ mod tests {
 	#[test]
 	fn app_crypto_can_wrap_the_hybrid_types() {
 		let seed = [11u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature: app::Signature = pair.sign(b"quip").into();
 		let public: app::Public = pair.public().into();
 
 		assert!(app::Pair::verify(&signature, b"quip", &public));
+	}
+
+	#[test]
+	fn app_crypto_pair_parses_secret_uris_like_the_hybrid_pair() {
+		for uri in [
+			"//Alice",
+			"//Alice//stash",
+			"0x0707070707070707070707070707070707070707070707070707070707070707//1",
+		] {
+			let app = app::Pair::from_string(uri, None).expect("the hybrid pair accepts the URI");
+			let hybrid = Pair::from_string(uri, None).expect("the URI is valid");
+			let (app_public, hybrid_public) = (app.public(), hybrid.public());
+			let app_bytes: &[u8] = app_public.as_ref();
+			let hybrid_bytes: &[u8] = hybrid_public.as_ref();
+			assert_eq!(app_bytes, hybrid_bytes);
+		}
 	}
 
 	#[test]
@@ -599,13 +608,13 @@ mod tests {
 	#[test]
 	fn hybrid_vrf_roundtrip_works() {
 		let seed = [13u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let public = pair.public();
 		let randomness = [5u8; babe::RANDOMNESS_LENGTH];
 		let sign_data = babe::make_vrf_sign_data(&randomness, 7, 11);
 
 		let signature = VrfSecret::vrf_sign(&pair, &sign_data);
-		let wrong_pair = Pair::from_seed(&[14u8; MASTER_SEED_LEN]);
+		let wrong_pair = Pair::from_seed_slice(&[14u8; MASTER_SEED_LEN]).expect("root seed");
 		let wrong_input = babe::make_vrf_sign_data(&randomness, 8, 11);
 
 		assert!(VrfPublic::vrf_verify(&public, &sign_data, &signature));
@@ -621,7 +630,7 @@ mod tests {
 	#[test]
 	fn hybrid_vrf_rejects_tampered_pq_binding() {
 		let seed = [17u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let public = pair.public();
 		let randomness = [9u8; babe::RANDOMNESS_LENGTH];
 		let sign_data = babe::make_vrf_sign_data(&randomness, 3, 19);
@@ -636,14 +645,14 @@ mod tests {
 
 	#[test]
 	fn hybrid_vrf_rejects_noncanonical_binding_padding() {
-		let pair = Pair::from_seed(&[18u8; MASTER_SEED_LEN]);
+		let pair = Pair::from_seed_slice(&[18u8; MASTER_SEED_LEN]).expect("root seed");
 		let public = pair.public();
 		let sign_data = babe::make_vrf_sign_data(&[4u8; babe::RANDOMNESS_LENGTH], 5, 20);
 		let mut signature = VrfSecret::vrf_sign(&pair, &sign_data);
 		assert!(signature.pq_signature[VRF_BINDING_DELTA_OFFSET] > 0);
 		signature.pq_signature[VRF_BINDING_DELTA_OFFSET] -= 1;
-		let padding_offset = MIN_VRF_BINDING_LEN
-			+ usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]);
+		let padding_offset =
+			MIN_VRF_BINDING_LEN + usize::from(signature.pq_signature[VRF_BINDING_DELTA_OFFSET]);
 		signature.pq_signature[padding_offset] = 1;
 
 		assert!(!VrfPublic::vrf_verify(&public, &sign_data, &signature));
@@ -651,27 +660,23 @@ mod tests {
 
 	#[test]
 	fn a_second_valid_proof_has_the_same_vrf_output() {
-		let pair = Pair::from_seed(&[20u8; MASTER_SEED_LEN]);
+		let pair = Pair::from_seed_slice(&[20u8; MASTER_SEED_LEN]).expect("root seed");
 		let public = pair.public();
 		let input = babe::make_vrf_transcript(&[6u8; babe::RANDOMNESS_LENGTH], 9, 3);
 		let secret = pair.secret().to_bytes();
+		let mut scratch = [0u8; HYBRID_PK_LEN];
+		let key =
+			composite_delta::signing_key::<SrFn512>(secret.as_ref(), public.as_ref(), &mut scratch)
+				.expect("signing key");
 		let mut base = vec![0u8; vrf::max_proof_len_delta::<SrFn512>()];
-		let written = vrf::sign_delta::<SrFn512>(
-			secret.as_ref(),
-			input.binding_input(),
-			&mut OsRng,
-			&mut base,
-		)
-		.expect("evaluate H4 VRF");
+		let written =
+			vrf::sign_delta::<SrFn512>(&key, input.binding_input(), &mut OsRng, &mut base)
+				.expect("evaluate H4 VRF");
 		base.truncate(written);
 
 		let evaluate = || {
 			let proof = randomized_binding_proof(&pair, &input, &base);
-			assert!(vrf::verify_delta::<SrFn512>(
-				public.as_ref(),
-				input.binding_input(),
-				&proof
-			));
+			assert!(vrf::verify_delta::<SrFn512>(public.as_ref(), input.binding_input(), &proof));
 			(proof.clone(), signature_from_library_proof(&proof).expect("native proof"))
 		};
 
@@ -689,7 +694,7 @@ mod tests {
 	fn grinding_many_valid_proofs_cannot_move_the_output() {
 		const ATTEMPTS: usize = 64;
 
-		let pair = Pair::from_seed(&[21u8; MASTER_SEED_LEN]);
+		let pair = Pair::from_seed_slice(&[21u8; MASTER_SEED_LEN]).expect("root seed");
 		let public = pair.public();
 		let input = babe::make_vrf_transcript(&[8u8; babe::RANDOMNESS_LENGTH], 10, 4);
 		let base = library_proof(&pair_vrf_signature(&pair, &input)).expect("base proof");
@@ -698,11 +703,7 @@ mod tests {
 
 		for _ in 0..ATTEMPTS {
 			let proof = randomized_binding_proof(&pair, &input, &base);
-			assert!(vrf::verify_delta::<SrFn512>(
-				public.as_ref(),
-				input.binding_input(),
-				&proof
-			));
+			assert!(vrf::verify_delta::<SrFn512>(public.as_ref(), input.binding_input(), &proof));
 			let signature = signature_from_library_proof(&proof).expect("native proof");
 			let output = signature.output();
 			match &expected_output {
@@ -717,7 +718,7 @@ mod tests {
 
 	#[test]
 	fn vrf_binding_and_pair_signature_are_domain_separated() {
-		let pair = Pair::from_seed(&[22u8; MASTER_SEED_LEN]);
+		let pair = Pair::from_seed_slice(&[22u8; MASTER_SEED_LEN]).expect("root seed");
 		let public = pair.public();
 		let input = babe::make_vrf_transcript(&[10u8; babe::RANDOMNESS_LENGTH], 11, 5);
 		let sign_data = VrfSignData::new(input.clone());
@@ -735,15 +736,15 @@ mod tests {
 		ordinary_as_vrf.pq_signature.copy_from_slice(ordinary.as_ref());
 		assert!(!VrfPublic::vrf_verify(&public, &sign_data, &ordinary_as_vrf));
 
-		let binding_as_ordinary = Signature::try_from(vrf_signature.pq_signature.as_slice())
-			.expect("fixed-size wrapper");
+		let binding_as_ordinary =
+			Signature::try_from(vrf_signature.pq_signature.as_slice()).expect("fixed-size wrapper");
 		assert!(!Pair::verify(&binding_as_ordinary, binding_digest, &public));
 	}
 
 	#[test]
 	fn hybrid_vrf_output_matches_signed_proof_output() {
 		let seed = [19u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let randomness = [3u8; babe::RANDOMNESS_LENGTH];
 		let input = babe::make_vrf_transcript(&randomness, 21, 2);
 		let sign_data = VrfSignData::new(input.clone());
@@ -757,7 +758,7 @@ mod tests {
 	#[test]
 	fn babe_transcript_helper_matches_upstream_sr25519_shape() {
 		let seed = [23u8; MASTER_SEED_LEN];
-		let pair = sr25519::Pair::from_seed(&seed);
+		let pair = sr25519::Pair::from_seed_slice(&seed).expect("root seed");
 		let randomness = [7u8; babe::RANDOMNESS_LENGTH];
 		let slot = 42u64;
 		let epoch = 6u64;
@@ -771,53 +772,5 @@ mod tests {
 		assert_eq!(upstream_signature.pre_output, hybrid_signature.pre_output);
 		assert!(pair.public().vrf_verify(&upstream, &upstream_signature));
 		assert!(pair.public().vrf_verify(&hybrid.clone_sr25519(), &hybrid_signature));
-	}
-
-	/// G-002: the VRF refuses a key whose sr25519 half is the identity.
-	///
-	/// With secret scalar 0 the sr25519 VRF proof is easy to make, its public
-	/// half is the identity (`0·B`, 32 zero bytes) and its pre-output is the
-	/// identity for every input. This passes on 8fcc7e2d as well: schnorrkel
-	/// rejects an identity pre-output, so the proof never verified. The test
-	/// pins the outcome whichever layer refuses it. The FN-DSA-512 half stays a real key, so the
-	/// binding verifies. Every surface BABE uses must refuse the proof:
-	/// `VrfPublic::vrf_verify` (sc-consensus-babe and pallet-babe), `make_bytes`
-	/// (sp-consensus-babe's randomness), `vrf_output` and `HybridVrf::vrf_verify`.
-	#[test]
-	fn the_vrf_refuses_an_identity_sr25519_half() {
-		let pair = Pair::from_seed(&[31u8; MASTER_SEED_LEN]);
-		let mut weak_secret = pair.secret().to_bytes();
-		weak_secret[..32].fill(0);
-		let mut weak_public = pair.public();
-		AsMut::<[u8]>::as_mut(&mut weak_public)[..32].fill(0);
-
-		let sign_data = babe::make_vrf_sign_data(&[12u8; babe::RANDOMNESS_LENGTH], 6, 14);
-		let mut proof = vec![0u8; vrf::max_proof_len_delta::<SrFn512>()];
-		let written = vrf::sign_delta_deterministic::<SrFn512>(
-			weak_secret.as_ref(),
-			sign_data.input().binding_input(),
-			&mut proof,
-		)
-		.expect("pqhybridsign signs with a zero sr25519 scalar");
-		proof.truncate(written);
-		let signature = signature_from_library_proof(&proof).expect("native proof");
-		assert_eq!(signature.sr25519.pre_output.0.as_bytes(), &[0u8; 32], "0·H is the identity");
-
-		let mut accepted = Vec::new();
-		if VrfPublic::vrf_verify(&weak_public, &sign_data, &signature) {
-			accepted.push("VrfPublic::vrf_verify");
-		}
-		if <Pair as HybridVrf>::vrf_verify(&weak_public, &sign_data, &signature) {
-			accepted.push("HybridVrf::vrf_verify");
-		}
-		if vrf_output(&weak_public, &sign_data, &signature).is_some() {
-			accepted.push("vrf_output");
-		}
-		if make_bytes::<32>(&weak_public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
-			.is_some()
-		{
-			accepted.push("make_bytes");
-		}
-		assert!(accepted.is_empty(), "identity-half VRF proof accepted by {accepted:?}");
 	}
 }

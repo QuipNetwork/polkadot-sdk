@@ -12,11 +12,13 @@
 
 use sp_core::crypto::CryptoTypeId;
 
-use crate::substrate::signature::{
-	Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
-	SubstrateSignatureScheme,
+use crate::{
+	substrate::signature::{
+		Pair as SignaturePair, Public as SignaturePublic, Signature as SignatureWrapper,
+		SubstrateSignatureScheme,
+	},
+	suite::ed25519_fndsa512::{Ed25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN},
 };
-use crate::suite::ed25519_fndsa512::{Ed25519FnDsa512, HYBRID_PK_LEN, HYBRID_SIG_LEN};
 
 /// Unique identifier for the H2 hybrid crypto scheme.
 pub const CRYPTO_ID: CryptoTypeId = CryptoTypeId(*b"h244");
@@ -28,8 +30,9 @@ pub struct SubstrateH2;
 impl SubstrateSignatureScheme for SubstrateH2 {
 	type Suite = Ed25519FnDsa512;
 	const CRYPTO_ID: CryptoTypeId = CRYPTO_ID;
-	const QUIP_HD_SUITE: pqhybridsign::quip_hd::HybridSuite =
-		pqhybridsign::quip_hd::HybridSuite::EdFn512;
+
+	const HD_SUITE: pqhybridsign::mnemonic::HybridSuite =
+		pqhybridsign::mnemonic::HybridSuite::EdFn512;
 }
 
 /// Substrate-style encoded H2 public key.
@@ -48,10 +51,8 @@ pub type Pair = SignaturePair<SubstrateH2, HYBRID_PK_LEN, HYBRID_SIG_LEN>;
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::MASTER_SEED_LEN;
+	use crate::{suite::ed25519_fndsa512::Ed25519FnDsa512, HybridSignatureScheme, MASTER_SEED_LEN};
 	use sp_core::Pair as _;
-	use crate::suite::ed25519_fndsa512::Ed25519FnDsa512;
-	use crate::HybridSignatureScheme;
 
 	mod app {
 		use crate::substrate::ed25519_fndsa512 as hybrid;
@@ -64,7 +65,8 @@ mod tests {
 	fn public_and_signature_roundtrip_to_suite_types() {
 		let seed = [5u8; MASTER_SEED_LEN];
 		let (secret, public) = Ed25519FnDsa512::from_seed_slice(&seed).unwrap();
-		let signature = Ed25519FnDsa512::sign_deterministic(&secret, b"hello", b"", b"");
+		let signature =
+			Ed25519FnDsa512::sign_deterministic(&secret, b"hello", b"", b"").expect("sign");
 		let signature_bytes = signature.to_bytes();
 
 		let wrapped_public = Public::from_suite_public(public.clone());
@@ -80,7 +82,7 @@ mod tests {
 	#[test]
 	fn pair_sign_and_verify_matches_suite_verification() {
 		let seed = [9u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature = pair.sign(b"hello grandpa");
 
 		assert!(Pair::verify(&signature, b"hello grandpa", &pair.public()));
@@ -90,7 +92,7 @@ mod tests {
 	#[test]
 	fn app_crypto_can_wrap_the_hybrid_types() {
 		let seed = [11u8; MASTER_SEED_LEN];
-		let pair = Pair::from_seed(&seed);
+		let pair = Pair::from_seed_slice(&seed).expect("root seed");
 		let signature: app::Signature = pair.sign(b"quip").into();
 		let public: app::Public = pair.public().into();
 
