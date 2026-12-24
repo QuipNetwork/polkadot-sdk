@@ -614,15 +614,12 @@ mod tests {
 	/// cannot catch this. They exercise only the honest signer, which calls
 	/// `sign_deterministic`, so they pass on the grindable construction too.
 	///
-	/// IGNORED ON PURPOSE: this fails against the current derivation, which is
-	/// the defect itself, not a broken test. QUI-984 makes it pass by deriving
-	/// `make_bytes` from the unique sr25519 pre-output alone and keeping the
-	/// ML-DSA binding out of every consensus-decisive value. Remove `#[ignore]`
-	/// as part of that change. The test must then pass unmodified. Tracked by
-	/// QUI-925, specified in Section 15 of the Hybrid Post-Quantum Signature
-	/// Constructions document.
+	/// QUI-984 made this pass by deriving `make_bytes` from the unique sr25519
+	/// pre-output alone and keeping the ML-DSA binding out of every
+	/// consensus-decisive value. Tracked by QUI-925, specified in Section 15 of
+	/// the Hybrid Post-Quantum Signature Constructions document. It is H3's
+	/// BABE grinding guard; H4's is `grinding_many_valid_proofs_cannot_move_the_output`.
 	#[test]
-	#[ignore = "QUI-925: expected to fail until QUI-984 removes the PQ binding from the consensus-decisive derivation"]
 	fn hybrid_vrf_output_is_independent_of_the_pq_binding() {
 		let seed = [29u8; MASTER_SEED_LEN];
 		let pair = Pair::from_seed_slice(&seed).expect("root seed");
