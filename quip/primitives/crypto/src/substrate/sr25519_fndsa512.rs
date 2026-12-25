@@ -504,6 +504,10 @@ mod tests {
 	use rand_core::OsRng;
 	use sp_core::crypto::{VrfPublic, VrfSecret};
 
+	/// BABE authoring-score VRF context, as `sc-consensus-babe` uses it
+	/// (`AUTHORING_SCORE_VRF_CONTEXT`, a private constant there).
+	const AUTHORING_SCORE_VRF_CONTEXT: &[u8] = b"substrate-babe-vrf";
+
 	fn randomized_binding_proof(pair: &Pair, input: &VrfInput, base_proof: &[u8]) -> Vec<u8> {
 		let secret = pair.secret().to_bytes();
 		let classical_secret_len =
@@ -686,6 +690,14 @@ mod tests {
 			"the randomized FN-DSA-512 bindings should differ"
 		);
 		assert_eq!(first.output(), second.output());
+		// The bytes BABE consumes, under both of its contexts, must not move with the
+		// binding either (Hacken F-2026-20517).
+		let data = VrfSignData::new(input.clone());
+		for context in [babe::RANDOMNESS_VRF_CONTEXT, AUTHORING_SCORE_VRF_CONTEXT] {
+			let first_bytes = make_bytes::<32>(&public, context, &data, &first);
+			assert!(first_bytes.is_some(), "a verified proof derives bytes");
+			assert_eq!(first_bytes, make_bytes::<32>(&public, context, &data, &second));
+		}
 	}
 
 	#[test]
@@ -696,10 +708,12 @@ mod tests {
 		let public = pair.public();
 		let input = babe::make_vrf_transcript(&[8u8; babe::RANDOMNESS_LENGTH], 10, 4);
 		let base = library_proof(&pair_vrf_signature(&pair, &input)).expect("base proof");
+		let data = VrfSignData::new(input.clone());
 		let mut bindings = std::collections::BTreeSet::new();
 		let mut expected_output = None;
+		let mut expected_bytes: Vec<[u8; 32]> = Vec::new();
 
-		for _ in 0..ATTEMPTS {
+		for attempt in 0..ATTEMPTS {
 			let proof = randomized_binding_proof(&pair, &input, &base);
 			assert!(vrf::verify_delta::<SrFn512>(public.as_ref(), input.binding_input(), &proof));
 			let signature = signature_from_library_proof(&proof).expect("native proof");
@@ -707,6 +721,23 @@ mod tests {
 			match &expected_output {
 				Some(expected) => assert_eq!(expected, &output),
 				None => expected_output = Some(output),
+			}
+			// make_bytes under both BABE contexts must match the first attempt's bytes
+			// (Hacken F-2026-20517).
+			for (slot, context) in [babe::RANDOMNESS_VRF_CONTEXT, AUTHORING_SCORE_VRF_CONTEXT]
+				.into_iter()
+				.enumerate()
+			{
+				let bytes = make_bytes::<32>(&public, context, &data, &signature)
+					.expect("a verified proof derives bytes");
+				if attempt == 0 {
+					expected_bytes.push(bytes);
+				} else {
+					assert_eq!(
+						expected_bytes[slot], bytes,
+						"make_bytes moved under context {slot}"
+					);
+				}
 			}
 			bindings.insert(proof[LIBRARY_VRF_HEADER_LEN..].to_vec());
 		}
@@ -854,5 +885,21 @@ mod tests {
 		let other_input = babe::make_vrf_sign_data(&randomness, 2, 2);
 		assert!(make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &other_input, &signature)
 			.is_none());
+	}
+
+	/// `Pair::sign` uses the empty nonce. Two messages must not share a signature, and each
+	/// signature verifies only over its own message (Hacken F-2026-20519).
+	#[test]
+	fn empty_nonce_pair_signatures_are_message_bound() {
+		let pair = Pair::from_seed_slice(&[12u8; MASTER_SEED_LEN]).expect("root pair");
+		let public = pair.public();
+		let first = pair.sign(b"message one");
+		let second = pair.sign(b"message two");
+
+		assert_ne!(AsRef::<[u8]>::as_ref(&first), AsRef::<[u8]>::as_ref(&second), "H4");
+		assert!(Pair::verify(&first, b"message one", &public));
+		assert!(!Pair::verify(&first, b"message two", &public));
+		assert!(Pair::verify(&second, b"message two", &public));
+		assert!(!Pair::verify(&second, b"message one", &public));
 	}
 }

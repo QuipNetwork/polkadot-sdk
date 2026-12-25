@@ -109,4 +109,20 @@ mod tests {
 			AsRef::<[u8]>::as_ref(&pair_again.public())
 		);
 	}
+
+	/// `Pair::sign` uses the empty nonce. Two messages must not share a signature, and each
+	/// signature verifies only over its own message (Hacken F-2026-20519).
+	#[test]
+	fn empty_nonce_pair_signatures_are_message_bound() {
+		let pair = Pair::from_seed_slice(&[12u8; MASTER_SEED_LEN]).expect("root pair");
+		let public = pair.public();
+		let first = pair.sign(b"message one");
+		let second = pair.sign(b"message two");
+
+		assert_ne!(AsRef::<[u8]>::as_ref(&first), AsRef::<[u8]>::as_ref(&second), "H2");
+		assert!(Pair::verify(&first, b"message one", &public));
+		assert!(!Pair::verify(&first, b"message two", &public));
+		assert!(Pair::verify(&second, b"message two", &public));
+		assert!(!Pair::verify(&second, b"message one", &public));
+	}
 }
