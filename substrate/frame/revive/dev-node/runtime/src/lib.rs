@@ -662,6 +662,20 @@ mod dry_run_weight_limit_tests {
 		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), None, true, None)
 	}
 
+	/// Pallet-call weight limits above `evm_max_extrinsic_weight`: one unit over it,
+	/// and twice it.
+	fn over_the_bound() -> [Weight; 2] {
+		let max = Revive::evm_max_extrinsic_weight();
+		[max.saturating_add(Weight::from_parts(1, 0)), max.saturating_mul(2)]
+	}
+
+	/// The dry run refused the call before dispatching it: the weight check, or the
+	/// fee conversion when the limit's fee does not fit.
+	fn refused_before_dispatch(message: &str) -> bool {
+		(message.starts_with("pallet-call weight") && message.contains("exceeds")) ||
+			message == "Invalid call: Payment"
+	}
+
 	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
 		match result {
 			Err(pallet_revive::EthTransactError::Message(message)) => message,
@@ -673,15 +687,20 @@ mod dry_run_weight_limit_tests {
 	fn an_eth_dry_run_refuses_a_pallet_call_heavier_than_an_extrinsic() {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
-			// Twice the bound first: without the check it runs to `OutOfGas` and
-			// fails here, where `Weight::MAX` would not return.
-			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
+			// Just over the bound and twice it: without the check these run to
+			// `OutOfGas` and fail here.
+			for limit in over_the_bound() {
 				let message = message(eth_dry_run_pallet_call(contract, limit));
 				assert!(
 					message.starts_with("pallet-call weight") && message.contains("exceeds"),
 					"{message}"
 				);
 			}
+			// `Weight::MAX` would not return if it were dispatched. On stable2609 the
+			// fee conversion in `into_call` refuses it first, so either refusal is
+			// accepted here; neither dispatches the call.
+			let message = message(eth_dry_run_pallet_call(contract, Weight::MAX));
+			assert!(refused_before_dispatch(&message), "{message}");
 		});
 	}
 
@@ -704,19 +723,25 @@ mod dry_run_weight_limit_tests {
 	fn trace_call_refuses_a_pallet_call_heavier_than_an_extrinsic() {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
-			// Twice the bound first: without the check it runs to `OutOfGas`
-			// and returns its call trace, where `Weight::MAX` would not return.
-			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
-				let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::trace_call(
+			let trace = |limit| {
+				message(<Runtime as ReviveApiV2<Block, _, _, _, _, _>>::trace_call(
 					pallet_call_tx(contract, limit).into(),
 					TracerTypeV1::CallTracer(None),
-				);
-				let message = message(result);
+				))
+			};
+			// Just over the bound and twice it: without the check these run to
+			// `OutOfGas` and return their call trace.
+			for limit in over_the_bound() {
+				let message = trace(limit);
 				assert!(
 					message.starts_with("pallet-call weight") && message.contains("exceeds"),
 					"{message}"
 				);
 			}
+			// `Weight::MAX`: refused before dispatch, by the check or (on stable2609)
+			// by the fee conversion in `into_call`.
+			let message = trace(Weight::MAX);
+			assert!(refused_before_dispatch(&message), "{message}");
 		});
 	}
 }
