@@ -1440,7 +1440,14 @@ mod extension_weight_tests {
 		use crate::traits::{InherentBuilder, SignedTransactionBuilder};
 		use codec::Encode;
 		use sp_runtime::traits::ExtrinsicLike;
-		type SmallUxt = generic::UncheckedExtrinsic<u64, RuntimeCall, (), TxExtension, 1024>;
+		type SmallUxt = generic::UncheckedExtrinsic<
+			u64,
+			RuntimeCall,
+			(),
+			TxExtension,
+			sp_runtime::traits::InvalidVersion,
+			1024,
+		>;
 
 		ExtBuilder::default().build_and_execute(|| {
 			let call = RuntimeCall::System(frame_system::Call::<ExtRuntime>::f99 {});
