@@ -22,7 +22,7 @@
 /// a VM binary code.
 use super::*;
 use crate::{
-	AddressMapper, Error, Pallet, ReentrancyProtection,
+	AddressMapper, Error, HoldReason, Pallet, ReentrancyProtection,
 	access_list::{MAX_ACCESS_LIST_ENTRIES, MAX_INLINE_KEY_LEN, StorageOp, Warmth},
 	exec::ExportedFunction::*,
 	metering::TransactionMeter,
