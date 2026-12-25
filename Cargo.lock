@@ -23101,6 +23101,7 @@ dependencies = [
  "log",
  "parity-scale-codec",
  "parking_lot 0.12.3",
+ "proptest",
  "regex",
  "rustc-hash 1.1.0",
  "sc-client-api 48.0.0",
@@ -23109,6 +23110,7 @@ dependencies = [
  "sp-api 44.0.0",
  "sp-blockchain 47.0.0",
  "sp-core 28.0.0",
+ "sp-panic-handler 13.0.0",
  "sp-rpc",
  "sp-runtime 49.0.0",
  "sp-tracing 16.0.0",
@@ -26021,7 +26023,6 @@ name = "sp-panic-handler"
 version = "13.0.0"
 dependencies = [
  "backtrace",
- "regex",
 ]
 
 [[package]]
