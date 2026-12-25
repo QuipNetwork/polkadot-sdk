@@ -821,7 +821,7 @@ dlmalloc = { version = "0.2.4" }
 docify = { version = "0.2.9" }
 dyn-clone = { version = "1.0.16" }
 ed25519-dalek = { version = "2.1", default-features = false }
-ed25519-zebra = { version = "4.0.3", default-features = false }
+ed25519-zebra = { version = "4.2.0", default-features = false }
 either = { version = "1.8.1", default-features = false }
 emulated-integration-tests-common = { path = "cumulus/parachains/integration-tests/emulated/common", default-features = false }
 enumflags2 = { version = "0.7.11" }
@@ -1315,7 +1315,7 @@ sc-virtualization = { path = "substrate/client/virtualization", default-features
 scale-info = { version = "2.11.6", default-features = false }
 schemars = { version = "0.8.13", default-features = false }
 schnellru = { version = "0.2.3" }
-schnorrkel = { version = "0.11.4", default-features = false }
+schnorrkel = { version = "0.11.5", default-features = false }
 seccompiler = { version = "0.4.0" }
 secp256k1 = { version = "0.28.0", default-features = false }
 secrecy = { version = "0.8.0", default-features = false }
