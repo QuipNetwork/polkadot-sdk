@@ -41,14 +41,22 @@ fn halves<S: HybridSignatureScheme>() {
 }
 
 /// A signature made under one suite does not verify under the other, even with the same key
-/// bytes: both suites share the 929-byte key and the signature layout.
+/// bytes: both suites share the 929-byte key and the signature layout. Most seeds give a key
+/// that the other suite does not parse at all, so the test walks seeds until some keys do and
+/// requires that none of those verify (at least one must parse, or the check proves nothing).
 fn cross_suite_refused<A: HybridSignatureScheme, B: HybridSignatureScheme>() {
-	let (key, wire) = signed::<A>(5);
-	let signature = B::signature_from_bytes(&wire).expect("the signature layout is shared");
-	let accepted = B::public_key_from_bytes(key.as_ref())
-		.ok()
-		.is_some_and(|other| B::verify(&other, MSG, CTX, &signature));
-	assert!(!accepted, "a signature from one suite verified under the other");
+	let mut parsed = 0;
+	for seed in 0..=u8::MAX {
+		let (key, wire) = signed::<A>(seed);
+		let signature = B::signature_from_bytes(&wire).expect("the signature layout is shared");
+		let Ok(other) = B::public_key_from_bytes(key.as_ref()) else { continue };
+		parsed += 1;
+		assert!(
+			!B::verify(&other, MSG, CTX, &signature),
+			"seed {seed}: a signature from one suite verified under the other"
+		);
+	}
+	assert!(parsed > 0, "no key parsed in the other suite, so nothing was checked");
 }
 
 #[test]
