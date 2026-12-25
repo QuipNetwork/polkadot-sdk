@@ -18,4 +18,3 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 backtrace = { workspace = true }
-regex = { workspace = true }

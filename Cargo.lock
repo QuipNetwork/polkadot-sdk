@@ -26021,7 +26021,6 @@ name = "sp-panic-handler"
 version = "13.0.0"
 dependencies = [
  "backtrace",
- "regex",
 ]
 
 [[package]]

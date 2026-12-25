@@ -23,15 +23,19 @@
 //!
 //! By default, the panic handler aborts the process by calling [`std::process::exit`]. This can
 //! temporarily be disabled by using an [`AbortGuard`].
+//!
+//! The thread name and the panic message are written with their control characters escaped, by
+//! the rules in [`escape`].
+
+pub mod escape;
 
 use backtrace::Backtrace;
-use regex::Regex;
+use escape::Escaped;
 use std::{
 	cell::Cell,
 	io::{self, Write},
 	marker::PhantomData,
 	panic::{self, PanicHookInfo},
-	sync::LazyLock,
 	thread,
 };
 
@@ -127,27 +131,6 @@ impl Drop for AbortGuard {
 	}
 }
 
-// NOTE: When making any changes here make sure to also change this function in `sc-tracing`.
-fn strip_control_codes(input: &str) -> std::borrow::Cow<'_, str> {
-	static RE: LazyLock<Regex> = LazyLock::new(|| {
-		Regex::new(
-			r#"(?x)
-			\x1b\[[^m]+m|        # VT100 escape codes
-			[
-			  \x00-\x09\x0B-\x1F # ASCII control codes / Unicode C0 control codes, except \n
-			  \x7F               # ASCII delete
-			  \u{80}-\u{9F}      # Unicode C1 control codes
-			  \u{202A}-\u{202E}  # Unicode left-to-right / right-to-left control characters
-			  \u{2066}-\u{2069}  # Same as above
-			]
-		"#,
-		)
-		.expect("regex parsing doesn't fail; qed")
-	});
-
-	RE.replace_all(input, "")
-}
-
 /// Function being called when a panic happens.
 fn panic_hook(info: &PanicHookInfo, report_url: &str, version: &str) {
 	let location = info.location();
@@ -161,8 +144,6 @@ fn panic_hook(info: &PanicHookInfo, report_url: &str, version: &str) {
 			None => "Box<Any>",
 		},
 	};
-
-	let msg = strip_control_codes(msg);
 
 	let thread = thread::current();
 	let name = thread.name().unwrap_or("<unnamed>");
@@ -178,7 +159,16 @@ fn panic_hook(info: &PanicHookInfo, report_url: &str, version: &str) {
 	let _ = writeln!(stderr);
 	let _ = writeln!(stderr, "{:?}", backtrace);
 	let _ = writeln!(stderr);
-	let _ = writeln!(stderr, "Thread '{}' panicked at '{}', {}:{}", name, msg, file, line);
+	// The thread name and the message may come from anywhere; escape their control characters
+	// so they can't forge lines or drive the terminal. The handler's own newlines stay.
+	let _ = writeln!(
+		stderr,
+		"Thread '{}' panicked at '{}', {}:{}",
+		Escaped(name),
+		Escaped(msg),
+		file,
+		line
+	);
 
 	let _ = writeln!(stderr, ABOUT_PANIC!(), report_url);
 	ON_PANIC.with(|val| {
@@ -226,24 +216,105 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn control_characters_are_always_stripped_out_from_the_panic_messages() {
-		const RAW_LINE: &str = "$$START$$\x1B[1;32mIn\u{202a}\u{202e}\u{2066}\u{2069}ner\n\r\x7ftext!\u{80}\u{9f}\x1B[0m$$END$$";
-		const SANITIZED_LINE: &str = "$$START$$Inner\ntext!$$END$$";
+	/// Payloads that must reach stderr only in escaped form, with their expected spelling.
+	const PAYLOADS: &[(&str, &str)] = &[
+		("\x1b]0;pwned\x07", r"\x1b]0;pwned\x07"),
+		("\x1b]8;;http://e\x1b\\x\x1b]8;;\x1b\\", r"\x1b]8;;http://e\x1b\x\x1b]8;;\x1b\"),
+		("\x1b]52;c;cHduZWQ=\x07", r"\x1b]52;c;cHduZWQ=\x07"),
+		("\x1bP1$qm\x1b\\", r"\x1bP1$qm\x1b\"),
+		("\x1b[2J", r"\x1b[2J"),
+		("\x1b[1A", r"\x1b[1A"),
+		("\x1b[?25l", r"\x1b[?25l"),
+		("\x1b[1 q", r"\x1b[1 q"),
+		("\x1b[1;32m", r"\x1b[1;32m"),
+		("\u{9b}", r"\u{9b}"),
+		("\u{9b}31m", r"\u{9b}31m"),
+		("\r", r"\r"),
+		("\n", r"\n"),
+		("\t", r"\t"),
+		("\x7f", r"\x7f"),
+		("\u{2028}", r"\u{2028}"),
+		("\u{202e}", r"\u{202e}"),
+	];
 
+	/// Whether `ch` must never be printed raw in a panic line.
+	fn is_forbidden(ch: char) -> bool {
+		ch.is_control() ||
+			matches!(ch, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+	}
+
+	/// Checks that no panic line carries a raw control character, and that the rest of the
+	/// output has none apart from the handler's own newlines and tab.
+	fn assert_no_raw_controls(stderr: &str, panic_lines: &[&str]) {
+		for line in panic_lines {
+			assert!(!line.chars().any(is_forbidden), "raw control character in {line:?}");
+		}
+		assert!(
+			!stderr.chars().any(|ch| ch != '\n' && ch != '\t' && is_forbidden(ch)),
+			"raw control character in {stderr:?}"
+		);
+	}
+
+	#[test]
+	fn control_characters_are_escaped_in_the_panic_message() {
 		let output = run_test_in_another_process(
-			"control_characters_are_always_stripped_out_from_the_panic_messages",
+			"control_characters_are_escaped_in_the_panic_message",
 			|| {
 				set("test", "1.2.3");
 				let _guard = AbortGuard::force_unwind();
-				let _ = std::panic::catch_unwind(|| panic!("{}", RAW_LINE));
+				for (raw, _) in PAYLOADS {
+					let _ = std::panic::catch_unwind(|| panic!("$$START$${}$$END$$", raw));
+				}
+				// NUL can't be part of a thread name, so it is only checked here.
+				let _ = std::panic::catch_unwind(|| panic!("$$START$$\0$$END$$"));
 			},
 		);
 
 		if let Some(output) = output {
 			let stderr = String::from_utf8(output.stderr).unwrap();
-			assert!(!stderr.contains(RAW_LINE));
-			assert!(stderr.contains(SANITIZED_LINE));
+			let panic_lines: Vec<_> =
+				stderr.lines().filter(|line| line.starts_with("Thread '")).collect();
+			assert_eq!(panic_lines.len(), PAYLOADS.len() + 1, "{stderr:?}");
+			for (line, (_, escaped)) in panic_lines.iter().zip(PAYLOADS) {
+				let expected = format!("panicked at '$$START$${escaped}$$END$$', ");
+				assert!(line.contains(&expected), "expected {expected:?} in {line:?}");
+			}
+			assert!(panic_lines[PAYLOADS.len()].contains(r"$$START$$\x00$$END$$"));
+			assert_no_raw_controls(&stderr, &panic_lines);
+		}
+	}
+
+	#[test]
+	fn control_characters_are_escaped_in_the_thread_name() {
+		let output = run_test_in_another_process(
+			"control_characters_are_escaped_in_the_thread_name",
+			|| {
+				set("test", "1.2.3");
+				for (raw, _) in PAYLOADS {
+					std::thread::Builder::new()
+						.name(format!("<<{raw}>>"))
+						.spawn(|| {
+							let _guard = AbortGuard::force_unwind();
+							panic!("payload in the thread name");
+						})
+						.unwrap()
+						.join()
+						.unwrap_err();
+				}
+			},
+		);
+
+		if let Some(output) = output {
+			let stderr = String::from_utf8(output.stderr).unwrap();
+			let panic_lines: Vec<_> =
+				stderr.lines().filter(|line| line.starts_with("Thread '")).collect();
+			assert_eq!(panic_lines.len(), PAYLOADS.len(), "{stderr:?}");
+			for (line, (_, escaped)) in panic_lines.iter().zip(PAYLOADS) {
+				let expected =
+					format!("Thread '<<{escaped}>>' panicked at 'payload in the thread name'");
+				assert!(line.starts_with(&expected), "expected {expected:?} in {line:?}");
+			}
+			assert_no_raw_controls(&stderr, &panic_lines);
 		}
 	}
 }
