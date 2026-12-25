@@ -39,7 +39,7 @@ use sp_runtime::{
 	Debug, OpaqueExtrinsic, Weight,
 	generic::{self, CheckedExtrinsic, DEFAULT_MAX_CALL_SIZE, ExtrinsicFormat},
 	traits::{
-		Checkable, ExtrinsicCall, ExtrinsicLike, ExtrinsicMetadata, LazyExtrinsic,
+		Checkable, ExtrinsicCall, ExtrinsicLike, ExtrinsicMetadata, LazyExtrinsic, Pipeline,
 		TransactionExtension,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError},
@@ -72,7 +72,8 @@ type Inner<Address, Signature, E, const MAX_CALL_SIZE: usize> = generic::Uncheck
 	Address,
 	CallOf<<E as EthExtra>::Config>,
 	Signature,
-	<E as EthExtra>::Extension,
+	<E as EthExtra>::ExtensionV0,
+	<E as EthExtra>::ExtensionOtherVersions,
 	MAX_CALL_SIZE,
 >;
 
@@ -81,13 +82,14 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> TypeInfo
 where
 	Address: StaticTypeInfo,
 	Signature: StaticTypeInfo,
-	E::Extension: StaticTypeInfo,
+	E::ExtensionV0: StaticTypeInfo,
 {
 	type Identity = generic::UncheckedExtrinsic<
 		Address,
 		CallOf<E::Config>,
 		Signature,
-		E::Extension,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
 		MAX_CALL_SIZE,
 	>;
 	fn type_info() -> scale_info::Type {
@@ -95,7 +97,8 @@ where
 			Address,
 			CallOf<E::Config>,
 			Signature,
-			E::Extension,
+			E::ExtensionV0,
+			E::ExtensionOtherVersions,
 			MAX_CALL_SIZE,
 		>::type_info()
 	}
@@ -107,7 +110,8 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
 			Address,
 			CallOf<E::Config>,
 			Signature,
-			E::Extension,
+			E::ExtensionV0,
+			E::ExtensionOtherVersions,
 			MAX_CALL_SIZE,
 		>,
 	> for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
@@ -117,7 +121,8 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
 			Address,
 			CallOf<E::Config>,
 			Signature,
-			E::Extension,
+			E::ExtensionV0,
+			E::ExtensionOtherVersions,
 			MAX_CALL_SIZE,
 		>,
 	) -> Self {
@@ -140,10 +145,18 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> ExtrinsicMetad
 		Address,
 		CallOf<E::Config>,
 		Signature,
-		E::Extension,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
 		MAX_CALL_SIZE,
 	>::VERSIONS;
-	type TransactionExtensions = E::Extension;
+	type TransactionExtensionPipelines = <generic::UncheckedExtrinsic<
+		Address,
+		CallOf<E::Config>,
+		Signature,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
+		MAX_CALL_SIZE,
+	> as ExtrinsicMetadata>::TransactionExtensionPipelines;
 }
 
 impl<Address: TypeInfo, Signature: TypeInfo, E: EthExtra, const MAX_CALL_SIZE: usize> ExtrinsicCall
@@ -172,14 +185,25 @@ where
 		LookupSource,
 		CallOf<E::Config>,
 		Signature,
-		E::Extension,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
 		MAX_CALL_SIZE,
 	>: Checkable<
 			Lookup,
-			Checked = CheckedExtrinsic<AccountIdOf<E::Config>, CallOf<E::Config>, E::Extension>,
+			Checked = CheckedExtrinsic<
+				AccountIdOf<E::Config>,
+				CallOf<E::Config>,
+				E::ExtensionV0,
+				E::ExtensionOtherVersions,
+			>,
 		>,
 {
-	type Checked = CheckedExtrinsic<AccountIdOf<E::Config>, CallOf<E::Config>, E::Extension>;
+	type Checked = CheckedExtrinsic<
+		AccountIdOf<E::Config>,
+		CallOf<E::Config>,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
+	>;
 
 	fn check(self, lookup: &Lookup) -> Result<Self::Checked, TransactionValidityError> {
 		if !self.0.is_signed() {
@@ -187,7 +211,7 @@ where
 				log::trace!(
 					target: LOG_TARGET,
 					"eth_transact substrate tx hash: 0x{}",
-					sp_core::hexdisplay::HexDisplay::from(&sp_core::hashing::blake2_256(&self.encode())),
+					sp_core::hexdisplay::HexDisplay::from(&sp_crypto_hashing::blake2_256(&self.encode())),
 				);
 				let checked = E::try_into_checked_extrinsic(payload, self.encoded_size())?;
 				return Ok(checked);
@@ -224,8 +248,13 @@ impl<Address: Encode, Signature: Encode, E: EthExtra, const MAX_CALL_SIZE: usize
 	}
 }
 
-impl<'a, Address: Decode, Signature: Decode, E: EthExtra, const MAX_CALL_SIZE: usize>
-	serde::Deserialize<'a> for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
+impl<
+		'a,
+		Address: DecodeWithMemTracking,
+		Signature: DecodeWithMemTracking,
+		E: EthExtra,
+		const MAX_CALL_SIZE: usize,
+	> serde::Deserialize<'a> for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 {
 	fn deserialize<D>(de: D) -> Result<Self, D::Error>
 	where
@@ -242,19 +271,19 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> SignedTransact
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
-	E::Extension: TypeInfo,
+	E::ExtensionV0: TypeInfo,
 {
 	type Address = Address;
 	type Signature = Signature;
-	type Extension = E::Extension;
+	type Extension = E::ExtensionV0;
 
 	fn new_signed_transaction(
 		call: Self::Call,
 		signed: Address,
 		signature: Signature,
-		tx_ext: E::Extension,
+		tx_ext: E::ExtensionV0,
 	) -> Self {
-		generic::UncheckedExtrinsic::<_, _, _, _, MAX_CALL_SIZE>::new_signed(
+		generic::UncheckedExtrinsic::<_, _, _, _, _, MAX_CALL_SIZE>::new_signed(
 			call, signed, signature, tx_ext,
 		)
 		.into()
@@ -266,10 +295,10 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> InherentBuilde
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
-	E::Extension: TypeInfo,
+	E::ExtensionV0: TypeInfo,
 {
 	fn new_inherent(call: Self::Call) -> Self {
-		generic::UncheckedExtrinsic::<_, _, _, _, MAX_CALL_SIZE>::new_bare(call).into()
+		generic::UncheckedExtrinsic::<_, _, _, _, _, MAX_CALL_SIZE>::new_bare(call).into()
 	}
 }
 
@@ -278,7 +307,7 @@ impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize>
 where
 	Address: Encode,
 	Signature: Encode,
-	E::Extension: Encode,
+	E::ExtensionV0: Encode,
 {
 	fn from(extrinsic: UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>) -> Self {
 		extrinsic.0.into()
@@ -288,8 +317,14 @@ where
 impl<Address, Signature, E: EthExtra, const MAX_CALL_SIZE: usize> LazyExtrinsic
 	for UncheckedExtrinsic<Address, Signature, E, MAX_CALL_SIZE>
 where
-	generic::UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension, MAX_CALL_SIZE>:
-		LazyExtrinsic,
+	generic::UncheckedExtrinsic<
+		Address,
+		CallOf<E::Config>,
+		Signature,
+		E::ExtensionV0,
+		E::ExtensionOtherVersions,
+		MAX_CALL_SIZE,
+	>: LazyExtrinsic,
 {
 	fn decode_unprefixed(data: &[u8]) -> Result<Self, codec::Error> {
 		Ok(Self(LazyExtrinsic::decode_unprefixed(data)?))
@@ -301,11 +336,16 @@ pub trait EthExtra {
 	/// The Runtime configuration.
 	type Config: Config + TxConfig;
 
-	/// The Runtime's transaction extension.
+	/// The Runtime's transaction extension version 0.
 	/// It should include at least:
 	/// - [`frame_system::CheckNonce`] to ensure that the nonce from the Ethereum transaction is
 	///   correct.
-	type Extension: TransactionExtension<CallOf<Self::Config>>;
+	type ExtensionV0: TransactionExtension<CallOf<Self::Config>>;
+
+	/// The Runtime's transaction extension versions other than 0.
+	///
+	/// Use [`sp_runtime::traits::InvalidVersion`] if no other versions should be supported.
+	type ExtensionOtherVersions: Pipeline<CallOf<Self::Config>>;
 
 	/// Get the transaction extension to apply to an unsigned [`crate::Call::eth_transact`]
 	/// extrinsic.
@@ -316,7 +356,7 @@ pub trait EthExtra {
 	fn get_eth_extension(
 		nonce: <Self::Config as frame_system::Config>::Nonce,
 		tip: BalanceOf<Self::Config>,
-	) -> Self::Extension;
+	) -> Self::ExtensionV0;
 
 	/// Convert the unsigned [`crate::Call::eth_transact`] into a [`CheckedExtrinsic`].
 	/// and ensure that the fees from the Ethereum transaction correspond to the fees computed from
@@ -329,7 +369,12 @@ pub trait EthExtra {
 		payload: &[u8],
 		encoded_len: usize,
 	) -> Result<
-		CheckedExtrinsic<AccountIdOf<Self::Config>, CallOf<Self::Config>, Self::Extension>,
+		CheckedExtrinsic<
+			AccountIdOf<Self::Config>,
+			CallOf<Self::Config>,
+			Self::ExtensionV0,
+			Self::ExtensionOtherVersions,
+		>,
 		InvalidTransaction,
 	>
 	where
@@ -372,6 +417,7 @@ pub trait EthExtra {
 		})?;
 
 		log::debug!(target: LOG_TARGET, "Decoded Ethereum transaction with signer: {signer_addr:?} nonce: {nonce:?}");
+		log::trace!(target: LOG_TARGET, "Decoded Ethereum transaction was: {tx:?}");
 		let call_info = tx.into_call::<Self::Config>(CreateCallMode::ExtrinsicExecution(
 			encoded_len as u32,
 			payload.to_vec(),
@@ -432,9 +478,9 @@ mod test {
 			Address, ExtBuilder, RuntimeCall, RuntimeOrigin, SignedExtra, Test, UncheckedExtrinsic,
 		},
 	};
-	use frame_support::{error::LookupError, traits::fungible::Mutate};
+	use frame_support::traits::fungible::Mutate;
 	use pallet_revive_fixtures::compile_module;
-	use sp_runtime::traits::{self, Checkable, DispatchTransaction};
+	use sp_runtime::traits::{self, Checkable, DispatchTransaction, LookupError};
 
 	type AccountIdOf<T> = <T as frame_system::Config>::AccountId;
 
@@ -554,7 +600,7 @@ mod test {
 			Self::fund_account(&account);
 
 			let dry_run =
-				crate::Pallet::<Test>::dry_run_eth_transact(self.tx.clone(), Default::default());
+				crate::Pallet::<Test>::dry_run_eth_transact(self.tx.clone(), None, true, None);
 			self.tx.gas_price = Some(<Pallet<Test>>::evm_base_fee());
 
 			match dry_run {
@@ -795,6 +841,26 @@ mod test {
 
 			assert_eq!(res, Err(TransactionValidityError::Invalid(err)), "{}", msg);
 		}
+	}
+
+	#[test]
+	fn eth_pre_dispatch_weight_matches_check_weight_booking() {
+		let builder = UncheckedExtrinsicBuilder::call_with(H160::from([1u8; 20]));
+		let (encoded_len, call, _, _, _, signed_transaction) = builder.check().unwrap();
+
+		ExtBuilder::default().build().execute_with(|| {
+			let reported =
+				Pallet::<Test>::eth_pre_dispatch_weight(signed_transaction.signed_payload())
+					.unwrap();
+			let info = <Test as Config>::FeeInfo::dispatch_info(&call);
+			let expected = frame_system::calculate_consumed_extrinsic_weight::<CallOf<Test>>(
+				&<Test as frame_system::Config>::BlockWeights::get(),
+				&info,
+				encoded_len as usize,
+			);
+
+			assert_eq!(reported, expected);
+		});
 	}
 
 	#[test]

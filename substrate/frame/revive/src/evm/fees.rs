@@ -219,7 +219,14 @@ where
 		Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 	CallOf<E::Config>: SetWeightLimit,
 	<<E::Config as SysConfig>::Block as BlockT>::Extrinsic: From<
-		UncheckedExtrinsic<Address, CallOf<E::Config>, Signature, E::Extension, MAX_CALL_SIZE>,
+		UncheckedExtrinsic<
+			Address,
+			CallOf<E::Config>,
+			Signature,
+			E::ExtensionV0,
+			E::ExtensionOtherVersions,
+			MAX_CALL_SIZE,
+		>,
 	>,
 	<<E::Config as TxConfig>::OnChargeTransaction as TxCreditHold<E::Config>>::Credit:
 		SuppressedDrop<Inner = CreditOf<E::Config>>,
@@ -316,9 +323,14 @@ where
 
 	fn encoded_len(eth_transact_call: CallOf<E::Config>) -> u32 {
 		let uxt: <<E::Config as SysConfig>::Block as BlockT>::Extrinsic =
-			UncheckedExtrinsic::<_, _, Signature, E::Extension, MAX_CALL_SIZE>::new_bare(
-				eth_transact_call,
-			)
+			UncheckedExtrinsic::<
+				_,
+				_,
+				Signature,
+				E::ExtensionV0,
+				E::ExtensionOtherVersions,
+				MAX_CALL_SIZE,
+			>::new_bare(eth_transact_call)
 			.into();
 		uxt.encoded_size() as u32
 	}
