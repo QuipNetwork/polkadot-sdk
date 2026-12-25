@@ -501,7 +501,7 @@ mod dry_run_weight_limit_tests {
 	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
 	//! block, so a looping constructor run with `Weight::MAX` returns.
 	use super::*;
-	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV1, Code};
+	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV2, Code};
 	use sp_runtime::BuildStorage;
 
 	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
@@ -535,7 +535,7 @@ mod dry_run_weight_limit_tests {
 	/// gas, and return the weight it consumed.
 	fn instantiate_looping(weight_limit: Option<Weight>) -> Weight {
 		new_test_ext().execute_with(|| {
-			let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::instantiate(
+			let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::instantiate(
 				alice(),
 				0,
 				weight_limit,
@@ -569,7 +569,7 @@ mod dry_run_weight_limit_tests {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
 			for limit in [max_block().saturating_mul(2), Weight::MAX] {
-				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::call(
+				let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::call(
 					alice(),
 					contract,
 					0,
@@ -656,7 +656,7 @@ mod dry_run_weight_limit_tests {
 		contract: pallet_revive::H160,
 		weight_limit: Weight,
 	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
-		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), Default::default())
+		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), None, true, None)
 	}
 
 	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
@@ -705,7 +705,7 @@ mod dry_run_weight_limit_tests {
 			// Twice the bound first: without the check it runs to `OutOfGas`
 			// and returns its call trace, where `Weight::MAX` would not return.
 			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
-				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::trace_call(
+				let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::trace_call(
 					pallet_call_tx(contract, limit),
 					TracerType::CallTracer(None),
 				);

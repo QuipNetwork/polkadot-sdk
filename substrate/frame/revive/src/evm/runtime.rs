@@ -932,7 +932,7 @@ mod test {
 				tx.to = Some(RUNTIME_PALLETS_ADDR);
 				tx.from = Some(account.address());
 				tx.input = Bytes(remark(n)).into();
-				crate::Pallet::<Test>::dry_run_eth_transact(tx, Default::default())
+				crate::Pallet::<Test>::dry_run_eth_transact(tx, None, true, None)
 			};
 			assert!(dry_run(1024).is_ok(), "{:?}", dry_run(1024));
 			match dry_run(1025) {
