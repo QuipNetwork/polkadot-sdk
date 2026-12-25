@@ -67,7 +67,8 @@ messages name each finding by its Hacken identifier and a remediation number.
 ## Consensus note
 
 This branch carries three consensus-rule changes after the sync. Two come
-from pqhybridsign 0.2.0 through the CertiK merge (#28); one is Hacken's:
+from pqhybridsign 0.2.0, through the pins of #28 (the framing) and #29 (the
+release candidate with F-02); one is Hacken's:
 - pqhybridsign 0.2.0 changes the signature framing: the message prefix goes
   from `0x01` (0.1.0) to `0x02`, and the signed message adds a commitment to
   the composite public key, so no H2 or H4 signature (extrinsics, seals,
