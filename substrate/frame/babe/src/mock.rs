@@ -423,7 +423,7 @@ pub fn generate_equivocation_proof(
 	let seal_header = |header: &mut Header| {
 		let prehash = header.hash();
 		let seal = <DigestItem as CompatibleDigestItem>::babe_seal(
-			offender_authority_pair.sign(prehash.as_ref()),
+			offender_authority_pair.sign(&sp_consensus_babe::seal_payload(prehash.as_ref())),
 		);
 		header.digest_mut().push(seal);
 	};
