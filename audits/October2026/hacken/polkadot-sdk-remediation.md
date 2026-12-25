@@ -48,10 +48,10 @@ messages name each finding by its Hacken identifier and a remediation number.
 | F-2026-20545 | none | Fixed in `quip-validator`. The runtime sets `pallet_babe::Config::DisabledValidators` to `Session`. The pallet code that the report names is unchanged. |
 | F-2026-20585 | none | Fixed in `quip-validator`, which no longer serves the `babe_epochAuthorship` RPC.<br><br>Not taken: building each key once for the query, and moving the slot walk out of the RPC handler. Removing the RPC removes the cost. |
 | F-2026-20514 | none | Open. No commit on the remediation branch changes the `set_keys` weight. |
-| F-2026-20517 | `57ca855074` | Fixed. The two grinding tests also require `make_bytes` to return the same bytes for both proofs, under the slot-score context and under `RANDOMNESS_VRF_CONTEXT`. The import test is in `quip-validator`. |
+| F-2026-20517 | `57ca855074` | Fixed. The two grinding tests also require `make_bytes` to return the same bytes for both proofs, under the slot-score context and under `RANDOMNESS_VRF_CONTEXT`. The import test is in `quip-validator`.<br><br>After the sync: the same assertions are in 0.2.0's two grinding tests (`3540955`). |
 | F-2026-20518 | `d93888a355` | Fixed in part. `VrfInput::new` is crate-private, so every input goes through `make_vrf_transcript`.<br><br>Not taken: removing `VrfOutput::make_bytes`, because `polkadot-node-primitives` calls it and the removal does not build. Also not taken: refusing the classical scheme in `vrf_sign_with`. The commits record no reason for the second item.<br><br>After the sync: ported onto 0.2.0 (`d8198f6`). |
-| F-2026-20519 | `360f727318` | Fixed. H2 and H4 tests sign two messages with the empty nonce, as the pair does, and require different signatures that verify only over their own message. |
-| F-2026-20521 | `340cbd5d79` | Fixed. The tail tests accept a length byte below 255 with a zero tail and refuse a non-zero tail byte. The half tests refuse a valid half that comes with a random other half, in both directions. A cross-suite test shows that a signature from one suite does not verify under the other. |
+| F-2026-20519 | `360f727318` | Fixed. H2 and H4 tests sign two messages with the empty nonce, as the pair does, and require different signatures that verify only over their own message.<br><br>After the sync: the same tests, on 0.2.0's H2 and H4 pairs (`3540955`). |
+| F-2026-20521 | `340cbd5d79` | Fixed. The tail tests accept a length byte below 255 with a zero tail and refuse a non-zero tail byte. The half tests refuse a valid half that comes with a random other half, in both directions. A cross-suite test shows that a signature from one suite does not verify under the other.<br><br>After the sync: the halves and cross-suite checks are `quip/primitives/crypto-core/tests/half_wise_verification.rs` (`3540955`, `564927a`), on 0.2.0's public API; the cross-suite test walks seeds until keys parse in the other suite. The tail rule is CertiK's `library_interop.rs` `padding_is_canonical`. |
 | F-2026-20524 | `0b5bb81d49` | Fixed in part. `make_bytes` verifies a proof once, in `make_bytes_delta`.<br><br>Not taken: removing the separate `vrf_verify` in `check_primary_header`, and an unchecked derivation in `on_finalize`. The commit records both as accepted.<br><br>After the sync: 0.2.0's H4 `make_bytes` verified twice again; it now verifies once (`d8198f6`), with a test that a proof for another input gives no bytes. |
 | F-2026-20544 | `dc718a107a` | Fixed. The `pallet-grandpa` mock uses hybrid H2 keys, so its tests build and run. The BABE import test and the randomness test are in `quip-validator`.<br><br>Not taken: porting the `sc-consensus-babe` client tests. The owner chose a node test on the real runtime instead.<br><br>After the sync: the mock builds its pair with `from_seed_slice`, and its equivocation benchmark blob is regenerated (`f26a8e3`). `pallet-grandpa`'s tests pass in release and with `runtime-benchmarks`; at the audited pin they did not compile. |
 | F-2026-20586 | none | Addressed in `quip-validator` by a CI gate on the runtime host imports.<br><br>Not taken: moving the three host functions to a separate runtime interface. The commit records this as a decision. |
@@ -66,7 +66,12 @@ messages name each finding by its Hacken identifier and a remediation number.
 
 ## Consensus note
 
-This branch carries two consensus-rule changes after the sync:
+This branch carries three consensus-rule changes after the sync. Two come
+from pqhybridsign 0.2.0 through the CertiK merge (#28); one is Hacken's:
+- pqhybridsign 0.2.0 changes the signature framing: the message prefix goes
+  from `0x01` (0.1.0) to `0x02`, and the signed message adds a commitment to
+  the composite public key, so no H2 or H4 signature (extrinsics, seals,
+  votes, proofs of possession) verifies across the two versions;
 - the pinned pqhybridsign makes Ed25519 verification strict RFC 8032 (F-02);
 - a BABE seal signs `quip/babe-seal/v1` followed by the pre-hash (F-2026-20525).
 
