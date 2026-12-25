@@ -23101,6 +23101,7 @@ dependencies = [
  "log",
  "parity-scale-codec",
  "parking_lot 0.12.3",
+ "proptest",
  "regex",
  "rustc-hash 1.1.0",
  "sc-client-api 48.0.0",

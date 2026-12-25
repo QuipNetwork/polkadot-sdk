@@ -57,5 +57,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "parking_lot"
 
 [dev-dependencies]
 criterion = { workspace = true, default-features = true }
+proptest = { workspace = true }
 regex = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["chrono", "parking_lot"] }

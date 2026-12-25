@@ -27,6 +27,8 @@ mod event_format;
 mod fast_local_time;
 mod fields;
 mod layers;
+#[cfg(test)]
+mod sanitization_tests;
 mod stderr_writer;
 
 pub(crate) type DefaultLogger = stderr_writer::MakeStderrWriter;
