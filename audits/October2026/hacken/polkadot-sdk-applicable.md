@@ -84,7 +84,7 @@ Derive the public key with the keystore password before storing it, as key inser
 
 #### Remediation (report text)
 
-Sign block seals under their own context, so a signature made for a message or a transaction cannot seal a header. Sign and verify proofs of possession under their own context, rather than through the ordinary signature path. Give finality votes their own context, separate from block seals, transactions, and proofs of possession. Reject  requests in the browser signer, or wrap them so the bytes signed bytes cannot be a header pre-hash. Show the operator which role a request is asking for. Require an equivocation report to carry a valid leader-election proof for each header, and require the authority index in each header to be the reported key's index. Derive the block-production key and the transaction account from separate secrets, and do not load the block-production key into the browser signer.
+Sign block seals under their own context, so a signature made for a message or a transaction cannot seal a header. Sign and verify proofs of possession under their own context, rather than through the ordinary signature path. Give finality votes their own context, separate from block seals, transactions, and proofs of possession. Reject bytes requests in the browser signer, or wrap them so the signed bytes cannot be a header pre-hash. Show the operator which role a request is asking for. Require an equivocation report to carry a valid leader-election proof for each header, and require the authority index in each header to be the reported key's index. Derive the block-production key and the transaction account from separate secrets, and do not load the block-production key into the browser signer.
 
 <a id="f-2026-20777"></a>
 
