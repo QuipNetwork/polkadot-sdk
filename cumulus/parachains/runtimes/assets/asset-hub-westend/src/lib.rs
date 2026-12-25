@@ -1275,6 +1275,7 @@ impl pallet_revive::Config for Runtime {
 	type FindAuthor = <Runtime as pallet_authorship::Config>::FindAuthor;
 	type FeeInfo = pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl>;
 	type MaxEthExtrinsicWeight = MaxEthExtrinsicWeight;
+	type MaxRuntimePalletsCallSize = ConstU32<{ u32::MAX }>;
 	type DebugEnabled = ConstBool<false>;
 	type GasScale = ConstU32<1000>;
 	type OnBurn = Dap;

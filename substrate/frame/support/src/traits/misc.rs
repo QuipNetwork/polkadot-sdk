@@ -948,8 +948,8 @@ pub trait InherentBuilder: ExtrinsicCall {
 	fn new_inherent(call: Self::Call) -> Self;
 }
 
-impl<Address, Call, Signature, Extra> InherentBuilder
-	for sp_runtime::generic::UncheckedExtrinsic<Address, Call, Signature, Extra>
+impl<Address, Call, Signature, Extra, const MAX_CALL_SIZE: usize> InherentBuilder
+	for sp_runtime::generic::UncheckedExtrinsic<Address, Call, Signature, Extra, MAX_CALL_SIZE>
 where
 	Address: TypeInfo,
 	Call: TypeInfo,
@@ -977,8 +977,8 @@ pub trait SignedTransactionBuilder: ExtrinsicCall {
 	) -> Self;
 }
 
-impl<Address, Call, Signature, Extension> SignedTransactionBuilder
-	for sp_runtime::generic::UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, const MAX_CALL_SIZE: usize> SignedTransactionBuilder
+	for sp_runtime::generic::UncheckedExtrinsic<Address, Call, Signature, Extension, MAX_CALL_SIZE>
 where
 	Address: TypeInfo,
 	Call: TypeInfo,

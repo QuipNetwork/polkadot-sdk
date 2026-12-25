@@ -2007,7 +2007,12 @@ async fn justification_with_equivocation() {
 	use sp_application_crypto::Pair;
 
 	// we have 100 authorities
-	let pairs = (0..100).map(|n| AuthorityPair::from_seed(&[n; 32])).collect::<Vec<_>>();
+	let pairs = (0..100)
+		.map(|n| {
+			AuthorityPair::from_seed_slice(&[n; 32])
+				.expect("a 32-byte root is a valid hybrid seed; qed")
+		})
+		.collect::<Vec<_>>();
 	let voters = pairs.iter().map(AuthorityPair::public).map(|id| (id, 1)).collect::<Vec<_>>();
 	let api = TestApi::new(voters.clone());
 	let mut net = GrandpaTestNet::new(api.clone(), 1, 0);

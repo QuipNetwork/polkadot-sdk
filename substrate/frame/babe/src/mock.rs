@@ -28,6 +28,7 @@ use frame_support::{
 	traits::{ConstU128, ConstU32, ConstU64, OnInitialize},
 };
 use pallet_session::historical as pallet_session_historical;
+use quip_crypto_primitives::HybridVrf;
 use sp_consensus_babe::{AuthorityId, AuthorityPair, Randomness, Slot, VrfSignature};
 use sp_core::{
 	crypto::{Pair, VrfSecret},
@@ -292,14 +293,10 @@ pub fn make_vrf_signature_and_randomness(
 	let transcript =
 		sp_consensus_babe::make_vrf_transcript(&pallet_babe::Randomness::<Test>::get(), slot, 0);
 
-	// Fully qualified: `HybridVrf` is not in scope, so `vrf_sign` below stays unambiguous.
-	let randomness = quip_crypto_primitives::HybridVrf::make_bytes(
-		pair.as_ref(),
-		sp_consensus_babe::RANDOMNESS_VRF_CONTEXT,
-		&transcript,
-	);
+	let randomness =
+		pair.as_ref().make_bytes(sp_consensus_babe::RANDOMNESS_VRF_CONTEXT, &transcript);
 
-	let signature = pair.as_ref().vrf_sign(&transcript.into());
+	let signature = VrfSecret::vrf_sign(pair.as_ref(), &transcript.into());
 
 	(signature, randomness)
 }
@@ -327,7 +324,10 @@ pub fn new_test_ext_with_pairs(
 	authorities_len: usize,
 ) -> (Vec<AuthorityPair>, sp_io::TestExternalities) {
 	let pairs = (0..authorities_len)
-		.map(|i| AuthorityPair::from_seed(&U256::from(i).to_little_endian()))
+		.map(|i| {
+			AuthorityPair::from_seed_slice(&U256::from(i).to_little_endian())
+				.expect("a 32-byte root is a valid hybrid seed; qed")
+		})
 		.collect::<Vec<_>>();
 
 	let public = pairs.iter().map(|p| p.public()).collect();
@@ -428,21 +428,22 @@ pub fn generate_equivocation_proof(
 		header.digest_mut().push(seal);
 	};
 
-	// Generate two headers at the current block. Both are built from the same inputs, and
-	// signing is deterministic, so without a difference in content the two seals would be
-	// identical and the proof would not be an equivocation. The second header carries an
-	// extra digest item, making it a different block.
+	// Generate two headers at the current block
 	let mut h1 = make_header();
 	let mut h2 = make_header();
-	h2.digest_mut().push(sp_runtime::DigestItem::Other(b"equivocating block".to_vec()));
+	// Hybrid signatures are deterministic: signing the same header twice does
+	// not create an equivocation. Make the second pre-seal header distinct.
+	h2.digest_mut().push(DigestItem::Other(b"second equivocation header".to_vec()));
 
 	seal_header(&mut h1);
 	seal_header(&mut h2);
 
-	sp_consensus_babe::EquivocationProof {
+	let proof = sp_consensus_babe::EquivocationProof {
 		slot,
 		offender: offender_authority_pair.public(),
 		first_header: h1,
 		second_header: h2,
-	}
+	};
+	assert!(sp_consensus_babe::check_equivocation_proof(proof.clone()));
+	proof
 }

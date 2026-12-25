@@ -260,7 +260,12 @@ impl RelayStateSproofBuilder {
 
 /// Generate a vector of AuthorityPairs
 pub fn generate_authority_pairs(num_authorities: u64) -> Vec<AuthorityPair> {
-	(0..num_authorities).map(|i| AuthorityPair::from_seed(&[i as u8; 32])).collect()
+	(0..num_authorities)
+		.map(|i| {
+			AuthorityPair::from_seed_slice(&[i as u8; 32])
+				.expect("a 32-byte root is a valid hybrid seed; qed")
+		})
+		.collect()
 }
 
 /// Convert AuthorityPair to (AuthorityId, BabeAuthorityWeight)

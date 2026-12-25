@@ -12,12 +12,13 @@ workspace = true
 
 [dependencies]
 quip-crypto-primitives-core = { workspace = true, default-features = false }
-pqhybridsign = { version = "=0.1.0", default-features = false, features = ["vrf"] }
+pqhybridsign = { version = "=0.2.0", default-features = false, features = ["vrf", "mnemonic"] }
 codec = { workspace = true, default-features = false }
 scale-info = { workspace = true, default-features = false }
 sp-core = { workspace = true, default-features = false }
 sp-application-crypto = { workspace = true, default-features = false }
 sp-io = { workspace = true, default-features = false }
+array-bytes = { workspace = true }
 hkdf = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false } # can't be bumped to 0.11 as it breaks other dependencies.
 zeroize = { version = "1", default-features = false, features = ["derive"] }

@@ -1581,3 +1581,10 @@ wasmi = { opt-level = 3 }
 x25519-dalek = { opt-level = 3 }
 yamux = { opt-level = 3 }
 zeroize = { opt-level = 3 }
+
+# pqhybridsign 0.2.0 is not published. Until it is, the quip crates build
+# against the pqhybridsign release candidate: `audit-october-2026` at 26f3692
+# (the Aeon, CertiK, Grego and internal-formalization remediations, with
+# their records). After the release this becomes the crates.io `=0.2.0`.
+[patch.crates-io]
+pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "26f36921810b7d7d5c78f5071835e4a4a0e6d50b" }

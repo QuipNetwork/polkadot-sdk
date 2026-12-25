@@ -127,6 +127,10 @@ pub enum FeasibilityError {
 	///
 	/// This is (somewhat) synonym to `WrongPageCount` in other places.
 	Incomplete,
+	/// A winner whose own voter entry on the page votes for it alone is not backed by itself
+	/// with that entry's whole stake (QUI-2811): its exposure's own stake, which its slash is
+	/// computed from, would be dropped or reduced.
+	SelfVoteMissing,
 }
 
 impl From<sp_npos_elections::Error> for FeasibilityError {

@@ -217,7 +217,8 @@ pub fn grandpa_log(log: ConsensusLog<u64>) -> DigestItem {
 pub fn hybrid_pair_for(id: u64) -> sp_consensus_grandpa::AuthorityPair {
 	let mut seed = [0u8; 32];
 	seed[..8].copy_from_slice(&id.to_le_bytes());
-	sp_consensus_grandpa::AuthorityPair::from_seed(&seed)
+	sp_consensus_grandpa::AuthorityPair::from_seed_slice(&seed)
+		.expect("a 32-byte root is a valid hybrid seed; qed")
 }
 
 /// The hybrid H2 GRANDPA pair for a classical keyring: the `//Name` derivation of its name.

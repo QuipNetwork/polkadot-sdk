@@ -225,6 +225,8 @@ impl core::fmt::Debug for ExecutiveError {
 ///   used to call hooks e.g. `on_initialize`.
 /// - [**DEPRECATED** `OnRuntimeUpgrade`]: This parameter is deprecated and will be removed after
 ///   September 2026. Use type `SingleBlockMigrations` in frame_system::Config instead.
+/// - `ChargedLength`: the length an extrinsic is charged at, see [`ChargeLength`]. Defaults to
+///   [`EncodedLength`], the encoded length.
 #[allow(deprecated)]
 pub struct Executive<
 	System,
@@ -233,6 +235,7 @@ pub struct Executive<
 	UnsignedValidator,
 	AllPalletsWithSystem,
 	OnRuntimeUpgrade = (),
+	ChargedLength = EncodedLength,
 >(
 	PhantomData<(
 		System,
@@ -241,8 +244,48 @@ pub struct Executive<
 		UnsignedValidator,
 		AllPalletsWithSystem,
 		OnRuntimeUpgrade,
+		ChargedLength,
 	)>,
 );
+
+/// The length an extrinsic is charged at: the `len` that `Executive` passes to the extrinsic's
+/// validation and application, in both `validate_transaction` and `apply_extrinsic`. That is the
+/// length `frame_system::CheckWeight` adds to the block's length (and, in proof size, to its
+/// weight), and the length `pallet-transaction-payment` bases its length fee on.
+pub trait ChargeLength {
+	/// The charged length of an extrinsic whose encoding is `encoded_len` bytes and whose decode
+	/// allocated `decoded_mem` bytes, as codec counts them (`Input::on_before_alloc_mem`: each
+	/// vector or box at its length times the size of its element, without allocator overhead).
+	fn charged_len(encoded_len: usize, decoded_mem: usize) -> usize;
+}
+
+/// The default [`ChargeLength`]: an extrinsic is charged at its encoded length.
+pub struct EncodedLength;
+
+impl ChargeLength for EncodedLength {
+	fn charged_len(encoded_len: usize, _decoded_mem: usize) -> usize {
+		encoded_len
+	}
+}
+
+/// A [`ChargeLength`] that charges an extrinsic at its encoded length or at what its decode
+/// allocates, whichever is larger.
+///
+/// The block length then bounds the memory a block's extrinsics take when they are decoded, not
+/// only their bytes: a call whose types expand on decode (a batch of calls, a vector of vectors, a
+/// header's digest items) occupies, and pays the length fee for, its decoded size. A per-call
+/// decode limit alone cannot bound a block, because the allocator reuses a freed block only for an
+/// allocation of the same size class, so extrinsics in distinct classes keep their footprints
+/// side by side. The count comes from the decode the executive already does, so the pool, the
+/// block builder and import all charge the same length. Inherents are counted the same way,
+/// against the Mandatory class's length.
+pub struct DecodedLength;
+
+impl ChargeLength for DecodedLength {
+	fn charged_len(encoded_len: usize, decoded_mem: usize) -> usize {
+		encoded_len.max(decoded_mem)
+	}
+}
 
 /// TODO: The `OnRuntimeUpgrade` generic parameter in `Executive` is deprecated and will be
 /// removed in a future version. Once removed, this `#[allow(deprecated)]` attribute
@@ -264,8 +307,17 @@ impl<
 			+ OffchainWorker<BlockNumberFor<System>>
 			+ OnPoll<BlockNumberFor<System>>,
 		COnRuntimeUpgrade: OnRuntimeUpgrade,
+		ChargedLength: ChargeLength,
 	> ExecuteBlock<Block>
-	for Executive<System, Block, Context, UnsignedValidator, AllPalletsWithSystem, COnRuntimeUpgrade>
+	for Executive<
+		System,
+		Block,
+		Context,
+		UnsignedValidator,
+		AllPalletsWithSystem,
+		COnRuntimeUpgrade,
+		ChargedLength,
+	>
 where
 	Block::Extrinsic: Checkable<Context> + Codec,
 	CheckedOf<Block::Extrinsic, Context>: Applyable + GetDispatchInfo,
@@ -286,6 +338,7 @@ where
 			UnsignedValidator,
 			AllPalletsWithSystem,
 			COnRuntimeUpgrade,
+			ChargedLength,
 		>::execute_block(block);
 	}
 }
@@ -313,7 +366,17 @@ impl<
 			+ TryState<BlockNumberFor<System>>
 			+ TryDecodeEntireStorage,
 		COnRuntimeUpgrade: OnRuntimeUpgrade,
-	> Executive<System, Block, Context, UnsignedValidator, AllPalletsWithSystem, COnRuntimeUpgrade>
+		ChargedLength: ChargeLength,
+	>
+	Executive<
+		System,
+		Block,
+		Context,
+		UnsignedValidator,
+		AllPalletsWithSystem,
+		COnRuntimeUpgrade,
+		ChargedLength,
+	>
 where
 	Block::Extrinsic: Checkable<Context> + Codec,
 	CheckedOf<Block::Extrinsic, Context>: Applyable + GetDispatchInfo,
@@ -572,7 +635,17 @@ impl<
 			+ OffchainWorker<BlockNumberFor<System>>
 			+ OnPoll<BlockNumberFor<System>>,
 		COnRuntimeUpgrade: OnRuntimeUpgrade,
-	> Executive<System, Block, Context, UnsignedValidator, AllPalletsWithSystem, COnRuntimeUpgrade>
+		ChargedLength: ChargeLength,
+	>
+	Executive<
+		System,
+		Block,
+		Context,
+		UnsignedValidator,
+		AllPalletsWithSystem,
+		COnRuntimeUpgrade,
+		ChargedLength,
+	>
 where
 	Block::Extrinsic: Checkable<Context> + Codec,
 	CheckedOf<Block::Extrinsic, Context>: Applyable + GetDispatchInfo,
@@ -869,15 +942,16 @@ where
 	) -> ApplyExtrinsicResult {
 		sp_io::init_tracing();
 		let encoded = uxt.encode();
+		// The extrinsic is decoded again below, with the depth limit; drop this copy first, so the
+		// two decoded copies are not alive at once (QUI-2790 F48).
+		drop(uxt);
 		let encoded_len = encoded.len();
 		sp_tracing::enter_span!(sp_tracing::info_span!("apply_extrinsic",
 			ext=?sp_core::hexdisplay::HexDisplay::from(&encoded)));
 
-		let uxt = <Block::Extrinsic as codec::DecodeLimit>::decode_all_with_depth_limit(
-			MAX_EXTRINSIC_DEPTH,
-			&mut &encoded[..],
-		)
-		.map_err(|_| InvalidTransaction::Call)?;
+		let (uxt, decoded_mem) =
+			Self::decode_counted(&encoded).map_err(|_| InvalidTransaction::Call)?;
+		let len = ChargedLength::charged_len(encoded_len, decoded_mem);
 
 		// Verify that the signature is good.
 		let xt = check(uxt, &Context::default())?;
@@ -895,7 +969,7 @@ where
 
 		// AUDIT: Under no circumstances may this function panic from here onwards.
 
-		let r = Applyable::apply::<UnsignedValidator>(xt, &dispatch_info, encoded_len)?;
+		let r = Applyable::apply::<UnsignedValidator>(xt, &dispatch_info, len)?;
 
 		// Mandatory(inherents) are not allowed to fail.
 		//
@@ -947,6 +1021,34 @@ where
 		);
 	}
 
+	/// Decode `encoded` as an extrinsic the way the executive does before validating or applying
+	/// it -- nesting limited to `MAX_EXTRINSIC_DEPTH`, the whole input consumed -- and return it
+	/// with the bytes its decode allocated, as codec counts them.
+	fn decode_counted(encoded: &[u8]) -> Result<(Block::Extrinsic, usize), codec::Error> {
+		let mut input = encoded;
+		let mut counted = codec::MemTrackingInput::new(&mut input, usize::MAX);
+		let uxt = <Block::Extrinsic as codec::DecodeLimit>::decode_with_depth_limit(
+			MAX_EXTRINSIC_DEPTH,
+			&mut counted,
+		)?;
+		let decoded_mem = counted.used_mem();
+		if !input.is_empty() {
+			return Err("Input buffer has still data left after decoding!".into());
+		}
+		Ok((uxt, decoded_mem))
+	}
+
+	/// The length `uxt` is charged at in `validate_transaction` and `apply_extrinsic` (see
+	/// [`ChargeLength`]), for runtime APIs that quote a fee for an extrinsic. An extrinsic that
+	/// does not decode is quoted at its encoded length; validation refuses it.
+	pub fn charged_len(uxt: &Block::Extrinsic) -> usize {
+		let encoded = uxt.encode();
+		match Self::decode_counted(&encoded) {
+			Ok((_, decoded_mem)) => ChargedLength::charged_len(encoded.len(), decoded_mem),
+			Err(_) => encoded.len(),
+		}
+	}
+
 	/// Check a given signed transaction for validity. This doesn't execute any
 	/// side-effects; it merely checks whether the transaction would panic if it were included or
 	/// not.
@@ -971,12 +1073,12 @@ where
 		let encoded = within_span! { sp_tracing::Level::TRACE, "using_encoded";
 			uxt.encode()
 		};
+		// As in `do_apply_extrinsic`: drop the argument's copy before decoding again.
+		drop(uxt);
 
-		let uxt = <Block::Extrinsic as codec::DecodeLimit>::decode_all_with_depth_limit(
-			MAX_EXTRINSIC_DEPTH,
-			&mut &encoded[..],
-		)
-		.map_err(|_| InvalidTransaction::Call)?;
+		let (uxt, decoded_mem) =
+			Self::decode_counted(&encoded).map_err(|_| InvalidTransaction::Call)?;
+		let len = ChargedLength::charged_len(encoded.len(), decoded_mem);
 
 		let xt = within_span! { sp_tracing::Level::TRACE, "check";
 			uxt.check(&Default::default())
@@ -992,7 +1094,7 @@ where
 
 		within_span! {
 			sp_tracing::Level::TRACE, "validate";
-			xt.validate::<UnsignedValidator>(source, &dispatch_info, encoded.len())
+			xt.validate::<UnsignedValidator>(source, &dispatch_info, len)
 		}
 	}
 
