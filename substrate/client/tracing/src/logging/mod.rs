@@ -205,6 +205,14 @@ where
 
 	let builder = builder.with_writer(MakeStderrWriter::default());
 
+	// tracing-subscriber escapes control characters in logged values to stop terminal
+	// injection. Colored output writes its own escape sequences into messages, so keep
+	// them only when colors are on. `EventFormat` writes the colors itself; the writer's
+	// own ANSI flag (default on) only made the field formatter italicise non-message
+	// fields, also in colorless sinks, so turn it off. Set both before `event_format`,
+	// which keeps them.
+	let builder = builder.with_ansi(false).with_ansi_sanitization(!enable_color);
+
 	let builder = builder.event_format(event_format);
 
 	let builder = builder_hook(builder);
@@ -523,6 +531,59 @@ mod tests {
 
 		let output = String::from_utf8(output.stderr).unwrap();
 		assert!(re.is_match(output.trim()), "Expected:\n{}\nGot:\n{}", re, output);
+	}
+
+	/// This is not an actual test, it is used by the `keep_colors_when_colors_are_forced` test.
+	/// It forces colors on and prints a log line with some colors in it.
+	#[test]
+	fn keep_colors_when_colors_are_forced_entrypoint() {
+		if env::var("ENABLE_LOGGING").is_ok() {
+			let mut builder = LoggerBuilder::new("");
+			builder.with_colors(true);
+			builder.init().unwrap();
+			log::info!("{}", console::style(EXPECTED_LOG_MESSAGE).yellow());
+		}
+	}
+
+	#[test]
+	fn keep_colors_when_colors_are_forced() {
+		let executable = env::current_exe().unwrap();
+		let output = Command::new(executable)
+			.env("ENABLE_LOGGING", "1")
+			.args(&["--nocapture", "keep_colors_when_colors_are_forced_entrypoint"])
+			.output()
+			.unwrap();
+
+		let output = String::from_utf8(output.stderr).unwrap();
+		let colored = format!("\x1b[33m{}\x1b[0m", EXPECTED_LOG_MESSAGE);
+		assert!(output.contains(&colored), "Expected {:?} in:\n{:?}", colored, output);
+	}
+
+	/// This is not an actual test, it is used by the `escape_control_characters_without_colors`
+	/// test. It prints a log line that carries a raw escape sequence.
+	#[test]
+	fn escape_control_characters_without_colors_entrypoint() {
+		if env::var("ENABLE_LOGGING").is_ok() {
+			let _guard = init_logger("");
+			log::info!("\x1b[31m{}", EXPECTED_LOG_MESSAGE);
+			// A structured field: its formatting must not add escape codes either.
+			tracing::info!(key = 1u32, "{}", EXPECTED_LOG_MESSAGE);
+		}
+	}
+
+	#[test]
+	fn escape_control_characters_without_colors() {
+		let executable = env::current_exe().unwrap();
+		let output = Command::new(executable)
+			.env("ENABLE_LOGGING", "1")
+			.args(&["--nocapture", "escape_control_characters_without_colors_entrypoint"])
+			.output()
+			.unwrap();
+
+		let output = String::from_utf8(output.stderr).unwrap();
+		let escaped = format!("\\x1b[31m{}", EXPECTED_LOG_MESSAGE);
+		assert!(output.contains(&escaped), "Expected {:?} in:\n{:?}", escaped, output);
+		assert!(!output.contains('\x1b'), "Raw escape character in:\n{:?}", output);
 	}
 
 	#[test]

@@ -106,7 +106,7 @@ fn hashed_index(paths: &[&str]) -> u32 {
 	for path in paths {
 		codes.extend_from_slice(DeriveJunction::from(*path).unwrap_inner().as_ref());
 	}
-	let digest = sp_core::hashing::blake2_256(&codes);
+	let digest = sp_crypto_hashing::blake2_256(&codes);
 	u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) & ((1 << 31) - 1)
 }
 

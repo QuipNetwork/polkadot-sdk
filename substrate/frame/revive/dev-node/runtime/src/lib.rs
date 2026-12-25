@@ -69,7 +69,7 @@ pub mod genesis_config_presets {
 	};
 
 	use alloc::{vec, vec::Vec};
-	use pallet_revive::is_eth_derived;
+	use pallet_revive::AddressMapper;
 	use serde_json::Value;
 
 	pub const ENDOWMENT: Balance = 10_000_000_000_001 * DOLLARS;
@@ -117,7 +117,7 @@ pub mod genesis_config_presets {
 			revive: ReviveConfig {
 				mapped_accounts: endowed_accounts
 					.iter()
-					.filter(|x| !is_eth_derived(x))
+					.filter(|x| !<Runtime as pallet_revive::Config>::AddressMapper::is_mapped(x))
 					.cloned()
 					.collect(),
 			},
@@ -156,12 +156,6 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 	system_version: 1,
 };
 
-/// The version information used to identify this runtime when compiled natively.
-#[cfg(feature = "std")]
-pub fn native_version() -> NativeVersion {
-	NativeVersion { runtime_version: VERSION, can_author_with: Default::default() }
-}
-
 /// The address format for describing accounts.
 pub type Address = sp_runtime::MultiAddress<AccountId, ()>;
 /// Block type as expected by this runtime.
@@ -199,9 +193,10 @@ pub struct EthExtraImpl;
 
 impl EthExtra for EthExtraImpl {
 	type Config = Runtime;
-	type Extension = TxExtension;
+	type ExtensionV0 = TxExtension;
+	type ExtensionOtherVersions = sp_runtime::traits::InvalidVersion;
 
-	fn get_eth_extension(nonce: u32, tip: Balance) -> Self::Extension {
+	fn get_eth_extension(nonce: u32, tip: Balance) -> Self::ExtensionV0 {
 		(
 			frame_system::CheckNonZeroSender::<Runtime>::new(),
 			frame_system::CheckSpecVersion::<Runtime>::new(),
@@ -279,8 +274,10 @@ const AVERAGE_ON_INITIALIZE_RATIO: Perbill = Perbill::from_percent(10);
 /// by  Operational  extrinsics.
 const NORMAL_DISPATCH_RATIO: Perbill = Perbill::from_percent(75);
 /// We allow for 2 seconds of compute with a 6 second average block time, with maximum proof size.
-const MAXIMUM_BLOCK_WEIGHT: Weight =
-	Weight::from_parts(WEIGHT_REF_TIME_PER_SECOND.saturating_mul(2), u64::MAX);
+const MAXIMUM_BLOCK_WEIGHT: Weight = Weight::from_parts(
+	WEIGHT_REF_TIME_PER_SECOND.saturating_mul(2),
+	polkadot_primitives::MAX_POV_SIZE as u64,
+);
 
 parameter_types! {
 	pub const Version: RuntimeVersion = VERSION;
@@ -308,11 +305,14 @@ parameter_types! {
 #[derive_impl(frame_system::config_preludes::SolochainDefaultConfig)]
 impl frame_system::Config for Runtime {
 	type Block = Block;
+	type BlockWeights = RuntimeBlockWeights;
 	type Version = Version;
 	type AccountId = AccountId;
 	type Hash = Hash;
 	type Nonce = Nonce;
 	type AccountData = pallet_balances::AccountData<<Runtime as pallet_balances::Config>::Balance>;
+	type OnNewAccount = pallet_revive::AutoMapper<Runtime>;
+	type OnKilledAccount = pallet_revive::AutoMapper<Runtime>;
 }
 
 parameter_types! {
@@ -325,6 +325,9 @@ impl pallet_balances::Config for Runtime {
 	type AccountStore = System;
 	type Balance = Balance;
 	type ExistentialDeposit = ExistentialDeposit;
+	type RuntimeFreezeReason = RuntimeFreezeReason;
+	type FreezeIdentifier = RuntimeFreezeReason;
+	type MaxFreezes = frame_support::traits::VariantCountOf<RuntimeFreezeReason>;
 }
 
 // Implements the types required for the sudo pallet.
@@ -366,6 +369,7 @@ impl pallet_revive::Config for Runtime {
 	type Time = Timestamp;
 	type FeeInfo = FeeInfo<Address, Signature, EthExtraImpl>;
 	type DebugEnabled = ConstBool<true>;
+	type AutoMap = ConstBool<true>;
 	type GasScale = ConstU32<50000>;
 }
 
@@ -497,7 +501,10 @@ mod dry_run_weight_limit_tests {
 	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
 	//! block, so a looping constructor run with `Weight::MAX` returns.
 	use super::*;
-	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV1, Code};
+	use pallet_revive::{
+		pallet_revive_types::runtime_api::{CodeV1, TracerTypeV1},
+		runtime_decl_for_revive_api::ReviveApiV2,
+	};
 	use sp_runtime::BuildStorage;
 
 	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
@@ -531,12 +538,12 @@ mod dry_run_weight_limit_tests {
 	/// gas, and return the weight it consumed.
 	fn instantiate_looping(weight_limit: Option<Weight>) -> Weight {
 		new_test_ext().execute_with(|| {
-			let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::instantiate(
+			let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::instantiate(
 				alice(),
 				0,
 				weight_limit,
 				None,
-				Code::Upload(LOOPING_INITCODE.to_vec()),
+				CodeV1::Upload(LOOPING_INITCODE.to_vec()),
 				vec![],
 				None,
 			);
@@ -565,7 +572,7 @@ mod dry_run_weight_limit_tests {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
 			for limit in [max_block().saturating_mul(2), Weight::MAX] {
-				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::call(
+				let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::call(
 					alice(),
 					contract,
 					0,
@@ -652,7 +659,21 @@ mod dry_run_weight_limit_tests {
 		contract: pallet_revive::H160,
 		weight_limit: Weight,
 	) -> Result<pallet_revive::EthTransactInfo<Balance>, pallet_revive::EthTransactError> {
-		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), Default::default())
+		Revive::dry_run_eth_transact(pallet_call_tx(contract, weight_limit), None, true, None)
+	}
+
+	/// Pallet-call weight limits above `evm_max_extrinsic_weight`: one unit over it,
+	/// and twice it.
+	fn over_the_bound() -> [Weight; 2] {
+		let max = Revive::evm_max_extrinsic_weight();
+		[max.saturating_add(Weight::from_parts(1, 0)), max.saturating_mul(2)]
+	}
+
+	/// The dry run refused the call before dispatching it: the weight check, or the
+	/// fee conversion when the limit's fee does not fit.
+	fn refused_before_dispatch(message: &str) -> bool {
+		(message.starts_with("pallet-call weight") && message.contains("exceeds")) ||
+			message == "Invalid call: Payment"
 	}
 
 	fn message(result: Result<impl core::fmt::Debug, pallet_revive::EthTransactError>) -> String {
@@ -666,15 +687,20 @@ mod dry_run_weight_limit_tests {
 	fn an_eth_dry_run_refuses_a_pallet_call_heavier_than_an_extrinsic() {
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
-			// Twice the bound first: without the check it runs to `OutOfGas` and
-			// fails here, where `Weight::MAX` would not return.
-			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
+			// Just over the bound and twice it: without the check these run to
+			// `OutOfGas` and fail here.
+			for limit in over_the_bound() {
 				let message = message(eth_dry_run_pallet_call(contract, limit));
 				assert!(
 					message.starts_with("pallet-call weight") && message.contains("exceeds"),
 					"{message}"
 				);
 			}
+			// `Weight::MAX` would not return if it were dispatched. On stable2609 the
+			// fee conversion in `into_call` refuses it first, so either refusal is
+			// accepted here; neither dispatches the call.
+			let message = message(eth_dry_run_pallet_call(contract, Weight::MAX));
+			assert!(refused_before_dispatch(&message), "{message}");
 		});
 	}
 
@@ -695,22 +721,27 @@ mod dry_run_weight_limit_tests {
 	/// tracer, so it is refused the same way and traces nothing.
 	#[test]
 	fn trace_call_refuses_a_pallet_call_heavier_than_an_extrinsic() {
-		use pallet_revive::evm::TracerType;
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
-			// Twice the bound first: without the check it runs to `OutOfGas`
-			// and returns its call trace, where `Weight::MAX` would not return.
-			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
-				let result = <Runtime as ReviveApiV1<Block, _, _, _, _, _>>::trace_call(
-					pallet_call_tx(contract, limit),
-					TracerType::CallTracer(None),
-				);
-				let message = message(result);
+			let trace = |limit| {
+				message(<Runtime as ReviveApiV2<Block, _, _, _, _, _>>::trace_call(
+					pallet_call_tx(contract, limit).into(),
+					TracerTypeV1::CallTracer(None),
+				))
+			};
+			// Just over the bound and twice it: without the check these run to
+			// `OutOfGas` and return their call trace.
+			for limit in over_the_bound() {
+				let message = trace(limit);
 				assert!(
 					message.starts_with("pallet-call weight") && message.contains("exceeds"),
 					"{message}"
 				);
 			}
+			// `Weight::MAX`: refused before dispatch, by the check or (on stable2609)
+			// by the fee conversion in `into_call`.
+			let message = trace(Weight::MAX);
+			assert!(refused_before_dispatch(&message), "{message}");
 		});
 	}
 }

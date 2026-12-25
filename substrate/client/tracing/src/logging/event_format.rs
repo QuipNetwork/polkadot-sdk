@@ -94,7 +94,8 @@ where
 			}
 		}
 
-		ctx.format_fields(format::Writer::new(&mut writer), event)?;
+		// `by_ref` keeps the writer's ANSI sanitization setting. `Writer::new` would reset it.
+		ctx.format_fields(writer.by_ref(), event)?;
 		writeln!(&mut writer)?;
 
 		Ok(())
