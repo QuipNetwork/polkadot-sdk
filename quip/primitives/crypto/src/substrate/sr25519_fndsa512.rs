@@ -100,7 +100,7 @@ pub struct VrfInput {
 impl VrfInput {
 	/// Builds a hybrid VRF input from an sr25519 transcript plus a canonical
 	/// byte encoding of the same logical input.
-	pub fn new(sr25519: sr25519::vrf::VrfInput, binding_input: Vec<u8>) -> Self {
+	pub(crate) fn new(sr25519: sr25519::vrf::VrfInput, binding_input: Vec<u8>) -> Self {
 		Self { sr25519, binding_input }
 	}
 
@@ -481,17 +481,15 @@ where
 	[u8; N]: Default,
 {
 	let proof = library_proof(signature)?;
-	vrf::verify_delta::<SrFn512>(public.as_ref(), data.input().binding_input(), &proof)
-		.then(|| {
-			vrf::make_bytes_delta::<SrFn512, [u8; N]>(
-				public.as_ref(),
-				data.input().binding_input(),
-				&proof,
-				context,
-			)
-			.ok()
-		})
-		.flatten()
+	// `make_bytes_delta` verifies the proof itself (pqhybridsign `vrf.rs`), refusing an invalid
+	// proof or a degenerate key, so it is not verified a second time here (Hacken F-2026-20524).
+	vrf::make_bytes_delta::<SrFn512, [u8; N]>(
+		public.as_ref(),
+		data.input().binding_input(),
+		&proof,
+		context,
+	)
+	.ok()
 }
 
 #[cfg(test)]
@@ -838,5 +836,23 @@ mod tests {
 		);
 		let by = accepted(&weak_public);
 		assert!(by.is_empty(), "identity-half key accepted by {by:?}");
+	}
+
+	/// `make_bytes` derives bytes only from a proof that verifies for this key and input
+	/// (Hacken F-2026-20524): with the separate verification removed, a valid proof for
+	/// another input still gives `None`.
+	#[test]
+	fn make_bytes_refuses_a_proof_for_another_input() {
+		let pair = Pair::from_seed_slice(&[22u8; MASTER_SEED_LEN]).expect("root pair");
+		let public = pair.public();
+		let randomness = [9u8; babe::RANDOMNESS_LENGTH];
+		let sign_data = babe::make_vrf_sign_data(&randomness, 1, 2);
+		let signature = VrfSecret::vrf_sign(&pair, &sign_data);
+		assert!(make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &sign_data, &signature)
+			.is_some());
+
+		let other_input = babe::make_vrf_sign_data(&randomness, 2, 2);
+		assert!(make_bytes::<32>(&public, babe::RANDOMNESS_VRF_CONTEXT, &other_input, &signature)
+			.is_none());
 	}
 }
