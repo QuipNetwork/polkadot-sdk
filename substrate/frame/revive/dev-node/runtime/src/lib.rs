@@ -501,7 +501,10 @@ mod dry_run_weight_limit_tests {
 	//! QUI-2541: the `ReviveApi` dry runs clamp a caller's weight limit to one
 	//! block, so a looping constructor run with `Weight::MAX` returns.
 	use super::*;
-	use pallet_revive::{runtime_decl_for_revive_api::ReviveApiV2, Code};
+	use pallet_revive::{
+		pallet_revive_types::runtime_api::{CodeV1, TracerTypeV1},
+		runtime_decl_for_revive_api::ReviveApiV2,
+	};
 	use sp_runtime::BuildStorage;
 
 	/// Raw EVM initcode that never returns: `JUMPDEST PUSH0 JUMP`.
@@ -540,7 +543,7 @@ mod dry_run_weight_limit_tests {
 				0,
 				weight_limit,
 				None,
-				Code::Upload(LOOPING_INITCODE.to_vec()),
+				CodeV1::Upload(LOOPING_INITCODE.to_vec()),
 				vec![],
 				None,
 			);
@@ -699,15 +702,14 @@ mod dry_run_weight_limit_tests {
 	/// tracer, so it is refused the same way and traces nothing.
 	#[test]
 	fn trace_call_refuses_a_pallet_call_heavier_than_an_extrinsic() {
-		use pallet_revive::evm::TracerType;
 		new_test_ext().execute_with(|| {
 			let contract = deploy_looping_contract();
 			// Twice the bound first: without the check it runs to `OutOfGas`
 			// and returns its call trace, where `Weight::MAX` would not return.
 			for limit in [Revive::evm_max_extrinsic_weight().saturating_mul(2), Weight::MAX] {
 				let result = <Runtime as ReviveApiV2<Block, _, _, _, _, _>>::trace_call(
-					pallet_call_tx(contract, limit),
-					TracerType::CallTracer(None),
+					pallet_call_tx(contract, limit).into(),
+					TracerTypeV1::CallTracer(None),
 				);
 				let message = message(result);
 				assert!(
