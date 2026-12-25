@@ -207,8 +207,11 @@ where
 
 	// tracing-subscriber escapes control characters in logged values to stop terminal
 	// injection. Colored output writes its own escape sequences into messages, so keep
-	// them only when colors are on. Set this before `event_format`, which keeps it.
-	let builder = builder.with_ansi_sanitization(!enable_color);
+	// them only when colors are on. `EventFormat` writes the colors itself; the writer's
+	// own ANSI flag (default on) only made the field formatter italicise non-message
+	// fields, also in colorless sinks, so turn it off. Set both before `event_format`,
+	// which keeps them.
+	let builder = builder.with_ansi(false).with_ansi_sanitization(!enable_color);
 
 	let builder = builder.event_format(event_format);
 
@@ -563,6 +566,8 @@ mod tests {
 		if env::var("ENABLE_LOGGING").is_ok() {
 			let _guard = init_logger("");
 			log::info!("\x1b[31m{}", EXPECTED_LOG_MESSAGE);
+			// A structured field: its formatting must not add escape codes either.
+			tracing::info!(key = 1u32, "{}", EXPECTED_LOG_MESSAGE);
 		}
 	}
 
