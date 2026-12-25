@@ -113,7 +113,7 @@ pub(crate) fn set_reload_handle(handle: Handle<EnvFilter, SCSubscriber>) {
 // The layered Subscriber as built up in `LoggerBuilder::init()`.
 // Used in the reload `Handle`.
 type SCSubscriber<
-	N = tracing_fmt::format::DefaultFields,
+	N = crate::logging::SanitizingFields,
 	E = crate::logging::EventFormat,
 	W = crate::logging::DefaultLogger,
 > = layer::Layered<tracing_fmt::Layer<Registry, N, E, W>, Registry>;

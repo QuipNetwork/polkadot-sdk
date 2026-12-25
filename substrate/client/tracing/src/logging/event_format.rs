@@ -16,10 +16,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::logging::fast_local_time::FastLocalTime;
+use crate::logging::{fast_local_time::FastLocalTime, fields::FieldVisitor};
 use console::style;
+use sp_panic_handler::escape::{Escaped, SGR_RESET};
 use std::fmt;
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_log::NormalizeEvent;
 use tracing_subscriber::{
 	fmt::{format, time::FormatTime, FmtContext, FormatEvent, FormatFields},
@@ -38,6 +39,21 @@ pub struct EventFormat<T = FastLocalTime> {
 	pub display_thread_name: bool,
 	/// Duplicate INFO, WARN and ERROR messages to stdout.
 	pub dup_to_stdout: bool,
+	/// Whether colors are enabled. Only then can events logged by `sc-informant` keep the SGR
+	/// color sequences in their fields.
+	pub enable_color: bool,
+}
+
+/// Whether events from `module_path` may keep SGR sequences in their fields when colors are on.
+///
+/// Only `sc-informant` colors its log fields, and its arguments are numbers, hashes and fixed
+/// strings. A module path is fixed at compile time: a runtime log carries `sp_io`, and nothing a
+/// peer sends can change it.
+fn may_keep_sgr(module_path: Option<&str>) -> bool {
+	module_path.is_some_and(|path| {
+		path.strip_prefix("sc_informant")
+			.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+	})
 }
 
 impl<T> EventFormat<T>
@@ -47,6 +63,10 @@ where
 	// NOTE: the following code took inspiration from tracing-subscriber
 	//
 	//       https://github.com/tokio-rs/tracing/blob/2f59b32/tracing-subscriber/src/fmt/format/mod.rs#L449
+	//
+	// Every byte written here, apart from the formatter's own coloring, is escaped: the thread
+	// name, the target, the prefix and every field. SGR sequences in fields pass only for
+	// `sc-informant` events with colors on (see `may_keep_sgr`).
 	pub(crate) fn format_event_custom<'b, 'w, S, N>(
 		&self,
 		ctx: &FmtContext<'b, S, N>,
@@ -59,7 +79,34 @@ where
 	{
 		let normalized_meta = event.normalized_metadata();
 		let meta = normalized_meta.as_ref().unwrap_or_else(|| event.metadata());
-		time::write(&self.timer, &mut format::Writer::new(&mut writer))?;
+		self.format_header(ctx, &mut writer, meta)?;
+
+		// Decided per event, from the formatter's own setting. The writer's ANSI flag is off for
+		// every sink.
+		let allow_sgr = self.enable_color && may_keep_sgr(meta.module_path());
+		let mut visitor = FieldVisitor::new(&mut writer, allow_sgr);
+		event.record(&mut visitor);
+		let sgr_passed = visitor.finish()?;
+		if sgr_passed {
+			writer.write_str(SGR_RESET)?;
+		}
+		writeln!(&mut writer)?;
+
+		Ok(())
+	}
+
+	/// Writes everything before the fields: time, level, thread name, target and prefix.
+	pub(crate) fn format_header<'b, 'w, S, N>(
+		&self,
+		ctx: &FmtContext<'b, S, N>,
+		writer: &mut format::Writer<'w>,
+		meta: &Metadata<'_>,
+	) -> fmt::Result
+	where
+		S: Subscriber + for<'a> LookupSpan<'a>,
+		N: for<'a> FormatFields<'a> + 'static,
+	{
+		time::write(&self.timer, &mut format::Writer::new(writer))?;
 
 		if self.display_level {
 			let fmt_level = FmtLevel::new(meta.level());
@@ -70,17 +117,18 @@ where
 			let current_thread = std::thread::current();
 			match current_thread.name() {
 				Some(name) => {
-					write!(&mut writer, "{} ", FmtThreadName::new(name))?;
+					let name = Escaped(name).to_string();
+					write!(writer, "{} ", FmtThreadName::new(&name))?;
 				},
 				// fall-back to thread id when name is absent and ids are not enabled
 				None => {
-					write!(&mut writer, "{:0>2?} ", current_thread.id())?;
+					write!(writer, "{:0>2?} ", current_thread.id())?;
 				},
 			}
 		}
 
 		if self.display_target {
-			write!(&mut writer, "{}: ", meta.target())?;
+			write!(writer, "{}: ", Escaped(meta.target()))?;
 		}
 
 		// Custom code to display node name
@@ -88,15 +136,11 @@ where
 			for span in span.scope() {
 				let exts = span.extensions();
 				if let Some(prefix) = exts.get::<super::layers::Prefix>() {
-					write!(&mut writer, "{}", prefix.as_str())?;
+					write!(writer, "{}", Escaped(prefix.as_str()))?;
 					break;
 				}
 			}
 		}
-
-		// `by_ref` keeps the writer's ANSI sanitization setting. `Writer::new` would reset it.
-		ctx.format_fields(writer.by_ref(), event)?;
-		writeln!(&mut writer)?;
 
 		Ok(())
 	}
