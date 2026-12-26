@@ -2696,12 +2696,14 @@ where
 				crate::Pallet::<T>::evm_balance(&addr),
 			);
 		});
+		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
+		// A beneficiary still in its constructor is not a stored contract yet (step B, C1).
+		let beneficiary_created = self.created_in_transaction(&beneficiary);
 		let frame = top_frame_mut!(self);
 		let contract_address = T::AddressMapper::to_address(&frame.account_id);
-		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
 
 		// balance transfer is immediate
-		if Self::transfer(
+		if Self::transfer_classified(
 			&self.origin,
 			&frame.account_id,
 			&beneficiary,
@@ -2710,6 +2712,7 @@ where
 			Some(&mut frame.frame_meter),
 			self.exec_config,
 			true,
+			beneficiary_created,
 		)? {
 			frame.ed_paid_by_origin.insert(beneficiary.clone());
 		}
@@ -3265,10 +3268,12 @@ where
 		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
 
 		let parent_account_id = parent.account_id.clone();
+		// A beneficiary still in its constructor is not a stored contract yet (step B, C1).
+		let beneficiary_created = self.created_in_transaction(&beneficiary);
 
 		// balance transfer is immediate
 		let frame = top_frame_mut!(self);
-		if Self::transfer(
+		if Self::transfer_classified(
 			&self.origin,
 			&parent_account_id,
 			&beneficiary,
@@ -3277,6 +3282,7 @@ where
 			Some(&mut frame.frame_meter),
 			&self.exec_config,
 			true,
+			beneficiary_created,
 		)? {
 			frame.ed_paid_by_origin.insert(beneficiary.clone());
 		}

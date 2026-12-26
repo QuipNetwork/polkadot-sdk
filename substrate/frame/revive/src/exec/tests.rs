@@ -1692,6 +1692,138 @@ fn termination_from_instantiate_succeeds() {
 		});
 }
 
+/// Step B C1 (codex R8): a termination payout to a contract still in its constructor follows
+/// the upstream ED predicate, like every account revive's frame lifecycle provides for. X is
+/// instantiated without value, so it holds a provider but no ED. X's constructor calls the
+/// existing contract W, which instantiates Y with value. Y terminates in the same transaction,
+/// naming X as the beneficiary: X is not yet a stored contract, but it was created in this
+/// transaction. The origin pays X's ED on top of Y's balance.
+#[test]
+fn a_termination_payout_to_a_contract_under_construction_gets_the_ed() {
+	let sent = Rc::new(RefCell::new(None::<U256>));
+	let y_ch = MockLoader::insert(Constructor, {
+		let sent = Rc::clone(&sent);
+		move |ctx, _| {
+			let x_addr = H160::from_slice(&ctx.input_data[..20]);
+			*sent.borrow_mut() = Some(ctx.ext.balance());
+			let _ = ctx.ext.terminate_if_same_tx(&x_addr)?;
+			exec_success()
+		}
+	});
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		ctx.ext.instantiate(
+			&CallResources::NoLimits,
+			Code::Existing(y_ch),
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			ctx.input_data.clone(),
+			Some(&[1; 32]),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			let sent = sent.borrow().expect("Y ran");
+			let (sent, dust) =
+				BalanceWithDust::<u128>::from_value::<Test>(sent).unwrap().deconstruct();
+			assert_eq!(dust, 0);
+			assert!(sent >= ed, "Y sends at least the ED: {sent}");
+			assert_eq!(get_balance(&x), sent + ed, "the origin pays X's ED on top");
+		});
+}
+
+/// Step B C1 (codex R8): a value call to a contract still in its constructor (not yet a stored
+/// contract, so the call is a plain transfer) follows the upstream ED predicate too. X is
+/// instantiated without value; its constructor calls the existing contract W, which sends value
+/// back to X. The origin pays X's ED on top.
+#[test]
+fn a_value_call_to_a_contract_under_construction_gets_the_ed() {
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let x_addr = H160::from_slice(&ctx.input_data[..20]);
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&x_addr,
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			assert_eq!(get_balance(&x), 3 * ed + ed, "the origin pays X's ED on top");
+		});
+}
+
 #[test]
 fn in_memory_changes_not_discarded() {
 	// Call stack: BOB -> CHARLIE (trap) -> BOB' (success)
