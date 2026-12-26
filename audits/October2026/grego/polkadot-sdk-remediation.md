@@ -56,3 +56,23 @@ rolling upgrade.
 1. Tag a fork release that contains this branch's merge into
    `audit-october-2026`, and replace the git pin in `quip-validator`.
 2. Replace the `pqhybridsign` git pin `26f3692` with the published 0.2.0.
+
+## Reconciled at step B (polkadot-stable2612)
+
+This branch's fixes were carried onto `audit-october-2026-reconciled` in two merge steps:
+- **Step A** merged the network tip v0.4.1 (polkadot-stable2609-1), at `fdb467d`.
+- **Step B** merged upstream polkadot-stable2612 (`a0a6e98`), in the merge `b3ecb884e47` and the commits after it.
+
+At step B every path outside the Quip delta was taken from stable2612. Each path the Quip delta touches got stable2612's version plus the Quip changes. Line survival checked every recorded fix in the hand-resolved paths. Each one survived, except where noted here:
+- **The sp-io host functions moved.** stable2612 moved sp-io's runtime interfaces from `lib.rs` to `relay_chain.rs`. The three Quip host functions (`crypto_public_keys`, `crypto_generate` and `crypto_sign_with`) moved with them unchanged: same names, same versions, same signatures.
+- **Decode memory under `CachedCall`.** stable2612's `CachedCall` (#14309) keeps a copy of a nested call's bytes. Quip's decode counts now include that copy, which is real heap. The revive runtime-pallets decode keeps step A's limit exactly.
+- **GRANDPA concluded-round pruning** (`845eb99`, which predates the October audit) is superseded by upstream #14045, which stops persisting concluded rounds.
+
+The step B gate runs and the path-rule proof are in the `audit-evidence/2026-12-25-sdk-reconcile/step-b/` directory of the Quip audit workspace.
+
+This addendum records how the fixes were carried forward. It does not mean the auditors retested the reconciled tree, or reviewed the upstream commits that stable2612 brings in.
+
+For this record:
+- **W3-004:** the dry-run clamp of the `call` runtime API moved, together with its code, into stable2612's `runtime_api::dry_run_call`. The `instantiate` clamp stays in the runtime-API macro.
+- **W3-004, continued:** the eth dry run (and `trace_call`) refuses a pallet call heavier than one block. It checks the call that stable2612 decodes once and dispatches (#13947), not a second decode.
+- **W3-004, tests:** step A's W3-004 tests pass unchanged at step B. A new test checks the refusal at its exact boundary: the call's whole dispatch weight against the bound.
