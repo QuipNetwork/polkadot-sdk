@@ -1025,8 +1025,9 @@ where
 	///
 	/// The depth limit is [`decode_with_depth_limit`]'s, which shares the remaining depth with
 	/// decodes nested inside this one (a `WrapperOpaque`, say), as upstream's
-	/// `decode_all_with_depth_limit` does here. The allocations of those nested decodes reach the
-	/// count too, through the same input.
+	/// `decode_all_with_depth_limit` does here. The count covers what this decode allocates from
+	/// its input: a `WrapperOpaque` is counted at its byte buffer's length, because its inner
+	/// value is decoded later from a fresh slice, outside this count (as at step A).
 	fn decode_counted(encoded: &[u8]) -> Result<(Block::Extrinsic, usize), codec::Error> {
 		let mut input = encoded;
 		let mut counted = codec::MemTrackingInput::new(&mut input, usize::MAX);
