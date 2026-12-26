@@ -1858,6 +1858,33 @@ fn decoded_length_refuses_an_extrinsic_that_decodes_past_the_block_length() {
 	});
 }
 
+/// stable2612's `CachedCall` opt-in (#14309), which this test runtime uses: the executive's count
+/// of an `UncheckedExtrinsic<.., CachedCall<RuntimeCall>, ..>` is the call's own count plus the
+/// call's encoded length, the copy of its bytes the outermost `CachedCall` keeps (real heap, held
+/// with the call), plus the preamble's, the same preamble at every size. This pins stable2612's
+/// memory model, so a change to it shows (step B, C5 decision 2: the count is the true heap).
+#[test]
+fn decoded_count_under_cached_call_adds_the_call_encoding() {
+	let mut preamble_counts = Vec::new();
+	for n in [0usize, 1, 7, 1_000, 10_000] {
+		let xt = decode_heavy_xt(n);
+		let (_, counted) = Executive::decode_counted(&xt.encode()).expect("decodes");
+		let call = xt.function.encode();
+		let mut input = &call[..];
+		let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+		let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
+		let call_count = tracker.used_mem();
+		assert_eq!(call_count, n * core::mem::size_of::<Vec<u8>>(), "the call counts its vectors");
+		assert!(counted >= call_count + call.len(), "{counted} < {call_count} + {}", call.len());
+		preamble_counts.push(counted - call_count - call.len());
+	}
+	assert!(
+		preamble_counts.windows(2).all(|w| w[0] == w[1]),
+		"the executive's count less the call's count and encoded length is the preamble's, the \
+		 same for every n: {preamble_counts:?}"
+	);
+}
+
 /// The executive's count is exactly the call's own count (what `UncheckedExtrinsic`'s call limit
 /// counts) plus the preamble's, with no double counting through the nested trackers, at every size
 /// (claude_reviewer, E1 review): a count off by any factor fails.
