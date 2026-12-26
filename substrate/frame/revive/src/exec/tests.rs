@@ -1824,6 +1824,109 @@ fn a_value_call_to_a_contract_under_construction_gets_the_ed() {
 		});
 }
 
+// Step B C1, claude_reviewer R8 C1-a (adopted from its probe).
+// Value that reaches a contract still in its constructor (zero constructor value). Revive's frame
+// lifecycle gave the account its provider before any value arrived, so stable2612's #14151
+// predicate has the origin pay its ED and the contract ends with the value plus the ED. Three
+// routes deliver the same value from the existing contract CHARLIE (free 3 ED, 2 ED spendable):
+//   1. CHARLIE SELFDESTRUCTs to its caller (`terminate_if_same_tx`);
+//   2. CHARLIE calls its caller back with that value (a plain transfer: no stored info yet);
+//   3. CHARLIE calls DJANGO, which terminates its caller CHARLIE to it (`terminate_caller`).
+fn deliver_to_a_contract_under_construction(route: u8) -> (u128, u128) {
+	let killer_ch = MockLoader::insert(Call, move |ctx, _| {
+		let caller = ctx.ext.caller().account_id().unwrap().clone();
+		let caller_addr = <Test as Config>::AddressMapper::to_address(&caller);
+		match route {
+			1 => {
+				let _ = ctx.ext.terminate_if_same_tx(&caller_addr)?;
+			},
+			2 => {
+				let value = Pallet::<Test>::evm_balance(&ctx.ext.address());
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&caller_addr,
+					value,
+					vec![],
+					CallProtections::none(),
+				)?;
+			},
+			_ => {
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&DJANGO_ADDR,
+					U256::zero(),
+					caller_addr.as_bytes().to_vec(),
+					CallProtections::none(),
+				)?;
+			},
+		}
+		exec_success()
+	});
+	let terminator_ch = MockLoader::insert(Call, |ctx, _| {
+		let beneficiary = H160::from_slice(&ctx.input_data);
+		ctx.ext.terminate_caller(&beneficiary)?;
+		exec_success()
+	});
+	let ctor_ch = MockLoader::insert(Constructor, |ctx, _| {
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let mut out = (0, 0);
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, killer_ch);
+			set_balance(&CHARLIE, 3 * ed);
+			place_contract(&DJANGO, terminator_ch);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(ctor_ch, &mut meter).unwrap();
+			let (addr, output) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[7; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			assert!(!output.did_revert());
+			let b = <Test as Config>::AddressMapper::to_account_id(&addr);
+			out = (get_balance(&b), ed);
+		});
+	out
+}
+
+#[test]
+fn selfdestruct_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(1);
+	assert_eq!(free, 3 * ed, "SELFDESTRUCT route: the constructing contract's ED");
+}
+
+#[test]
+fn value_call_back_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(2);
+	assert_eq!(free, 3 * ed, "value-call route: the constructing contract's ED");
+}
+
+#[test]
+fn terminate_caller_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(3);
+	assert_eq!(free, 3 * ed, "terminate_caller route: the constructing contract's ED");
+}
+
 #[test]
 fn in_memory_changes_not_discarded() {
 	// Call stack: BOB -> CHARLIE (trap) -> BOB' (success)
