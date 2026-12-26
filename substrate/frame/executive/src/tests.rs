@@ -539,7 +539,7 @@ type ExecutiveDecodedLength = super::Executive<
 	Runtime,
 	Block<UncheckedXt>,
 	ChainContext<Runtime>,
-	Runtime,
+	CachedCallValidator<Runtime>,
 	AllPalletsWithSystem,
 	CustomOnRuntimeUpgrade,
 	super::DecodedLength,
@@ -1786,7 +1786,7 @@ fn pending_code_upgrade_build_execute_consistency() {
 /// decoded.
 fn decode_heavy_xt(n: usize) -> UncheckedXt {
 	UncheckedXt::new_signed(
-		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }),
+		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1818,7 +1818,7 @@ fn decoded_length_charges_what_an_extrinsic_decodes_to() {
 	let charged = ExecutiveDecodedLength::charged_len(&xt);
 	assert!(charged >= decoded && charged > encoded, "{charged} for {encoded} B encoded");
 	// A call that does not expand is charged its encoded length either way.
-	let transfer = UncheckedXt::new_signed(call_transfer(2, 69), 1, 1.into(), tx_ext(0, 0));
+	let transfer = UncheckedXt::new_signed(call_transfer(2, 69).into(), 1, 1.into(), tx_ext(0, 0));
 	assert_eq!(ExecutiveDecodedLength::charged_len(&transfer), transfer.encode().len());
 }
 
