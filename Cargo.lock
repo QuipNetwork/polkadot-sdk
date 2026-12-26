@@ -22883,7 +22883,9 @@ dependencies = [
  "sp-application-crypto 51.0.0",
  "sp-core 45.0.0",
  "sp-crypto-hashing 0.1.0",
+ "sp-io 51.0.0",
  "sp-keystore 0.51.0",
+ "sp-wasm-interface 20.0.0",
  "tempfile",
  "thiserror 1.0.65",
 ]
