@@ -32,9 +32,7 @@ use alloc::{boxed::Box, vec::Vec};
 use codec::{DecodeLimit, MemTrackingInput};
 use frame_support::{MAX_EXTRINSIC_DEPTH, dispatch::CachedCall};
 use sp_core::{Get, U256};
-use sp_runtime::{
-	SaturatedConversion, Saturating, transaction_validity::InvalidTransaction,
-};
+use sp_runtime::{SaturatedConversion, Saturating, transaction_validity::InvalidTransaction};
 
 /// Result of decoding an eth transaction into a dispatchable call.
 pub struct CallInfo<T: Config> {

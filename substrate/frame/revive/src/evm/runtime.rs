@@ -1060,8 +1060,9 @@ mod test {
 	/// decoding a `utility::batch` of `remark(n)` counts the remark's own n, plus its encoded
 	/// length, plus a constant (the batch's one-element vector). A plain `remark(n)` counts n.
 	/// That copy is real heap held with the call, and the step B C5 decision accepts it as the true
-	/// count. Every Quip limit that counts a wrapped call (`UncheckedExtrinsic`'s call decode limit,
-	/// `DecodedLength`) sees about twice the payload. This test pins the model, so a change shows.
+	/// count. Every Quip limit that counts a wrapped call (`UncheckedExtrinsic`'s call decode
+	/// limit, `DecodedLength`) sees about twice the payload. This test pins the model, so a change
+	/// shows.
 	#[test]
 	fn a_wrapped_call_counts_its_cached_encoding() {
 		let count = |bytes: &[u8]| {
