@@ -742,4 +742,45 @@ mod dry_run_weight_limit_tests {
 			assert!(refused_before_dispatch(&message), "{message}");
 		});
 	}
+
+	/// claude_reviewer N1 (step A): the check compares the pallet call's whole dispatch weight
+	/// (`get_dispatch_info().total_weight()`, the `weight_limit` plus `Revive::call`'s own
+	/// weight) with `evm_max_extrinsic_weight`, so its boundary is not at `weight_limit = max + 1`.
+	/// The limit whose total is exactly the bound is dispatched; one unit more is refused.
+	#[test]
+	fn an_eth_dry_run_refuses_from_the_check_boundary_on() {
+		use frame_support::dispatch::GetDispatchInfo;
+		new_test_ext().execute_with(|| {
+			let contract = deploy_looping_contract();
+			let max = Revive::evm_max_extrinsic_weight();
+			let total = |weight_limit: Weight| {
+				RuntimeCall::Revive(pallet_revive::Call::call {
+					dest: contract,
+					value: 0,
+					weight_limit,
+					storage_deposit_limit: u128::MAX,
+					data: vec![],
+				})
+				.get_dispatch_info()
+				.total_weight()
+			};
+			let overhead = total(Weight::zero());
+			let at = max.saturating_sub(overhead);
+			let over = at.saturating_add(Weight::from_parts(1, 0));
+			assert_eq!(total(at), max, "the boundary pair is computed from the dispatch info");
+			assert!(total(over).any_gt(max));
+
+			let message_at = message(eth_dry_run_pallet_call(contract, at));
+			assert!(
+				message_at.starts_with("Failed to dispatch call") &&
+					message_at.contains("OutOfGas"),
+				"at the bound the call is dispatched: {message_at}"
+			);
+			let message_over = message(eth_dry_run_pallet_call(contract, over));
+			assert!(
+				message_over.starts_with("pallet-call weight") && message_over.contains("exceeds"),
+				"one unit over the bound is refused: {message_over}"
+			);
+		});
+	}
 }
