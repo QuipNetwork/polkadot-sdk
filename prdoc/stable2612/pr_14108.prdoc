@@ -1,0 +1,23 @@
+title: Improve parathread deregistration
+doc:
+- audience: Runtime User
+  description: |-
+    Deregistering an on-demand parachain is now done in two steps. The first `deregister` call
+    schedules the offboarding and moves the deposit to `PendingRefunds`. Once the para is
+    offboarded, Root or the manager calls `deregister` again to get the deposit back, even if the
+    para is locked. A deregistered para ID can not be registered again.
+
+    `set_current_head` now fails with `NotRegistered` for paras that are not active (e.g. only
+    reserved, onboarding or offboarding) and with `HeadDataTooLarge` for heads above
+    `max_head_data_size`.
+- audience: Runtime Dev
+  description: |-
+    `paras_registrar::deregister` only returns the deposit once the para is offboarded, while the
+    `ParachainRegistrar` implementation still removes the para in one call.
+
+    `paras::Pallet::sorted_para_heads` now only loads the heads it returns instead of all of them.
+crates:
+- name: polkadot-runtime-common
+  bump: major
+- name: polkadot-runtime-parachains
+  bump: patch

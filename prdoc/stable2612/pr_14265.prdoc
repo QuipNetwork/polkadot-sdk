@@ -1,0 +1,7 @@
+title: 'XCMP: Make max page size check consistent'
+doc:
+- audience: Runtime Dev
+  description: 'XCMP: Make max page size check consistent'
+crates:
+- name: cumulus-pallet-xcmp-queue
+  bump: patch

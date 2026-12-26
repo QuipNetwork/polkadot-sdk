@@ -1,6 +1,6 @@
 [package]
 name = "sp-state-machine"
-version = "0.54.0"
+version = "0.56.0"
 authors.workspace = true
 description = "Substrate State Machine"
 edition.workspace = true
@@ -19,7 +19,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 [dependencies]
 arbitrary = { features = ["derive"], optional = true, workspace = true }
 codec = { workspace = true }
+foldhash = { workspace = true }
 hash-db = { workspace = true }
+indexmap = { workspace = true, default-features = false }
 log = { workspace = true }
 parking_lot = { optional = true, workspace = true, default-features = true }
 rand = { optional = true, workspace = true, default-features = true }
@@ -45,7 +47,9 @@ default = ["std"]
 fuzzing = ["arbitrary"]
 std = [
 	"codec/std",
+	"foldhash/std",
 	"hash-db/std",
+	"indexmap/std",
 	"log/std",
 	"parking_lot",
 	"rand",

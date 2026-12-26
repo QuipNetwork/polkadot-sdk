@@ -1,6 +1,6 @@
 [package]
 name = "coretime-westend-runtime"
-version = "0.33.0"
+version = "0.35.0"
 authors.workspace = true
 edition.workspace = true
 description = "Westend's Coretime parachain runtime"
@@ -14,7 +14,9 @@ workspace = true
 [dependencies]
 codec = { features = ["derive"], workspace = true }
 scale-info = { features = ["derive"], workspace = true }
-serde = { optional = true, features = ["derive"], workspace = true, default-features = true }
+serde = { optional = true, features = [
+	"derive",
+], workspace = true, default-features = true }
 serde_json = { features = ["alloc"], workspace = true }
 tracing = { workspace = true }
 
@@ -35,6 +37,7 @@ pallet-broker = { workspace = true }
 pallet-message-queue = { workspace = true }
 pallet-meta-tx = { workspace = true }
 pallet-multisig = { workspace = true }
+pallet-on-demand-para = { workspace = true }
 pallet-proxy = { workspace = true }
 pallet-session = { workspace = true }
 pallet-sudo = { workspace = true }
@@ -121,6 +124,7 @@ std = [
 	"pallet-message-queue/std",
 	"pallet-meta-tx/std",
 	"pallet-multisig/std",
+	"pallet-on-demand-para/std",
 	"pallet-proxy/std",
 	"pallet-session/std",
 	"pallet-sudo/std",
@@ -179,6 +183,7 @@ runtime-benchmarks = [
 	"pallet-message-queue/runtime-benchmarks",
 	"pallet-meta-tx/runtime-benchmarks",
 	"pallet-multisig/runtime-benchmarks",
+	"pallet-on-demand-para/runtime-benchmarks",
 	"pallet-proxy/runtime-benchmarks",
 	"pallet-session/runtime-benchmarks",
 	"pallet-sudo/runtime-benchmarks",
@@ -218,6 +223,7 @@ try-runtime = [
 	"pallet-message-queue/try-runtime",
 	"pallet-meta-tx/try-runtime",
 	"pallet-multisig/try-runtime",
+	"pallet-on-demand-para/try-runtime",
 	"pallet-proxy/try-runtime",
 	"pallet-session/try-runtime",
 	"pallet-sudo/try-runtime",
@@ -232,9 +238,7 @@ try-runtime = [
 	"polkadot-runtime-common/try-runtime",
 	"sp-runtime/try-runtime",
 ]
-fast-runtime = [
-	"westend-runtime-constants/fast-runtime",
-]
+fast-runtime = ["westend-runtime-constants/fast-runtime"]
 
 # Enable the metadata hash generation in the wasm builder.
 metadata-hash = ["substrate-wasm-builder/metadata-hash"]

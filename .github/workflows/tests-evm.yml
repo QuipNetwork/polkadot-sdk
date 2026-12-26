@@ -35,18 +35,18 @@ jobs:
           ["revive-dev-node-revm-solc", "revive-dev-node-polkavm-resolc"]
     steps:
       - name: Checkout the Polkadot SDK
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Update the Installed Python
         run: apt-get update && apt-get install -y python3-pip python3
       - name: Install resolc
         id: download
         uses: ./.github/actions/get-resolc
       - name: Run revive differential tests
-        uses: paritytech/revive-differential-tests/.github/actions/run-differential-tests@b12369430ec8184e62cc5fdcae8a140a8f1fadbd
+        uses: paritytech/revive-differential-tests/.github/actions/run-differential-tests@2a7698c84b4482dbd9f1d38675a0bf55e68986ae
         with:
           platform: ${{ matrix.platform }}
           cargo-command: "forklift cargo"
-          revive-differential-tests-ref: "b9cff329db2c981f706297150c6cb1f4a5d490c3"
+          revive-differential-tests-ref: "562538e33022be827bc0383aa53786f3a9751596"
           resolc-path: ${{ steps.download.outputs.resolc-path }}
           expectations-file-path: ./.github/assets/${{ matrix.platform }}.json
 
@@ -67,7 +67,7 @@ jobs:
         platform: ["test:pvm", "test:evm"]
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: script
         run: |
@@ -75,7 +75,7 @@ jobs:
           forklift cargo build --locked --release -p revive-dev-node --bin revive-dev-node
 
       - name: Checkout evm-tests
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: paritytech/evm-test-suite
           ref: 8ceb93224ffea9640b3b5bed07cef2a6c2832da3
@@ -105,6 +105,7 @@ jobs:
     name: All evm tests passed
     # If any new job gets added, be sure to add it to this array
     needs:
+      - preflight
       - evm-test-suite
     if: always() && !cancelled()
     steps:

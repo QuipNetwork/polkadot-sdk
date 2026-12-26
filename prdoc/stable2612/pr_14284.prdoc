@@ -1,0 +1,8 @@
+title: 'Collator-protocol: allow one collation to be blocked'
+doc:
+- audience: Node Dev
+  description: |-
+    When the parent head is not available, we allow one collation to be blocked from seconding.
+crates:
+- name: polkadot-collator-protocol
+  bump: patch

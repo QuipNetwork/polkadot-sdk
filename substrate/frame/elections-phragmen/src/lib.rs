@@ -462,7 +462,7 @@ pub mod pallet {
 			let actual_count = Candidates::<T>::decode_len().unwrap_or(0) as u32;
 			ensure!(actual_count <= candidate_count, Error::<T>::InvalidWitnessData);
 			ensure!(
-				actual_count <= <T as Config>::MaxCandidates::get(),
+				actual_count < <T as Config>::MaxCandidates::get(),
 				Error::<T>::TooManyCandidates
 			);
 
@@ -821,7 +821,7 @@ impl<T: Config> Pallet<T> {
 			if slash {
 				let (imbalance, _remainder) = T::Currency::slash_reserved(who, removed.deposit);
 				debug_assert!(_remainder.is_zero());
-				T::LoserCandidate::on_unbalanced(imbalance);
+				T::KickedMember::on_unbalanced(imbalance);
 				Self::deposit_event(Event::SeatHolderSlashed {
 					seat_holder: who.clone(),
 					amount: removed.deposit,
@@ -1053,6 +1053,8 @@ impl<T: Config> Pallet<T> {
 					// that new member by a multiplier based on the order of the votes. i.e. the
 					// first person a voter votes for gets a 16x multiplier, the next person gets a
 					// 15x multiplier, an so on... (assuming `T::MaxVotesPerVoter` = 16)
+					// Ballots stored before a reduction of `T::MaxVotesPerVoter` can be longer
+					// than the current bound, so positions past it get a zero multiplier.
 					let mut prime_votes = new_members_sorted_by_id
 						.iter()
 						.map(|c| (&c.0, BalanceOf::<T>::zero()))
@@ -1060,7 +1062,11 @@ impl<T: Config> Pallet<T> {
 					for (_, stake, votes) in voters_and_stakes.into_iter() {
 						for (vote_multiplier, who) in
 							votes.iter().enumerate().map(|(vote_position, who)| {
-								((T::MaxVotesPerVoter::get() as usize - vote_position) as u32, who)
+								(
+									(T::MaxVotesPerVoter::get() as usize)
+										.saturating_sub(vote_position) as u32,
+									who,
+								)
 							}) {
 							if let Ok(i) = prime_votes.binary_search_by_key(&who, |k| k.0) {
 								prime_votes[i].1 = prime_votes[i]
@@ -1309,7 +1315,7 @@ mod tests {
 		assert_noop, assert_ok, derive_impl,
 		dispatch::DispatchResultWithPostInfo,
 		parameter_types,
-		traits::{ConstU32, OnInitialize},
+		traits::{Imbalance, OnInitialize},
 	};
 	use frame_system::ensure_signed;
 	use sp_runtime::{testing::Header, BuildStorage};
@@ -1333,8 +1339,26 @@ mod tests {
 		pub static DesiredMembers: u32 = 2;
 		pub static DesiredRunnersUp: u32 = 0;
 		pub static TermDuration: u64 = 5;
+		pub static MaxCandidates: u32 = 100;
+		pub static MaxVotesPerVoter: u32 = 16;
 		pub static Members: Vec<u64> = vec![];
 		pub static Prime: Option<u64> = None;
+		pub static LoserCandidateSlashed: u64 = 0;
+		pub static KickedMemberSlashed: u64 = 0;
+	}
+
+	pub struct RecordLoserCandidate;
+	impl OnUnbalanced<NegativeImbalanceOf<Test>> for RecordLoserCandidate {
+		fn on_nonzero_unbalanced(amount: NegativeImbalanceOf<Test>) {
+			LoserCandidateSlashed::mutate(|total| *total += amount.peek());
+		}
+	}
+
+	pub struct RecordKickedMember;
+	impl OnUnbalanced<NegativeImbalanceOf<Test>> for RecordKickedMember {
+		fn on_nonzero_unbalanced(amount: NegativeImbalanceOf<Test>) {
+			KickedMemberSlashed::mutate(|total| *total += amount.peek());
+		}
 	}
 
 	pub struct TestChangeMembers;
@@ -1384,7 +1408,6 @@ mod tests {
 	parameter_types! {
 		pub const ElectionsPhragmenPalletId: LockIdentifier = *b"phrelect";
 		pub const PhragmenMaxVoters: u32 = 1000;
-		pub const PhragmenMaxCandidates: u32 = 100;
 	}
 
 	impl Config for Test {
@@ -1400,12 +1423,12 @@ mod tests {
 		type TermDuration = TermDuration;
 		type DesiredMembers = DesiredMembers;
 		type DesiredRunnersUp = DesiredRunnersUp;
-		type LoserCandidate = ();
-		type KickedMember = ();
+		type LoserCandidate = RecordLoserCandidate;
+		type KickedMember = RecordKickedMember;
 		type WeightInfo = ();
 		type MaxVoters = PhragmenMaxVoters;
-		type MaxVotesPerVoter = ConstU32<16>;
-		type MaxCandidates = PhragmenMaxCandidates;
+		type MaxVotesPerVoter = MaxVotesPerVoter;
+		type MaxCandidates = MaxCandidates;
 	}
 
 	pub type Block = sp_runtime::generic::Block<Header, UncheckedExtrinsic>;
@@ -1452,6 +1475,10 @@ mod tests {
 		pub fn genesis_members(mut self, members: Vec<(u64, u64)>) -> Self {
 			MEMBERS.with(|m| *m.borrow_mut() = members.iter().map(|(m, _)| *m).collect::<Vec<_>>());
 			self.genesis_members = members;
+			self
+		}
+		pub fn max_candidates(self, count: u32) -> Self {
+			MAX_CANDIDATES.with(|m| *m.borrow_mut() = count);
 			self
 		}
 		pub fn desired_members(self, count: u32) -> Self {
@@ -1814,6 +1841,22 @@ mod tests {
 	}
 
 	#[test]
+	fn candidate_submission_is_capped_at_max_candidates() {
+		ExtBuilder::default().max_candidates(2).build_and_execute(|| {
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(1)));
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(2)));
+			assert_eq!(candidate_ids(), vec![1, 2]);
+
+			// The candidate list is full; reject further candidacies.
+			assert_noop!(
+				submit_candidacy(RuntimeOrigin::signed(3)),
+				Error::<Test>::TooManyCandidates
+			);
+			assert_eq!(candidate_ids(), vec![1, 2]);
+		});
+	}
+
+	#[test]
 	fn dupe_candidate_submission_should_not_work() {
 		ExtBuilder::default().build_and_execute(|| {
 			assert_eq!(candidate_ids(), Vec::<u64>::new());
@@ -2039,6 +2082,28 @@ mod tests {
 
 			assert_ok!(vote(RuntimeOrigin::signed(3), vec![4, 5], 10));
 			assert_eq!(PRIME.with(|p| *p.borrow()), Some(4));
+		});
+	}
+
+	#[test]
+	fn ballots_longer_than_a_reduced_max_votes_per_voter_do_not_skew_the_prime() {
+		ExtBuilder::default().desired_members(3).build_and_execute(|| {
+			// GIVEN a ballot ranking three candidates, cast while `MaxVotesPerVoter` allowed it.
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(3)));
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(4)));
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(5)));
+			assert_ok!(vote(RuntimeOrigin::signed(2), vec![3, 4, 5], 20));
+
+			// WHEN the bound drops below the stored ballot length, as a runtime upgrade without a
+			// migration would leave it, and the term ends.
+			MaxVotesPerVoter::set(1);
+			System::set_block_number(5);
+			Elections::on_initialize(System::block_number());
+
+			// THEN the election still runs, and the Borda count credits only the ranks the current
+			// bound covers: rank 0 carries the whole stake, every rank past it weighs nothing.
+			assert_eq!(members_ids(), vec![3, 4, 5]);
+			assert_eq!(PRIME.with(|p| *p.borrow()), Some(3));
 		});
 	}
 
@@ -2624,6 +2689,41 @@ mod tests {
 			assert_eq!(balances(&4), (35, 2)); // slashed
 			assert_eq!(ElectionRounds::<Test>::get(), 2); // new election round
 			assert_eq!(members_ids(), vec![3, 5]); // new members
+		});
+	}
+
+	#[test]
+	fn kicked_member_and_loser_slashes_use_their_own_handlers() {
+		ExtBuilder::default().build_and_execute(|| {
+			// GIVEN 4 and 5 are members, 2 and 3 are candidates and 2 will lose the next election.
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(5)));
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(4)));
+			assert_ok!(vote(RuntimeOrigin::signed(4), vec![4], 40));
+			assert_ok!(vote(RuntimeOrigin::signed(5), vec![5], 50));
+			System::set_block_number(5);
+			Elections::on_initialize(System::block_number());
+			assert_eq!(members_ids(), vec![4, 5]);
+
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(3)));
+			assert_ok!(submit_candidacy(RuntimeOrigin::signed(2)));
+			assert_ok!(vote(RuntimeOrigin::signed(3), vec![3], 30));
+			assert_ok!(vote(RuntimeOrigin::signed(2), vec![2], 20));
+
+			// WHEN member 4 is kicked with a slash, without rerunning the election.
+			assert_ok!(Elections::remove_member(RuntimeOrigin::root(), 4, true, false));
+
+			// THEN the seat deposit of 4 goes to `KickedMember` only.
+			assert_eq!(KickedMemberSlashed::get(), 3);
+			assert_eq!(LoserCandidateSlashed::get(), 0);
+
+			// WHEN the next scheduled election runs.
+			System::set_block_number(10);
+			Elections::on_initialize(System::block_number());
+
+			// THEN the candidacy bond of the loser 2 goes to `LoserCandidate` only.
+			assert_eq!(members_ids(), vec![3, 5]);
+			assert_eq!(KickedMemberSlashed::get(), 3);
+			assert_eq!(LoserCandidateSlashed::get(), 3);
 		});
 	}
 

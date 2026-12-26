@@ -23,7 +23,7 @@ use frame_support::{
 	assert_noop, assert_ok,
 	traits::{
 		tokens::nonfungibles_v2::{Create, Destroy, Inspect, Mutate},
-		Currency, Get,
+		Currency, Get, LockableCurrency, WithdrawReasons,
 	},
 };
 use pallet_balances::Error as BalancesError;
@@ -625,7 +625,8 @@ fn transfer_owner_should_work() {
 		assert_eq!(System::consumers(&account(2)), 1);
 
 		assert_ok!(Nfts::transfer_ownership(RuntimeOrigin::signed(account(1)), 0, account(2)));
-		assert_eq!(System::consumers(&account(2)), 1); // one consumer is added due to deposit repatriation
+		assert_eq!(System::consumers(&account(2)), 1); // one consumer is added due to deposit
+												 // repatriation
 
 		assert_eq!(collections(), vec![(account(2), 0)]);
 		assert_eq!(Balances::total_balance(&account(1)), 98);
@@ -667,6 +668,65 @@ fn transfer_owner_should_work() {
 			Nfts::transfer_ownership(RuntimeOrigin::signed(account(3)), 0, account(2)),
 			Error::<Test>::Unaccepted
 		);
+	});
+}
+
+#[test]
+fn transfer_ownership_fails_when_deposit_is_locked() {
+	new_test_ext().execute_with(|| {
+		let (alice, bob) = (account(1), account(2));
+		Balances::make_free_balance_be(&alice, 100);
+		Balances::make_free_balance_be(&bob, 100);
+		// Reserves the collection deposit of 2 from Alice: free = 98, reserved = 2.
+		assert_ok!(Nfts::create(
+			RuntimeOrigin::signed(alice.clone()),
+			alice.clone(),
+			collection_config_with_all_settings_enabled()
+		));
+		// A lock of 99 exceeds Alice's free balance by 1, so 1 unit of the deposit cannot move.
+		Balances::set_lock(*b"test/lk0", &alice, 99, WithdrawReasons::all());
+		assert_ok!(Nfts::set_accept_ownership(RuntimeOrigin::signed(bob.clone()), Some(0)));
+
+		assert_noop!(
+			Nfts::transfer_ownership(RuntimeOrigin::signed(alice.clone()), 0, bob.clone()),
+			Error::<Test>::IncompleteDepositTransfer
+		);
+
+		// Removing the lock unblocks the transfer, and the whole deposit moves.
+		Balances::remove_lock(*b"test/lk0", &alice);
+		assert_ok!(Nfts::transfer_ownership(RuntimeOrigin::signed(alice.clone()), 0, bob.clone()));
+		assert_eq!(collections(), vec![(bob.clone(), 0)]);
+		assert_eq!(Balances::reserved_balance(&alice), 0);
+		assert_eq!(Balances::reserved_balance(&bob), 2);
+	});
+}
+
+#[test]
+fn force_collection_owner_fails_when_deposit_is_locked() {
+	new_test_ext().execute_with(|| {
+		let (alice, bob) = (account(1), account(2));
+		Balances::make_free_balance_be(&alice, 100);
+		Balances::make_free_balance_be(&bob, 100);
+		// Reserves the collection deposit of 2 from Alice: free = 98, reserved = 2.
+		assert_ok!(Nfts::create(
+			RuntimeOrigin::signed(alice.clone()),
+			alice.clone(),
+			collection_config_with_all_settings_enabled()
+		));
+		// A lock of 99 exceeds Alice's free balance by 1, so 1 unit of the deposit cannot move.
+		Balances::set_lock(*b"test/lk0", &alice, 99, WithdrawReasons::all());
+
+		assert_noop!(
+			Nfts::force_collection_owner(RuntimeOrigin::root(), 0, bob.clone()),
+			Error::<Test>::IncompleteDepositTransfer
+		);
+
+		// Removing the lock unblocks the transfer, and the whole deposit moves.
+		Balances::remove_lock(*b"test/lk0", &alice);
+		assert_ok!(Nfts::force_collection_owner(RuntimeOrigin::root(), 0, bob.clone()));
+		assert_eq!(collections(), vec![(bob.clone(), 0)]);
+		assert_eq!(Balances::reserved_balance(&alice), 0);
+		assert_eq!(Balances::reserved_balance(&bob), 2);
 	});
 }
 
@@ -1533,6 +1593,42 @@ fn set_attribute_should_respect_lock() {
 			bvec![0],
 			bvec![1],
 		));
+	});
+}
+
+#[test]
+fn lock_item_properties_event_reports_newly_locked_only() {
+	new_test_ext().execute_with(|| {
+		Balances::make_free_balance_be(&account(1), 100);
+		assert_ok!(Nfts::force_create(
+			RuntimeOrigin::root(),
+			account(1),
+			collection_config_with_all_settings_enabled()
+		));
+		assert_ok!(Nfts::mint(RuntimeOrigin::signed(account(1)), 0, 0, account(1), None));
+
+		let lock = |metadata, attributes| {
+			assert_ok!(Nfts::lock_item_properties(
+				RuntimeOrigin::signed(account(1)),
+				0,
+				0,
+				metadata,
+				attributes
+			));
+			events().pop().unwrap()
+		};
+		let locked = |lock_metadata, lock_attributes| Event::ItemPropertiesLocked {
+			collection: 0,
+			item: 0,
+			lock_metadata,
+			lock_attributes,
+		};
+
+		assert_eq!(lock(true, false), locked(true, false));
+		// Metadata is already locked, only attributes get locked now.
+		assert_eq!(lock(true, true), locked(false, true));
+		// Nothing left to lock.
+		assert_eq!(lock(true, true), locked(false, false));
 	});
 }
 
@@ -3378,8 +3474,12 @@ fn pre_signed_mints_should_work() {
 		assert_eq!(deposit.account, Some(user_2.clone()));
 		assert_eq!(deposit.amount, 3);
 
-		assert_eq!(Balances::free_balance(&user_0), 100 - 2 + 10); // 2 - collection deposit, 10 - mint price
-		assert_eq!(Balances::free_balance(&user_2), 100 - 1 - 3 - 6 - 10); // 1 - item deposit, 3 - metadata, 6 - attributes, 10 - mint price
+		assert_eq!(Balances::free_balance(&user_0), 100 - 2 + 10); // 2 - collection deposit, 10 -
+															 // mint price
+		assert_eq!(Balances::free_balance(&user_2), 100 - 1 - 3 - 6 - 10); // 1 - item deposit, 3 -
+																	 // metadata, 6 -
+																	 // attributes, 10 - mint
+																	 // price
 
 		assert_noop!(
 			Nfts::mint_pre_signed(
@@ -3554,7 +3654,8 @@ fn pre_signed_attributes_should_work() {
 		assert_eq!(deposit.account, Some(user_2.clone()));
 		assert_eq!(deposit.amount, 3);
 
-		assert_eq!(Balances::free_balance(&user_1), 100 - 2 - 1); // 2 - collection deposit, 1 - item deposit
+		assert_eq!(Balances::free_balance(&user_1), 100 - 2 - 1); // 2 - collection deposit, 1 -
+															// item deposit
 		assert_eq!(Balances::free_balance(&user_2), 100 - 6); // 6 - attributes
 
 		// validate the deposit gets returned on attribute update from collection's owner

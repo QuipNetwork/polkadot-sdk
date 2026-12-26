@@ -30,7 +30,7 @@ jobs:
     container:
       image: ${{ needs.preflight.outputs.IMAGE }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -70,7 +70,7 @@ jobs:
           echo "PRDOC_EXTRA_ARGS=--max-bump minor" >> $GITHUB_ENV
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -84,7 +84,7 @@ jobs:
         run: |
           apt-get update && apt-get install -y --no-install-recommends libcurl4-openssl-dev pkg-config
           # Set the target dir to cache the build.
-          CARGO_TARGET_DIR=./target/ cargo install parity-publish@0.10.10 --locked -q
+          CARGO_TARGET_DIR=./target/ cargo install parity-publish@0.10.19 --locked -q
 
       - name: Get original PR number
         shell: bash

@@ -21,10 +21,11 @@ use super::*;
 
 use frame_support::{
 	assert_err, assert_ok, derive_impl,
+	dispatch::{CachedCall, CachedCallValidator},
 	migrations::MultiStepMigrator,
 	pallet_prelude::*,
 	parameter_types,
-	traits::{fungible, ConstU8, Currency, IsInherent, VariantCount, VariantCountOf},
+	traits::{fungible, ConstU8, Currency, IsInherent, VariantCount},
 	weights::{ConstantMultiplier, IdentityFee, RuntimeDbWeight, Weight, WeightMeter, WeightToFee},
 };
 use frame_system::{pallet_prelude::*, ChainContext, LastRuntimeUpgrade, LastRuntimeUpgradeInfo};
@@ -354,6 +355,9 @@ impl frame_system::ExtensionsWeightInfo for MockExtensionsWeights {
 	fn weight_reclaim() -> Weight {
 		Weight::zero()
 	}
+	fn decode_extrinsic(_l: u32) -> Weight {
+		Weight::zero()
+	}
 }
 
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
@@ -439,8 +443,6 @@ impl pallet_balances::Config for Runtime {
 	type AccountStore = System;
 	type WeightInfo = BalancesWeights;
 	type RuntimeFreezeReason = FreezeReasonId;
-	type FreezeIdentifier = FreezeReasonId;
-	type MaxFreezes = VariantCountOf<FreezeReasonId>;
 }
 
 pub struct MockTxPaymentWeights;
@@ -488,7 +490,7 @@ type TxExtension = (
 );
 type UncheckedXt = sp_runtime::generic::UncheckedExtrinsic<
 	u64,
-	RuntimeCall,
+	CachedCall<RuntimeCall>,
 	sp_runtime::testing::UintAuthorityId,
 	TxExtension,
 >;
@@ -525,7 +527,7 @@ type Executive = super::Executive<
 	Runtime,
 	Block<UncheckedXt>,
 	ChainContext<Runtime>,
-	Runtime,
+	CachedCallValidator<Runtime>,
 	AllPalletsWithSystem,
 	CustomOnRuntimeUpgrade,
 >;
@@ -537,7 +539,7 @@ type ExecutiveDecodedLength = super::Executive<
 	Runtime,
 	Block<UncheckedXt>,
 	ChainContext<Runtime>,
-	Runtime,
+	CachedCallValidator<Runtime>,
 	AllPalletsWithSystem,
 	CustomOnRuntimeUpgrade,
 	super::DecodedLength,
@@ -628,12 +630,21 @@ fn call_transfer(dest: u64, value: u64) -> RuntimeCall {
 }
 
 #[test]
+fn decoding_an_extrinsic_with_cached_call_does_not_copy_the_call_bytes() {
+	let xt = UncheckedXt::new_signed(call_transfer(2, 69).into(), 1, 1.into(), tx_ext(0, 0));
+	let encoded = xt.encode();
+	let decoded = UncheckedXt::decode(&mut &encoded[..]).unwrap();
+	assert!(decoded.encoded_call.is_none());
+	assert_eq!(decoded.encode(), encoded);
+}
+
+#[test]
 fn balance_transfer_dispatch_works() {
 	let mut t = frame_system::GenesisConfig::<Runtime>::default().build_storage().unwrap();
 	pallet_balances::GenesisConfig::<Runtime> { balances: vec![(1, 211)], ..Default::default() }
 		.assimilate_storage(&mut t)
 		.unwrap();
-	let xt = UncheckedXt::new_signed(call_transfer(2, 69), 1, 1.into(), tx_ext(0, 0));
+	let xt = UncheckedXt::new_signed(call_transfer(2, 69).into(), 1, 1.into(), tx_ext(0, 0));
 	let weight = xt.get_dispatch_info().total_weight() +
 		<Runtime as frame_system::Config>::BlockWeights::get()
 			.get(DispatchClass::Normal)
@@ -759,7 +770,7 @@ fn block_import_of_bad_extrinsic_root_fails() {
 fn bad_extrinsic_not_inserted() {
 	let mut t = new_test_ext(1);
 	// bad nonce check!
-	let xt = UncheckedXt::new_signed(call_transfer(33, 69), 1, 1.into(), tx_ext(30, 0));
+	let xt = UncheckedXt::new_signed(call_transfer(33, 69).into(), 1, 1.into(), tx_ext(30, 0));
 	t.execute_with(|| {
 		Executive::initialize_block(&Header::new_from_number(1));
 		assert_err!(
@@ -790,7 +801,8 @@ fn block_weight_limit_enforced() {
 
 		for nonce in 0..=num_to_exhaust_block {
 			let xt = UncheckedXt::new_signed(
-				RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+				RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 })
+					.into(),
 				1,
 				1.into(),
 				tx_ext(nonce.into(), 0),
@@ -829,19 +841,19 @@ fn block_weight_limit_enforced() {
 #[test]
 fn block_weight_and_size_is_stored_per_tx() {
 	let xt = UncheckedXt::new_signed(
-		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
 	);
 	let x1 = UncheckedXt::new_signed(
-		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }).into(),
 		1,
 		1.into(),
 		tx_ext(1, 0),
 	);
 	let x2 = UncheckedXt::new_signed(
-		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }).into(),
 		1,
 		1.into(),
 		tx_ext(2, 0),
@@ -893,8 +905,10 @@ fn block_weight_and_size_is_stored_per_tx() {
 
 #[test]
 fn validate_unsigned() {
-	let valid = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::allowed_unsigned {}));
-	let invalid = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::unallowed_unsigned {}));
+	let valid =
+		UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::allowed_unsigned {}).into());
+	let invalid =
+		UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::unallowed_unsigned {}).into());
 	let mut t = new_test_ext(1);
 
 	t.execute_with(|| {
@@ -937,7 +951,7 @@ fn can_not_pay_for_tx_fee_on_full_lock() {
 		)
 		.unwrap();
 		let xt = UncheckedXt::new_signed(
-			RuntimeCall::System(frame_system::Call::remark { remark: vec![1u8] }),
+			RuntimeCall::System(frame_system::Call::remark { remark: vec![1u8] }).into(),
 			1,
 			1.into(),
 			tx_ext(0, 0),
@@ -1068,7 +1082,7 @@ fn event_from_runtime_upgrade_is_included() {
 #[test]
 fn custom_runtime_upgrade_is_called_when_using_execute_block_trait() {
 	let xt = UncheckedXt::new_signed(
-		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1169,7 +1183,7 @@ fn offchain_worker_works_as_expected() {
 #[test]
 fn calculating_storage_root_twice_works() {
 	let call = RuntimeCall::Custom(custom::Call::calculate_storage_root {});
-	let xt = UncheckedXt::new_signed(call, 1, 1.into(), tx_ext(0, 0));
+	let xt = UncheckedXt::new_signed(call.into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		// Let's build some fake block.
@@ -1189,12 +1203,12 @@ fn calculating_storage_root_twice_works() {
 #[should_panic(expected = "Invalid inherent position for extrinsic at index 1")]
 fn invalid_inherent_position_fail() {
 	let xt1 = UncheckedXt::new_signed(
-		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }),
+		RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 33, value: 0 }).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
 	);
-	let xt2 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
+	let xt2 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
 
 	let header = new_test_ext(1).execute_with(|| {
 		// Let's build some fake block.
@@ -1213,8 +1227,8 @@ fn invalid_inherent_position_fail() {
 
 #[test]
 fn valid_inherents_position_works() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		// Let's build some fake block.
@@ -1235,7 +1249,7 @@ fn valid_inherents_position_works() {
 #[should_panic(expected = "A call was labelled as mandatory, but resulted in an Error.")]
 fn invalid_inherents_fail_block_execution() {
 	let xt1 = UncheckedXt::new_signed(
-		RuntimeCall::Custom(custom::Call::inherent {}),
+		RuntimeCall::Custom(custom::Call::inherent {}).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1261,7 +1275,7 @@ fn invalid_inherents_fail_block_execution() {
 // Inherents are created by the runtime and don't need to be validated.
 #[test]
 fn inherents_fail_validate_block() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
 
 	new_test_ext(1).execute_with(|| {
 		assert_eq!(
@@ -1275,7 +1289,7 @@ fn inherents_fail_validate_block() {
 /// Inherents still work while `initialize_block` forbids transactions.
 #[test]
 fn inherents_ok_while_exts_forbidden_works() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
 
 	let header = new_test_ext(1).execute_with(|| {
 		Executive::initialize_block(&Header::new_from_number(1));
@@ -1295,8 +1309,8 @@ fn inherents_ok_while_exts_forbidden_works() {
 #[test]
 #[should_panic = "Only inherents are allowed in this block"]
 fn transactions_in_only_inherents_block_errors() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		Executive::initialize_block(&Header::new_from_number(1));
@@ -1316,8 +1330,8 @@ fn transactions_in_only_inherents_block_errors() {
 /// Same as above but no error.
 #[test]
 fn transactions_in_normal_block_works() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		Executive::initialize_block(&Header::new_from_number(1));
@@ -1337,8 +1351,8 @@ fn transactions_in_normal_block_works() {
 #[test]
 #[cfg(feature = "try-runtime")]
 fn try_execute_block_works() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		Executive::initialize_block(&Header::new_from_number(1));
@@ -1371,7 +1385,7 @@ fn try_runtime_upgrade_works() {
 		Runtime,
 		Block<UncheckedXt>,
 		ChainContext<Runtime>,
-		Runtime,
+		CachedCallValidator<Runtime>,
 		AllPalletsWithSystem,
 	>;
 
@@ -1394,8 +1408,8 @@ fn try_runtime_upgrade_works() {
 #[cfg(feature = "try-runtime")]
 #[should_panic = "Only inherents are allowed in this block"]
 fn try_execute_tx_forbidden_errors() {
-	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let xt1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	let header = new_test_ext(1).execute_with(|| {
 		// Let's build some fake block.
@@ -1422,9 +1436,9 @@ fn try_execute_tx_forbidden_errors() {
 /// Test if `apply_extrinsics` validates if the inherents are first.
 #[test]
 fn apply_extrinsics_checks_inherents_are_first() {
-	let in1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}));
-	let in2 = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}));
-	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let in1 = UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into());
+	let in2 = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}).into());
+	let xt2 = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 
 	new_test_ext(1).execute_with(|| {
 		assert_ok!(
@@ -1531,9 +1545,11 @@ fn callbacks_in_block_execution_works_inner(mbms_active: bool) {
 
 			for i in 0..n_in {
 				let xt = if i % 2 == 0 {
-					UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}))
+					UncheckedXt::new_bare(RuntimeCall::Custom(custom::Call::inherent {}).into())
 				} else {
-					UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::optional_inherent {}))
+					UncheckedXt::new_bare(
+						RuntimeCall::Custom2(custom2::Call::optional_inherent {}).into(),
+					)
 				};
 				Executive::apply_extrinsic(xt.clone()).unwrap().unwrap();
 				extrinsics.push(xt);
@@ -1541,7 +1557,7 @@ fn callbacks_in_block_execution_works_inner(mbms_active: bool) {
 
 			for t in 0..n_tx {
 				let xt = UncheckedXt::new_signed(
-					RuntimeCall::Custom2(custom2::Call::some_call {}),
+					RuntimeCall::Custom2(custom2::Call::some_call {}).into(),
 					1,
 					1.into(),
 					tx_ext(t as u64, 0),
@@ -1584,9 +1600,9 @@ fn callbacks_in_block_execution_works_inner(mbms_active: bool) {
 
 #[test]
 fn post_inherent_called_after_all_inherents() {
-	let in1 = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}));
+	let in1 = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}).into());
 	let xt1 = UncheckedXt::new_signed(
-		RuntimeCall::Custom2(custom2::Call::some_call {}),
+		RuntimeCall::Custom2(custom2::Call::some_call {}).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1624,9 +1640,10 @@ fn post_inherent_called_after_all_inherents() {
 /// Regression test for AppSec finding #40.
 #[test]
 fn post_inherent_called_after_all_optional_inherents() {
-	let in1 = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::optional_inherent {}));
+	let in1 =
+		UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::optional_inherent {}).into());
 	let xt1 = UncheckedXt::new_signed(
-		RuntimeCall::Custom2(custom2::Call::some_call {}),
+		RuntimeCall::Custom2(custom2::Call::some_call {}).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1663,15 +1680,17 @@ fn post_inherent_called_after_all_optional_inherents() {
 
 #[test]
 fn is_inherent_works() {
-	let ext = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}));
+	let ext = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::inherent {}).into());
 	assert!(Runtime::is_inherent(&ext));
-	let ext = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::optional_inherent {}));
+	let ext =
+		UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::optional_inherent {}).into());
 	assert!(Runtime::is_inherent(&ext));
 
-	let ext = UncheckedXt::new_signed(call_transfer(33, 0), 1, 1.into(), tx_ext(0, 0));
+	let ext = UncheckedXt::new_signed(call_transfer(33, 0).into(), 1, 1.into(), tx_ext(0, 0));
 	assert!(!Runtime::is_inherent(&ext));
 
-	let ext = UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::allowed_unsigned {}));
+	let ext =
+		UncheckedXt::new_bare(RuntimeCall::Custom2(custom2::Call::allowed_unsigned {}).into());
 	assert!(!Runtime::is_inherent(&ext), "Unsigned ext are not automatically inherents");
 }
 
@@ -1687,10 +1706,11 @@ fn max_transaction_depth_is_respected() {
 
 	let mut call = RuntimeCall::System(frame_system::Call::remark { remark: vec![1, 2, 3] });
 	for _ in 0..MAX_EXTRINSIC_DEPTH {
-		call = RuntimeCall::Utility(UtilityCall::batch { calls: vec![call] });
+		call = RuntimeCall::Utility(UtilityCall::batch { calls: vec![call.into()] });
 	}
 
-	let call_one_more = RuntimeCall::Utility(UtilityCall::batch { calls: vec![call.clone()] });
+	let call_one_more =
+		RuntimeCall::Utility(UtilityCall::batch { calls: vec![call.clone().into()] });
 
 	let ext = ExtrinsicBuilder::new(call).build();
 
@@ -1717,7 +1737,7 @@ fn pending_code_upgrade_build_execute_consistency() {
 	// produce the same storage root when a pending code upgrade is
 	// in progress.
 	let xt = UncheckedXt::new_signed(
-		RuntimeCall::Custom(custom::Call::schedule_code_upgrade {}),
+		RuntimeCall::Custom(custom::Call::schedule_code_upgrade {}).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1766,7 +1786,7 @@ fn pending_code_upgrade_build_execute_consistency() {
 /// decoded.
 fn decode_heavy_xt(n: usize) -> UncheckedXt {
 	UncheckedXt::new_signed(
-		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }),
+		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }).into(),
 		1,
 		1.into(),
 		tx_ext(0, 0),
@@ -1798,7 +1818,7 @@ fn decoded_length_charges_what_an_extrinsic_decodes_to() {
 	let charged = ExecutiveDecodedLength::charged_len(&xt);
 	assert!(charged >= decoded && charged > encoded, "{charged} for {encoded} B encoded");
 	// A call that does not expand is charged its encoded length either way.
-	let transfer = UncheckedXt::new_signed(call_transfer(2, 69), 1, 1.into(), tx_ext(0, 0));
+	let transfer = UncheckedXt::new_signed(call_transfer(2, 69).into(), 1, 1.into(), tx_ext(0, 0));
 	assert_eq!(ExecutiveDecodedLength::charged_len(&transfer), transfer.encode().len());
 }
 
@@ -1838,11 +1858,13 @@ fn decoded_length_refuses_an_extrinsic_that_decodes_past_the_block_length() {
 	});
 }
 
-/// The executive's count is exactly the call's own count (what `UncheckedExtrinsic`'s call limit
-/// counts) plus the preamble's, with no double counting through the nested trackers, at every size
-/// (claude_reviewer, E1 review): a count off by any factor fails.
+/// stable2612's `CachedCall` opt-in (#14309), which this test runtime uses: the executive's count
+/// of an `UncheckedExtrinsic<.., CachedCall<RuntimeCall>, ..>` is the call's own count plus the
+/// call's encoded length, the copy of its bytes the outermost `CachedCall` keeps (real heap, held
+/// with the call), plus the preamble's, the same preamble at every size. This pins stable2612's
+/// memory model, so a change to it shows (step B, C5 decision 2: the count is the true heap).
 #[test]
-fn decoded_count_is_the_call_count_plus_the_preamble() {
+fn decoded_count_under_cached_call_adds_the_call_encoding() {
 	let mut preamble_counts = Vec::new();
 	for n in [0usize, 1, 7, 1_000, 10_000] {
 		let xt = decode_heavy_xt(n);
@@ -1853,20 +1875,113 @@ fn decoded_count_is_the_call_count_plus_the_preamble() {
 		let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
 		let call_count = tracker.used_mem();
 		assert_eq!(call_count, n * core::mem::size_of::<Vec<u8>>(), "the call counts its vectors");
-		assert!(counted >= call_count, "{counted} < {call_count}");
-		preamble_counts.push(counted - call_count);
+		assert!(counted >= call_count + call.len(), "{counted} < {call_count} + {}", call.len());
+		preamble_counts.push(counted - call_count - call.len());
 	}
 	assert!(
 		preamble_counts.windows(2).all(|w| w[0] == w[1]),
-		"the executive's count less the call's is the preamble's, the same for every n: \
-		 {preamble_counts:?}"
+		"the executive's count less the call's count and encoded length is the preamble's, the \
+		 same for every n: {preamble_counts:?}"
 	);
-	// The same through `charged_len` under `DecodedLength`.
-	let xt = decode_heavy_xt(10_000);
-	assert_eq!(
-		ExecutiveDecodedLength::charged_len(&xt),
-		xt.encode()
-			.len()
-			.max(10_000 * core::mem::size_of::<Vec<u8>>() + preamble_counts[0])
+}
+
+/// A second, minimal runtime whose extrinsic holds a plain `RuntimeCall`: the configuration the
+/// QUI-2790 E1 count test was written for, and the one the validator runs (it does not opt into
+/// `CachedCall` extrinsics).
+///
+/// It exists because of a coherence limit (step B, C5 decision 3). The executive needs
+/// `System: IsInherent<Block::Extrinsic>`, which `construct_runtime!` implements only for the
+/// runtime's own block extrinsic. The first runtime's is `CachedCall`, and a second impl for a
+/// plain extrinsic on the same runtime is rejected as conflicting (E0119). The test below is
+/// token-identical to the CUR one; only the names it uses (`RuntimeCall`, `Executive`,
+/// `ExecutiveDecodedLength`, `decode_heavy_xt`) resolve to this runtime.
+mod plain_call {
+	use super::*;
+
+	frame_support::construct_runtime!(
+		pub struct PlainRuntime {
+			System: frame_system,
+			Custom: custom::{Pallet, Call, ValidateUnsigned, Inherent},
+		}
 	);
+
+	type TxExtension = (frame_system::CheckNonce<PlainRuntime>,);
+	type UncheckedXt = sp_runtime::generic::UncheckedExtrinsic<
+		u64,
+		RuntimeCall,
+		sp_runtime::testing::UintAuthorityId,
+		TxExtension,
+	>;
+
+	#[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
+	impl frame_system::Config for PlainRuntime {
+		type Nonce = u64;
+		type Block = Block<UncheckedXt>;
+	}
+
+	impl custom::Config for PlainRuntime {}
+
+	type Executive = super::super::Executive<
+		PlainRuntime,
+		Block<UncheckedXt>,
+		ChainContext<PlainRuntime>,
+		PlainRuntime,
+		AllPalletsWithSystem,
+	>;
+
+	type ExecutiveDecodedLength = super::super::Executive<
+		PlainRuntime,
+		Block<UncheckedXt>,
+		ChainContext<PlainRuntime>,
+		PlainRuntime,
+		AllPalletsWithSystem,
+		(),
+		super::super::DecodedLength,
+	>;
+
+	fn decode_heavy_xt(n: usize) -> UncheckedXt {
+		UncheckedXt::new_signed(
+			RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }),
+			1,
+			1.into(),
+			(frame_system::CheckNonce::from(0),),
+		)
+	}
+
+	/// The executive's count is exactly the call's own count (what `UncheckedExtrinsic`'s call
+	/// limit counts) plus the preamble's, with no double counting through the nested trackers, at
+	/// every size (claude_reviewer, E1 review): a count off by any factor fails.
+	#[test]
+	fn decoded_count_is_the_call_count_plus_the_preamble() {
+		let mut preamble_counts = Vec::new();
+		for n in [0usize, 1, 7, 1_000, 10_000] {
+			let xt = decode_heavy_xt(n);
+			let (_, counted) = Executive::decode_counted(&xt.encode()).expect("decodes");
+			let call = xt.function.encode();
+			let mut input = &call[..];
+			let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+			let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
+			let call_count = tracker.used_mem();
+			assert_eq!(
+				call_count,
+				n * core::mem::size_of::<Vec<u8>>(),
+				"the call counts its vectors"
+			);
+			assert!(counted >= call_count, "{counted} < {call_count}");
+			preamble_counts.push(counted - call_count);
+		}
+		assert!(
+			preamble_counts.windows(2).all(|w| w[0] == w[1]),
+			"the executive's count less the call's is the preamble's, the same for every n: \
+			 {preamble_counts:?}"
+		);
+		// The same through `charged_len` under `DecodedLength`.
+		let xt = decode_heavy_xt(10_000);
+		assert_eq!(
+			ExecutiveDecodedLength::charged_len(&xt),
+			xt.encode()
+				.len()
+				.max(10_000 * core::mem::size_of::<Vec<u8>>() + preamble_counts[0])
+		);
+	}
 }

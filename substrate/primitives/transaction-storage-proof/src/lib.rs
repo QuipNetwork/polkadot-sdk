@@ -209,6 +209,9 @@ pub trait IndexedBody<B: BlockT> {
 
 	/// Get a block number for a block hash.
 	fn number(&self, hash: B::Hash) -> Result<Option<NumberFor<B>>, Error>;
+
+	/// Get one indexed transaction by its content hash.
+	fn indexed_transaction(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>, Error>;
 }
 
 #[cfg(feature = "std")]
@@ -220,6 +223,22 @@ pub mod registration {
 	type Hasher = sp_core::Blake2Hasher;
 	type TrieLayout = sp_trie::LayoutV1<Hasher>;
 
+	/// The block to prove on top of `parent`, or `None` while the chain is younger than the
+	/// retention period.
+	fn target_block_number<B, C>(
+		client: &C,
+		parent: &B::Hash,
+		retention_period: NumberFor<B>,
+	) -> Result<Option<NumberFor<B>>, Error>
+	where
+		B: BlockT,
+		C: IndexedBody<B>,
+	{
+		let parent_number = client.number(*parent)?.unwrap_or(Zero::zero());
+		let number = parent_number.saturating_add(One::one()).saturating_sub(retention_period);
+		Ok((!number.is_zero()).then_some(number))
+	}
+
 	/// Create a new inherent data provider instance for a given parent block hash.
 	pub fn new_data_provider<B, C>(
 		client: &C,
@@ -230,12 +249,10 @@ pub mod registration {
 		B: BlockT,
 		C: IndexedBody<B>,
 	{
-		let parent_number = client.number(*parent)?.unwrap_or(Zero::zero());
-		let number = parent_number.saturating_add(One::one()).saturating_sub(retention_period);
-		if number.is_zero() {
+		let Some(number) = target_block_number(client, parent, retention_period)? else {
 			// Too early to collect proofs.
 			return Ok(InherentDataProvider::new(None));
-		}
+		};
 
 		let proof = match client.block_indexed_body(number)? {
 			Some(transactions) => build_proof(parent.as_ref(), transactions)?,
@@ -247,58 +264,127 @@ pub mod registration {
 		Ok(InherentDataProvider::new(proof))
 	}
 
+	/// Like [`new_data_provider`], but picks the chunk from transaction infos (sizes and content
+	/// hashes) instead of the data, then reads only the transaction holding it.
+	///
+	/// `indexed_transactions` returns the target block's infos in runtime order, e.g. from
+	/// `TransactionStorageApi::indexed_transactions` (v2). The proof is the same as
+	/// [`new_data_provider`] gives.
+	pub fn new_data_provider_from_transaction_infos<B, C>(
+		client: &C,
+		parent: &B::Hash,
+		retention_period: NumberFor<B>,
+		indexed_transactions: impl FnOnce(NumberFor<B>) -> Result<Vec<IndexedTransactionInfo>, Error>,
+	) -> Result<InherentDataProvider, Error>
+	where
+		B: BlockT,
+		C: IndexedBody<B>,
+	{
+		let Some(number) = target_block_number(client, parent, retention_period)? else {
+			// Too early to collect proofs.
+			return Ok(InherentDataProvider::new(None));
+		};
+
+		// Select the chunk to prove.
+		let infos = indexed_transactions(number)?;
+		let Some((tx_index, tx_chunk_index)) =
+			select_chunk(parent.as_ref(), infos.iter().map(|info| info.size))
+		else {
+			// Nothing was indexed in that block.
+			return Ok(InherentDataProvider::new(None));
+		};
+
+		// Load the transaction holding the chunk.
+		let info = &infos[tx_index];
+		let hash = sp_core::H256::from(info.content_hash);
+		let transaction = client.indexed_transaction(&info.content_hash)?.ok_or_else(|| {
+			Error::Application(Box::from(format!("Missing indexed transaction {hash:?}")))
+		})?;
+		if transaction.len() != info.size as usize {
+			return Err(Error::Application(Box::from(format!(
+				"Indexed transaction {hash:?} has {} bytes, expected {}",
+				transaction.len(),
+				info.size,
+			))));
+		}
+
+		// Build the proof.
+		transaction_proof(&transaction, tx_chunk_index)
+			.map(|proof| InherentDataProvider::new(Some(proof)))
+	}
+
+	/// Select the random chunk of a block from the sizes of its indexed transactions.
+	///
+	/// Returns the transaction index and the chunk index within that transaction, or `None` if
+	/// the block has no chunks.
+	fn select_chunk(
+		random_hash: &[u8],
+		sizes: impl Iterator<Item = u32> + Clone,
+	) -> Option<(usize, ChunkIndex)> {
+		let total_chunks: ChunkIndex = sizes.clone().map(num_chunks).sum();
+		if total_chunks.is_zero() {
+			return None;
+		}
+		// Index in the block; becomes the index within the transaction below.
+		let mut chunk_index = random_chunk(random_hash, total_chunks);
+		for (tx_index, size) in sizes.enumerate() {
+			let chunks = num_chunks(size);
+			if chunk_index < chunks {
+				return Some((tx_index, chunk_index));
+			}
+			chunk_index -= chunks;
+		}
+		// `chunk_index < total_chunks`, so the loop above always returns.
+		None
+	}
+
+	/// Prove one chunk of a single transaction.
+	fn transaction_proof(
+		transaction: &[u8],
+		chunk_index: ChunkIndex,
+	) -> Result<TransactionStorageProof, Error> {
+		let chunk = transaction
+			.chunks(CHUNK_SIZE)
+			.nth(chunk_index as usize)
+			.ok_or_else(|| {
+				Error::Application(Box::from(format!("Chunk {chunk_index} is out of range")))
+			})?
+			.to_vec();
+
+		let mut db = sp_trie::MemoryDB::<Hasher>::default();
+		let mut transaction_root = sp_trie::empty_trie_root::<TrieLayout>();
+		{
+			let mut trie =
+				sp_trie::TrieDBMutBuilder::<TrieLayout>::new(&mut db, &mut transaction_root)
+					.build();
+			for (index, chunk) in transaction.chunks(CHUNK_SIZE).enumerate() {
+				trie.insert(&encode_index(index as u32), chunk)
+					.map_err(|e| Error::Application(Box::new(e)))?;
+			}
+			trie.commit();
+		}
+		let proof = sp_trie::generate_trie_proof::<TrieLayout, _, _, _>(
+			&db,
+			transaction_root,
+			&[encode_index(chunk_index)],
+		)
+		.map_err(|e| Error::Application(Box::new(e)))?;
+		Ok(TransactionStorageProof { proof, chunk })
+	}
+
 	/// Build a proof for a given source of randomness and indexed transactions.
+	///
+	/// Needs the data of all indexed transactions of the block, in block order. To load only the
+	/// selected one, see [`new_data_provider_from_transaction_infos`].
 	pub fn build_proof(
 		random_hash: &[u8],
 		transactions: Vec<Vec<u8>>,
 	) -> Result<Option<TransactionStorageProof>, Error> {
-		// Get total chunks, we will need it to generate a random chunk index.
-		let total_chunks: ChunkIndex =
-			transactions.iter().map(|t| num_chunks(t.len() as u32)).sum();
-		if total_chunks.is_zero() {
-			return Ok(None);
-		}
-		let selected_chunk_index = random_chunk(random_hash, total_chunks);
-
-		// Generate tries for each transaction.
-		let mut chunk_index = 0;
-		for transaction in transactions {
-			let mut selected_chunk_and_key = None;
-			let mut db = sp_trie::MemoryDB::<Hasher>::default();
-			let mut transaction_root = sp_trie::empty_trie_root::<TrieLayout>();
-			{
-				let mut trie =
-					sp_trie::TrieDBMutBuilder::<TrieLayout>::new(&mut db, &mut transaction_root)
-						.build();
-				let chunks = transaction.chunks(CHUNK_SIZE).map(|c| c.to_vec());
-				for (index, chunk) in chunks.enumerate() {
-					let index = encode_index(index as u32);
-					trie.insert(&index, &chunk).map_err(|e| Error::Application(Box::new(e)))?;
-					if chunk_index == selected_chunk_index {
-						selected_chunk_and_key = Some((chunk, index));
-					}
-					chunk_index += 1;
-				}
-				trie.commit();
-			}
-			if let Some((target_chunk, target_chunk_key)) = selected_chunk_and_key {
-				let chunk_proof = sp_trie::generate_trie_proof::<TrieLayout, _, _, _>(
-					&db,
-					transaction_root,
-					&[target_chunk_key],
-				)
-				.map_err(|e| Error::Application(Box::new(e)))?;
-
-				// We found the chunk and computed the proof root for the entire transaction,
-				// so there is no need to waste time calculating the subsequent transactions.
-				return Ok(Some(TransactionStorageProof {
-					proof: chunk_proof,
-					chunk: target_chunk,
-				}));
-			}
-		}
-
-		Err(Error::Application(Box::from(format!("No chunk (total_chunks: {total_chunks}) matched the selected_chunk_index: {selected_chunk_index}; logic error!"))))
+		select_chunk(random_hash, transactions.iter().map(|t| t.len() as u32))
+			.map(|(tx_index, tx_chunk_index)| {
+				transaction_proof(&transactions[tx_index], tx_chunk_index)
+			})
+			.transpose()
 	}
 
 	#[test]
@@ -320,6 +406,165 @@ pub mod registration {
 		// Fail for empty transactions/chunks.
 		assert!(build_proof(&random, vec![]).unwrap().is_none());
 		assert!(build_proof(&random, vec![vec![]]).unwrap().is_none());
+	}
+
+	/// Transactions of mixed sizes: empty, partial last chunk, several chunks.
+	#[cfg(test)]
+	fn mixed_transactions() -> Vec<Vec<u8>> {
+		[3 * CHUNK_SIZE + 17, 0, 1, CHUNK_SIZE, 5 * CHUNK_SIZE - 1, 2 * CHUNK_SIZE]
+			.iter()
+			.enumerate()
+			.map(|(i, len)| (0..*len).map(|j| (i * 31 + j) as u8).collect())
+			.collect()
+	}
+
+	#[test]
+	fn build_proof_proves_selected_chunk() {
+		use sp_trie::TrieConfiguration;
+
+		let transactions = mixed_transactions();
+		let sizes: Vec<u32> = transactions.iter().map(|t| t.len() as u32).collect();
+		// Every chunk of the block as (transaction, chunk index in it, data).
+		let chunks: Vec<(usize, ChunkIndex, &[u8])> = transactions
+			.iter()
+			.enumerate()
+			.flat_map(|(tx, data)| {
+				data.chunks(CHUNK_SIZE).enumerate().map(move |(i, chunk)| (tx, i as u32, chunk))
+			})
+			.collect();
+
+		for seed in 0u8..=255 {
+			let random = [seed; 32];
+			let (tx, chunk_index, chunk) =
+				chunks[random_chunk(&random, chunks.len() as u32) as usize];
+			assert_eq!(
+				select_chunk(&random, sizes.iter().copied()),
+				Some((tx, chunk_index)),
+				"seed={seed}"
+			);
+
+			let proof = build_proof(&random, transactions.clone()).unwrap().unwrap();
+			assert_eq!(proof.chunk, chunk, "seed={seed}");
+			// The root the runtime keeps for the transaction.
+			let root = TrieLayout::ordered_trie_root(transactions[tx].chunks(CHUNK_SIZE));
+			sp_trie::verify_trie_proof::<TrieLayout, _, _, _>(
+				&root,
+				&proof.proof,
+				&[(encode_index(chunk_index), Some(chunk))],
+			)
+			.unwrap_or_else(|e| panic!("seed={seed}: {e:?}"));
+		}
+	}
+
+	#[test]
+	fn select_chunk_without_chunks() {
+		let random = [7u8; 32];
+		assert_eq!(select_chunk(&random, [].into_iter()), None);
+		assert_eq!(select_chunk(&random, [0, 0].into_iter()), None);
+	}
+
+	#[test]
+	fn data_provider_from_transaction_infos_matches_whole_body() {
+		use sp_runtime::{generic, traits::BlakeTwo256, OpaqueExtrinsic};
+		use std::{cell::RefCell, collections::HashMap};
+
+		type TestBlock = generic::Block<generic::Header<u64, BlakeTwo256>, OpaqueExtrinsic>;
+
+		struct Client {
+			parent_number: u64,
+			target_number: u64,
+			body: Vec<Vec<u8>>,
+			by_hash: HashMap<ContentHash, Vec<u8>>,
+			loads: RefCell<usize>,
+		}
+
+		impl IndexedBody<TestBlock> for Client {
+			fn block_indexed_body(&self, number: u64) -> Result<Option<Vec<Vec<u8>>>, Error> {
+				assert_eq!(number, self.target_number);
+				Ok(Some(self.body.clone()))
+			}
+
+			fn number(&self, _hash: sp_core::H256) -> Result<Option<u64>, Error> {
+				Ok(Some(self.parent_number))
+			}
+
+			fn indexed_transaction(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>, Error> {
+				*self.loads.borrow_mut() += 1;
+				Ok(self.by_hash.get(hash).cloned())
+			}
+		}
+
+		let body = mixed_transactions();
+		let infos: Vec<IndexedTransactionInfo> = body
+			.iter()
+			.enumerate()
+			.map(|(i, data)| IndexedTransactionInfo {
+				content_hash: HashingAlgorithm::Blake2b256.hash(data),
+				size: data.len() as u32,
+				hashing: HashingAlgorithm::Blake2b256,
+				cid_codec: 0x55,
+				extrinsic_index: i as u32,
+			})
+			.collect();
+		let client = Client {
+			parent_number: 110,
+			target_number: 11,
+			by_hash: infos.iter().zip(&body).map(|(i, d)| (i.content_hash, d.clone())).collect(),
+			body,
+			loads: RefCell::new(0),
+		};
+
+		for seed in 0u8..32 {
+			let parent = sp_core::H256::repeat_byte(seed);
+			let whole_body = new_data_provider::<TestBlock, _>(&client, &parent, 100).unwrap();
+			*client.loads.borrow_mut() = 0;
+			let one_transaction = new_data_provider_from_transaction_infos::<TestBlock, _>(
+				&client,
+				&parent,
+				100,
+				|number| {
+					assert_eq!(number, client.target_number);
+					Ok(infos.clone())
+				},
+			)
+			.unwrap();
+
+			assert!(whole_body.proof.is_some());
+			assert_eq!(one_transaction.proof, whole_body.proof, "seed={seed}");
+			assert_eq!(*client.loads.borrow(), 1, "seed={seed}");
+		}
+
+		let provider = |infos: Vec<IndexedTransactionInfo>| {
+			new_data_provider_from_transaction_infos::<TestBlock, _>(
+				&client,
+				&sp_core::H256::zero(),
+				100,
+				|_| Ok(infos),
+			)
+		};
+		// Nothing indexed: no proof.
+		assert!(provider(vec![]).unwrap().proof.is_none());
+		// The loaded data must match the size the runtime reported.
+		let wrong_size =
+			infos.iter().cloned().map(|i| IndexedTransactionInfo { size: i.size + 1, ..i });
+		assert!(provider(wrong_size.collect()).is_err());
+		// A transaction missing in the database is an error.
+		let missing = infos
+			.iter()
+			.cloned()
+			.map(|i| IndexedTransactionInfo { content_hash: [0xff; 32], ..i });
+		assert!(provider(missing.collect()).is_err());
+
+		// Too early: no proof and no runtime call.
+		let early = Client { parent_number: 50, ..client };
+		let provider = new_data_provider_from_transaction_infos::<TestBlock, _>(
+			&early,
+			&sp_core::H256::zero(),
+			100,
+			|_| panic!("too early to ask the runtime"),
+		)
+		.unwrap();
+		assert!(provider.proof.is_none());
 	}
 
 	/// Round-trip: build a proof off-chain, verify it against a runtime-side

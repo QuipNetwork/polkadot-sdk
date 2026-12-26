@@ -27,7 +27,7 @@ use ethereum_standards::{
 	IERC20::{IERC20Calls, IERC20Events},
 };
 use frame_support::traits::fungibles::metadata::Inspect as MetadataInspect;
-use pallet_assets::{weights::WeightInfo as _, Call, Config, TransferFlags};
+use pallet_assets::{weights::WeightInfo as _, AssetsCallback, Call, Config, TransferFlags};
 use pallet_revive::precompiles::{
 	alloy::{
 		self,
@@ -71,6 +71,8 @@ pub trait AssetIdExtractor {
 	type AssetId;
 	/// Extracts the asset id from the address.
 	fn asset_id_from_address(address: &[u8; 20]) -> Result<Self::AssetId, Error>;
+	/// The `u32` index `id` maps to, encoded into its precompile address; `None` if unmapped.
+	fn asset_index(id: &Self::AssetId) -> Option<u32>;
 }
 
 /// The configuration of a pallet-assets precompile.
@@ -91,6 +93,9 @@ impl AssetIdExtractor for InlineAssetIdExtractor {
 		let bytes: [u8; 4] = addr[0..4].try_into().expect("slice is 4 bytes; qed");
 		let index = u32::from_be_bytes(bytes);
 		Ok(index)
+	}
+	fn asset_index(id: &Self::AssetId) -> Option<u32> {
+		Some(*id)
 	}
 }
 
@@ -121,6 +126,9 @@ where
 		pallet::Pallet::<Runtime>::asset_id_of(index)
 			.ok_or(Error::Revert(Revert { reason: "Invalid foreign asset id".into() }))
 	}
+	fn asset_index(id: &Self::AssetId) -> Option<u32> {
+		pallet::Pallet::<Runtime>::asset_index_of(id)
+	}
 }
 
 /// A precompile configuration that uses a prefix [`AddressMatcher`].
@@ -140,6 +148,15 @@ where
 }
 
 /// An ERC20 precompile with EIP-2612 permit support.
+///
+/// # Wiring
+///
+/// This precompile does not emit the `Transfer` log for a balance-changing call.
+/// [`Erc20TransferLogsCallback`] produces it and must be wired as the instance's
+/// `pallet_assets::Config::CallbackHandle` for the token to be EIP-20 compliant, covering changes
+/// made through pallet-assets directly as well as through this precompile. A runtime that
+/// registers the precompile without it compiles and answers calls, but emits no `Transfer` log for
+/// any non-zero transfer. See [`Erc20TransferLogsCallback`] for the changes that have no mirror.
 pub struct ERC20<Runtime, PrecompileConfig, Instance = ()> {
 	_phantom: PhantomData<(Runtime, PrecompileConfig, Instance)>,
 }
@@ -173,24 +190,31 @@ where
 		let asset_id = PrecompileConfig::AssetIdExtractor::asset_id_from_address(address)?.into();
 		let contract_addr = H160::from(*address);
 
-		match input {
-			// State-changing calls - check read-only
+		let changes_state = matches!(
+			input,
 			IERC20Calls::transfer(_) |
-			IERC20Calls::approve(_) |
-			IERC20Calls::transferFrom(_) |
-			IERC20Calls::permit(_)
-				if env.is_read_only() =>
-			{
-				Err(Error::Error(pallet_revive::Error::<Self::T>::StateChangeDenied.into()))
-			},
+				IERC20Calls::approve(_) |
+				IERC20Calls::transferFrom(_) |
+				IERC20Calls::permit(_)
+		);
+		if changes_state {
+			frame_support::ensure!(
+				!env.is_read_only(),
+				pallet_revive::Error::<Self::T>::StateChangeDenied
+			);
+			env.ensure_not_stipend_limited()?;
+		}
 
+		match input {
 			// ERC20 functions
-			IERC20Calls::transfer(call) => Self::transfer(asset_id, call, env),
+			IERC20Calls::transfer(call) => Self::transfer(asset_id, contract_addr, call, env),
 			IERC20Calls::totalSupply(_) => Self::total_supply(asset_id, env),
 			IERC20Calls::balanceOf(call) => Self::balance_of(asset_id, call, env),
 			IERC20Calls::allowance(call) => Self::allowance(asset_id, call, env),
 			IERC20Calls::approve(call) => Self::approve(asset_id, call, env),
-			IERC20Calls::transferFrom(call) => Self::transfer_from(asset_id, call, env),
+			IERC20Calls::transferFrom(call) => {
+				Self::transfer_from(asset_id, contract_addr, call, env)
+			},
 
 			// ERC20Permit functions (EIP-2612)
 			IERC20Calls::permit(call) => Self::permit(asset_id, contract_addr, call, env),
@@ -206,6 +230,157 @@ where
 		}
 	}
 }
+
+/// `CallbackHandle` emitting an ERC-20 `Transfer` log for each pallet-assets balance change it is
+/// notified of, at the asset's [`ERC20`] precompile address.
+///
+/// A same-account hold is not a balance change here: `balanceOf` reports
+/// `fungibles::Inspect::total_balance`, so a hold or release moves balance between the free and
+/// held portions of one account without moving `balanceOf`, and needs no log. The hold paths that
+/// move value between accounts — `transfer_on_hold`, `transfer_and_hold`, `burn_held` — do move it,
+/// and reach pallet-assets through its `Unbalanced` impl, below the `Mutate` impl these hooks hang
+/// off. `pallet-assets-holder` reports them from `done_transfer_on_hold` and `done_burn_held`; a
+/// `Holder` that does not do the same moves `balanceOf` with no `Transfer` log.
+///
+/// Asset destruction has no mirror either: ERC-20 has no equivalent concept, and firing a burn log
+/// per holder would emit an unbounded number of events for one destruction. Consumers must treat
+/// the token as dead once the asset is destroyed and drop any log-derived balances, since for an
+/// inline id later reused by `force_create` the address would otherwise inherit them.
+pub struct Erc20TransferLogsCallback<Runtime, PrecompileConfig, Instance = ()> {
+	_phantom: PhantomData<(Runtime, PrecompileConfig, Instance)>,
+}
+
+impl<Runtime, PrecompileConfig, Instance>
+	AssetsCallback<
+		<Runtime as Config<Instance>>::AssetId,
+		<Runtime as frame_system::Config>::AccountId,
+		<Runtime as Config<Instance>>::Balance,
+	> for Erc20TransferLogsCallback<Runtime, PrecompileConfig, Instance>
+where
+	PrecompileConfig: AssetPrecompileConfig,
+	Runtime: Config<Instance> + pallet_revive::Config,
+	<Runtime as Config<Instance>>::AssetId:
+		Clone + Into<<PrecompileConfig::AssetIdExtractor as AssetIdExtractor>::AssetId>,
+	alloy::primitives::U256: TryFrom<<Runtime as Config<Instance>>::Balance>,
+	Instance: 'static,
+{
+	fn issued(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		owner: &<Runtime as frame_system::Config>::AccountId,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		Self::emit(id, alloy::primitives::Address::ZERO, Self::evm_address(owner), amount);
+	}
+
+	fn transferred(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		from: &<Runtime as frame_system::Config>::AccountId,
+		to: &<Runtime as frame_system::Config>::AccountId,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		Self::emit(id, Self::evm_address(from), Self::evm_address(to), amount);
+	}
+
+	fn burned(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		owner: &<Runtime as frame_system::Config>::AccountId,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		Self::emit(id, Self::evm_address(owner), alloy::primitives::Address::ZERO, amount);
+	}
+
+	fn deposited(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		who: &<Runtime as frame_system::Config>::AccountId,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		Self::emit(id, alloy::primitives::Address::ZERO, Self::evm_address(who), amount);
+	}
+
+	fn withdrawn(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		who: &<Runtime as frame_system::Config>::AccountId,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		Self::emit(id, Self::evm_address(who), alloy::primitives::Address::ZERO, amount);
+	}
+}
+
+impl<Runtime, PrecompileConfig, Instance>
+	Erc20TransferLogsCallback<Runtime, PrecompileConfig, Instance>
+where
+	PrecompileConfig: AssetPrecompileConfig,
+	Runtime: Config<Instance> + pallet_revive::Config,
+	<Runtime as Config<Instance>>::AssetId:
+		Clone + Into<<PrecompileConfig::AssetIdExtractor as AssetIdExtractor>::AssetId>,
+	alloy::primitives::U256: TryFrom<<Runtime as Config<Instance>>::Balance>,
+	Instance: 'static,
+{
+	/// The precompile/token address of `id`: the matcher's base address with the asset's index
+	/// inlined big-endian into the first four bytes (the inverse of `asset_id_from_address`).
+	fn token_address(id: &<Runtime as Config<Instance>>::AssetId) -> Option<H160> {
+		let index = PrecompileConfig::AssetIdExtractor::asset_index(&id.clone().into())?;
+		let mut address = PrecompileConfig::MATCHER.base_address();
+		address[..4].copy_from_slice(&index.to_be_bytes());
+		Some(H160(address))
+	}
+
+	fn evm_address(
+		account: &<Runtime as frame_system::Config>::AccountId,
+	) -> alloy::primitives::Address {
+		<Runtime as pallet_revive::Config>::AddressMapper::to_address(account).0.into()
+	}
+
+	fn emit(
+		id: &<Runtime as Config<Instance>>::AssetId,
+		from: alloy::primitives::Address,
+		to: alloy::primitives::Address,
+		amount: <Runtime as Config<Instance>>::Balance,
+	) {
+		let Ok(value) = alloy::primitives::U256::try_from(amount) else {
+			frame_support::defensive!(
+				"asset balance exceeds U256; Transfer log dropped (unreachable for balance types up to 256 bit)",
+				(id, from, to, amount)
+			);
+			return;
+		};
+		let Some(token) = Self::token_address(id) else {
+			log::error!(
+				target: frame_support::LOG_TARGET,
+				"asset has no precompile address mapping; Transfer log dropped (a foreign asset predating the index-map migration): {:?}",
+				(id, from, to, amount)
+			);
+			return;
+		};
+		emit_transfer_log::<Runtime>(token, from, to, value);
+	}
+}
+
+/// Emit the canonical ERC-20 `Transfer` log for `token`.
+///
+/// The single place the log bytes are built, so the mirror and the precompile's own EIP-20
+/// zero-value log cannot drift apart.
+fn emit_transfer_log<Runtime: pallet_revive::Config>(
+	token: H160,
+	from: alloy::primitives::Address,
+	to: alloy::primitives::Address,
+	value: alloy::primitives::U256,
+) {
+	let (topics, data) = IERC20Events::Transfer(IERC20::Transfer { from, to, value })
+		.into_log_data()
+		.split();
+	let topics = topics.into_iter().map(|t| H256(t.0)).collect::<Vec<_>>();
+	let topics = pallet_revive::ContractLogTopics::try_from(topics)
+		.expect("Transfer has 3 topics, within NUM_EVENT_TOPICS of 4; qed");
+	let data = pallet_revive::ContractLogData::try_from(data.to_vec())
+		.expect("Transfer data is a single 32 byte word, within EVENT_BYTES of 64 KiB; qed");
+	pallet_revive::Pallet::<Runtime>::emit_contract_log_outside_frame(token, topics, data);
+}
+
+/// Shape of the mirrored ERC-20 `Transfer` log: the event signature plus the two indexed
+/// addresses, and the value word.
+const TRANSFER_LOG_TOPICS: u32 = 3;
+const TRANSFER_LOG_DATA_LEN: u32 = 32;
 
 const ERR_INVALID_CALLER: &str = "Invalid caller";
 const ERR_BALANCE_CONVERSION_FAILED: &str = "Balance conversion failed";
@@ -250,45 +425,60 @@ where
 	fn deposit_event(env: &mut impl Ext<T = Runtime>, event: IERC20Events) -> Result<(), Error> {
 		let (topics, data) = event.into_log_data().split();
 		let topics = topics.into_iter().map(|v| H256(v.0)).collect::<Vec<_>>();
+		let topics = pallet_revive::ContractLogTopics::try_from(topics)
+			.expect("IERC20 events have 3 topics, within NUM_EVENT_TOPICS of 4; qed");
 		env.frame_meter_mut().charge_weight_token(RuntimeCosts::DepositEvent {
 			num_topic: topics.len() as u32,
 			len: data.len() as u32,
 		})?;
-		env.deposit_event(topics, data.to_vec());
+		env.deposit_event(topics, data.to_vec())?;
 		Ok(())
 	}
 
 	/// Execute the transfer call.
+	///
+	/// Only the zero-value `Transfer` is emitted here; every other one comes from the instance's
+	/// `CallbackHandle` (see [`ERC20`]).
 	fn transfer(
 		asset_id: <Runtime as Config<Instance>>::AssetId,
+		contract_addr: H160,
 		call: &IERC20::transferCall,
 		env: &mut impl Ext<T = Runtime>,
 	) -> Result<Vec<u8>, Error> {
+		// `transfer()` is benchmarked with the mirror-log callback wired, so the mirrored log's
+		// buffer insert is part of that charge. The `DepositEvent` charge covers the log's other
+		// destination: inside an ethereum transaction the mirror lands on this call's receipt,
+		// which no pallet benchmark executes.
 		env.charge(<Runtime as Config<Instance>>::WeightInfo::transfer())?;
+		env.frame_meter_mut().charge_weight_token(RuntimeCosts::DepositEvent {
+			num_topic: TRANSFER_LOG_TOPICS,
+			len: TRANSFER_LOG_DATA_LEN,
+		})?;
 
 		let from = Self::caller(env)?;
+		let from_account = <Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&from);
 		let dest = <Runtime as pallet_revive::Config>::AddressMapper::to_account_id(
 			&call.to.into_array().into(),
 		);
+		let amount = Self::to_balance(call.value)?;
 
 		let f = TransferFlags { keep_alive: false, best_effort: false, burn_dust: false };
 		pallet_assets::Pallet::<Runtime, Instance>::do_transfer(
 			asset_id,
-			&<Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&from),
+			&from_account,
 			&dest,
-			Self::to_balance(call.value)?,
+			amount,
 			None,
 			f,
 		)?;
 
-		Self::deposit_event(
-			env,
-			IERC20Events::Transfer(IERC20::Transfer {
-				from: from.0.into(),
-				to: call.to,
-				value: call.value,
-			}),
-		)?;
+		// A zero-value transfer is a no-op in `do_transfer` and fires no callback, but EIP-20
+		// requires it to still emit a `Transfer` log. Emitted here rather than through
+		// `CallbackHandle`, which is the whole callback tuple: reporting a balance change the
+		// pallet did not perform to every observer on the instance is not this precompile's to do.
+		if call.value.is_zero() {
+			emit_transfer_log::<Runtime>(contract_addr, from.0.into(), call.to, call.value);
+		}
 
 		Ok(IERC20::transferCall::abi_encode_returns(&true))
 	}
@@ -307,16 +497,23 @@ where
 	}
 
 	/// Execute the balance_of call.
+	///
+	/// Reports the free *and* held balance, so that moving funds between those two portions of the
+	/// same account — a `fungibles::MutateHold` hold or release, which emits no `Transfer` log —
+	/// does not move `balanceOf`.
 	fn balance_of(
 		asset_id: <Runtime as Config<Instance>>::AssetId,
 		call: &IERC20::balanceOfCall,
 		env: &mut impl Ext<T = Runtime>,
 	) -> Result<Vec<u8>, Error> {
+		use frame_support::traits::fungibles::Inspect;
+
 		env.charge(<Runtime as Config<Instance>>::WeightInfo::balance())?;
 		let account = call.account.into_array().into();
 		let account = <Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&account);
-		let value =
-			Self::to_u256(pallet_assets::Pallet::<Runtime, Instance>::balance(asset_id, account))?;
+		let value = Self::to_u256(pallet_assets::Pallet::<Runtime, Instance>::total_balance(
+			asset_id, &account,
+		))?;
 		Ok(IERC20::balanceOfCall::abi_encode_returns(&value))
 	}
 
@@ -432,12 +629,22 @@ where
 	}
 
 	/// Execute the transfer_from call.
+	///
+	/// Only the zero-value `Transfer` is emitted here; every other one comes from the instance's
+	/// `CallbackHandle` (see [`ERC20`]).
 	fn transfer_from(
 		asset_id: <Runtime as Config<Instance>>::AssetId,
+		contract_addr: H160,
 		call: &IERC20::transferFromCall,
 		env: &mut impl Ext<T = Runtime>,
 	) -> Result<Vec<u8>, Error> {
+		// `transfer_approved()` accounts for the mirror-log callback's buffer insert; the
+		// `DepositEvent` charge covers its receipt capture, as in `transfer`.
 		env.charge(<Runtime as Config<Instance>>::WeightInfo::transfer_approved())?;
+		env.frame_meter_mut().charge_weight_token(RuntimeCosts::DepositEvent {
+			num_topic: TRANSFER_LOG_TOPICS,
+			len: TRANSFER_LOG_DATA_LEN,
+		})?;
 		let spender = Self::caller(env)?;
 		let spender = <Runtime as pallet_revive::Config>::AddressMapper::to_account_id(&spender);
 
@@ -456,14 +663,12 @@ where
 			approval_amount,
 		)?;
 
-		Self::deposit_event(
-			env,
-			IERC20Events::Transfer(IERC20::Transfer {
-				from: call.from,
-				to: call.to,
-				value: call.value,
-			}),
-		)?;
+		// A zero-value transfer is a no-op in `do_transfer_approved` and fires no callback, but
+		// EIP-20 requires it to still emit a `Transfer` log; see `transfer` for why this is emitted
+		// directly rather than through `CallbackHandle`.
+		if call.value.is_zero() {
+			emit_transfer_log::<Runtime>(contract_addr, call.from, call.to, call.value);
+		}
 
 		Ok(IERC20::transferFromCall::abi_encode_returns(&true))
 	}

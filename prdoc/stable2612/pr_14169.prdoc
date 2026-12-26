@@ -1,0 +1,23 @@
+title: Make PVF logging optional
+doc:
+- audience: [Node Dev, Node Operator]
+  description: |-
+    Log messages emitted by PVFs are now dropped by default. The new `--enable-pvf-logging` flag
+    makes the execute workers forward them to their logs. This should only be used for debugging.
+crates:
+- name: polkadot-cli
+  bump: major
+- name: polkadot-service
+  bump: major
+- name: polkadot-node-core-candidate-validation
+  bump: major
+- name: polkadot-node-core-pvf
+  bump: major
+- name: polkadot-node-core-pvf-common
+  bump: major
+- name: polkadot-node-core-pvf-execute-worker
+  bump: major
+- name: polkadot-node-core-pvf-prepare-worker
+  bump: major
+- name: cumulus-relay-chain-inprocess-interface
+  bump: patch

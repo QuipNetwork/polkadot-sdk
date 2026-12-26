@@ -1,0 +1,14 @@
+title: 'fatxpool: stop tracking transactions rejected at submission in events metrics'
+doc:
+- audience: Node Dev
+  description: |-
+    The events metrics collector keeps an entry for every submitted transaction and removes it when
+    the transaction reaches a final status. A transaction rejected at submission never gets any
+    status event, so its entry was never removed. Such entries are now removed when the submission
+    is rejected.
+
+    A new gauge, `substrate_sub_txpool_events_tracked_txs`, shows the number of transactions the
+    collector is tracking.
+crates:
+- name: sc-transaction-pool
+  bump: patch

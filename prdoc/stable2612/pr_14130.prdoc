@@ -1,0 +1,24 @@
+title: Update to `trie-db` 0.34.0
+doc:
+- audience:
+  - Node Dev
+  - Runtime Dev
+  description: |-
+    Updates `trie-db` to 0.34.0. `trie_db::TrieCache` has a new method, `get_or_insert_value`, to
+    cache values separately from nodes, and `NodeOwned::Value` has been removed. Custom
+    `TrieCache` implementations need to implement the new method.
+
+    The trie cache in `sp-trie` stores values in its node cache under their own key, so a value and
+    a node with the same hash are cached as separate entries. `SharedTrieCache::peek_node` has been
+    removed.
+crates:
+- name: sp-trie
+  bump: major
+- name: sp-state-machine
+  bump: major
+- name: cumulus-pallet-parachain-system
+  bump: major
+- name: bp-runtime
+  bump: patch
+- name: substrate-state-trie-migration-rpc
+  bump: patch

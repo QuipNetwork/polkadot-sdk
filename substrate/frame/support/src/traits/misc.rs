@@ -1088,7 +1088,7 @@ impl<T: Encode> Encode for WrapperOpaque<T> {
 
 impl<T: Decode> Decode for WrapperOpaque<T> {
 	fn decode<I: Input>(input: &mut I) -> Result<Self, codec::Error> {
-		Ok(Self(T::decode_all_with_depth_limit(
+		Ok(Self(crate::decode_depth::decode_all_with_depth_limit(
 			crate::MAX_EXTRINSIC_DEPTH,
 			&mut &<Vec<u8>>::decode(input)?[..],
 		)?))
@@ -1304,18 +1304,6 @@ pub trait AccountTouch<AssetId, AccountId> {
 	fn touch(asset: AssetId, who: &AccountId, depositor: &AccountId) -> DispatchResult;
 }
 
-/// Trait for reporting additional validator reward points
-pub trait RewardsReporter<ValidatorId> {
-	/// The input is an iterator of tuples of validator account IDs and the amount of points they
-	/// should be rewarded.
-	fn reward_by_ids(validators_points: impl IntoIterator<Item = (ValidatorId, u32)>);
-}
-
-impl RewardsReporter<sp_runtime::AccountId32> for () {
-	fn reward_by_ids(_validators_points: impl IntoIterator<Item = (sp_runtime::AccountId32, u32)>) {
-		// do nothing
-	}
-}
 #[cfg(test)]
 mod test {
 	use super::*;

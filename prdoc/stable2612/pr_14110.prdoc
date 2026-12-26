@@ -1,0 +1,59 @@
+title: Bump jsonrpsee to 0.26.2
+doc:
+- audience: Node Dev
+  description: |-
+    Bumps `jsonrpsee` from 0.24.11 to 0.26.2. `RpcHandlers::rpc_query` now returns raw JSON values instead of
+    `String`, the RPC message buffer capacity is a `NonZeroU32`, and `MiddlewareLayer::new` takes
+    the maximum batch response size. Notifications over HTTP are answered with the body `null`
+    instead of an empty body.
+crates:
+- name: sc-rpc-server
+  bump: major
+- name: sc-service
+  bump: major
+- name: sc-cli
+  bump: major
+- name: cumulus-client-cli
+  bump: major
+- name: sc-rpc
+  bump: major
+- name: sc-rpc-api
+  bump: major
+- name: sc-rpc-spec-v2
+  bump: major
+- name: sc-consensus-babe-rpc
+  bump: major
+- name: sc-consensus-beefy-rpc
+  bump: major
+- name: sc-consensus-grandpa-rpc
+  bump: major
+- name: sc-consensus-manual-seal
+  bump: major
+- name: sc-sync-state-rpc
+  bump: major
+- name: sc-hop
+  bump: major
+- name: mmr-rpc
+  bump: major
+- name: pallet-transaction-payment-rpc
+  bump: major
+- name: pallet-revive-eth-rpc
+  bump: major
+- name: substrate-frame-rpc-system
+  bump: major
+- name: substrate-frame-rpc-support
+  bump: major
+- name: substrate-state-trie-migration-rpc
+  bump: major
+- name: substrate-rpc-client
+  bump: major
+- name: polkadot-rpc
+  bump: major
+- name: cumulus-relay-chain-interface
+  bump: major
+- name: frame-remote-externalities
+  bump: patch
+- name: polkadot-omni-node-lib
+  bump: patch
+- name: cumulus-relay-chain-rpc-interface
+  bump: patch

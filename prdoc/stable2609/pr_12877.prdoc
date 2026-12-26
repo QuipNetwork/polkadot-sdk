@@ -17,7 +17,6 @@ crates:
   bump: minor
 - name: pallet-election-provider-multi-block
   bump: major
-  validate: false
 - name: frame-support
   bump: minor
 - name: pallet-transaction-payment

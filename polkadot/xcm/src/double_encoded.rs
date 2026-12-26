@@ -14,29 +14,10 @@
 // You should have received a copy of the GNU General Public License
 // along with Polkadot.  If not, see <http://www.gnu.org/licenses/>.
 
-use crate::{DECODE_ALL_ERR_MSG, MAX_XCM_DECODE_DEPTH, RECURSION_LIMIT};
+use crate::{DECODE_ALL_ERR_MSG, MAX_XCM_DECODE_DEPTH};
 use alloc::vec::Vec;
-use codec::{Decode, DecodeLimit, DecodeWithMemTracking, Encode};
-use sp_runtime::Saturating;
-
-pub(crate) const DECODE_MAX_DEPTH_MSG: &str =
-	"Depth limit exceeded while decoding DoubleEncoded object";
-pub(crate) const DECODE_RECURSION_LIMIT_MSG: &str =
-	"Recursion limit exceeded while decoding DoubleEncoded object";
-
-environmental::environmental!(nesting_count: u32);
-
-fn descend_ref_and_check_depth(
-	depth: &mut u32,
-	depth_limit: u32,
-	err_msg: &'static str,
-) -> Result<(), codec::Error> {
-	depth.saturating_inc();
-	if *depth > depth_limit {
-		return Err(err_msg.into());
-	}
-	Ok(())
-}
+use codec::{Decode, DecodeWithMemTracking, Encode};
+use frame_support::decode_depth::decode_all_with_depth_limit;
 
 /// `Input` implementation used for recursively decoding nested `DoubleEncoded` structures.
 ///
@@ -51,18 +32,12 @@ fn descend_ref_and_check_depth(
 /// }
 /// ```
 ///
-/// Has the following behaviors:
-/// - propagates the memory allocation notifications to the downstream input. This way the
-///   downstream input will have a full picture of the entire heap memory used by the top-level
-///   decoded object, including the double encoded structures nested within it
-/// - doesn't propagate the depth related notifications to the downstream input: acts as if the
-///   double encoded structure doesn't add depth to the top-level decoded object
-/// - keeps track of and limits the decoding depth of the `DoubleEncoded` structure currently
-///   decoded.
+/// Propagates the memory allocation and depth notifications to the downstream input. This way the
+/// downstream input will have a full picture of the entire heap memory and depth used by the
+/// top-level decoded object, including the double encoded structures nested within it.
 struct NestedInput<'a> {
 	downstream_input: &'a mut dyn codec::Input,
 	encoded: &'a [u8],
-	depth: u32,
 }
 
 impl<'a> codec::Input for NestedInput<'a> {
@@ -79,11 +54,11 @@ impl<'a> codec::Input for NestedInput<'a> {
 	}
 
 	fn descend_ref(&mut self) -> Result<(), codec::Error> {
-		descend_ref_and_check_depth(&mut self.depth, MAX_XCM_DECODE_DEPTH, DECODE_MAX_DEPTH_MSG)
+		self.downstream_input.descend_ref()
 	}
 
 	fn ascend_ref(&mut self) {
-		self.depth.saturating_dec();
+		self.downstream_input.ascend_ref()
 	}
 
 	fn on_before_alloc_mem(&mut self, size: usize) -> Result<(), codec::Error> {
@@ -113,43 +88,23 @@ where
 		let mut obj = Self { encoded: Vec::<u8>::decode(input)?, decoded: None };
 
 		// If it's a local call, we also decode the inner double encoded object,
-		// in order to make sure that its heap memory is accounted for.
-		nesting_count::using_once(&mut 0, || {
-			nesting_count::with(|count| {
-				descend_ref_and_check_depth(
-					count,
-					RECURSION_LIMIT as u32,
-					DECODE_RECURSION_LIMIT_MSG,
-				)
-			})
-			.unwrap_or(Err("Could not access nesting_count env variable".into()))?;
+		// in order to make sure that its heap memory and depth are accounted for.
+		let mut nested_input = NestedInput { downstream_input: input, encoded: &obj.encoded[..] };
+		let decoded = T::decode(&mut nested_input)?;
+		// If we didn't manage to consume any byte, this is a remote call, and it can't
+		// be decoded locally.
+		if nested_input.encoded.len() == obj.encoded.len() {
+			return Ok(obj);
+		}
 
-			let mut nested_input =
-				NestedInput { downstream_input: input, encoded: &obj.encoded[..], depth: 0 };
-			let decoded = T::decode(&mut nested_input)?;
-			// If we didn't manage to consume any byte, this is a remote call, and it can't
-			// be decoded locally.
-			if nested_input.encoded.len() == obj.encoded.len() {
-				let _ = nesting_count::with(|count| {
-					count.saturating_dec();
-				});
+		// We need to also make sure that we consumed all the input data, but we can't use
+		// `decode_all()`, because it only accepts a byte slice as input.
+		if !nested_input.encoded.is_empty() {
+			return Err(DECODE_ALL_ERR_MSG.into());
+		}
+		obj.decoded = Some(decoded);
 
-				return Ok(obj);
-			}
-			obj.decoded = Some(decoded);
-
-			// We need to also make sure that we consumed all the input data, but we can't use
-			// `decode_all()`, because it only accepts a byte slice as input.
-			if !nested_input.encoded.is_empty() {
-				return Err(DECODE_ALL_ERR_MSG.into());
-			}
-
-			let _ = nesting_count::with(|count| {
-				count.saturating_dec();
-			});
-
-			Ok(obj)
-		})
+		Ok(obj)
 	}
 }
 
@@ -196,7 +151,7 @@ impl<T: Decode> DoubleEncoded<T> {
 	pub fn ensure_decoded(&mut self) -> Result<&T, ()> {
 		if self.decoded.is_none() {
 			self.decoded =
-				T::decode_all_with_depth_limit(MAX_XCM_DECODE_DEPTH, &mut &self.encoded[..]).ok();
+				decode_all_with_depth_limit(MAX_XCM_DECODE_DEPTH, &mut &self.encoded[..]).ok();
 		}
 		self.decoded.as_ref().ok_or(())
 	}

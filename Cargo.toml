@@ -78,6 +78,7 @@ members = [
 	"cumulus/client/relay-chain-streams",
 	"cumulus/client/resubmission-store",
 	"cumulus/client/service",
+	"cumulus/jam/aura-authorizer-utils",
 	"cumulus/pallets/ah-ops",
 	"cumulus/pallets/aura-ext",
 	"cumulus/pallets/collator-selection",
@@ -85,6 +86,8 @@ members = [
 	"cumulus/pallets/parachain-system/proc-macro",
 	"cumulus/pallets/session-benchmarking",
 	"cumulus/pallets/solo-to-para",
+	"cumulus/pallets/validator-collators",
+	"cumulus/pallets/validator-set-announcer",
 	"cumulus/pallets/weight-reclaim",
 	"cumulus/pallets/xcm",
 	"cumulus/pallets/xcmp-queue",
@@ -94,6 +97,7 @@ members = [
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/assets/asset-hub-westend",
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/bridges/bridge-hub-rococo",
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/bridges/bridge-hub-westend",
+	"cumulus/parachains/integration-tests/emulated/chains/parachains/bulletin/bulletin-westend",
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/collectives/collectives-westend",
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/coretime/coretime-westend",
 	"cumulus/parachains/integration-tests/emulated/chains/parachains/people/people-westend",
@@ -106,6 +110,7 @@ members = [
 	"cumulus/parachains/integration-tests/emulated/tests/assets/asset-hub-westend",
 	"cumulus/parachains/integration-tests/emulated/tests/bridges/bridge-hub-rococo",
 	"cumulus/parachains/integration-tests/emulated/tests/bridges/bridge-hub-westend",
+	"cumulus/parachains/integration-tests/emulated/tests/bulletin/bulletin-westend",
 	"cumulus/parachains/integration-tests/emulated/tests/collectives/collectives-westend",
 	"cumulus/parachains/integration-tests/emulated/tests/coretime/coretime-westend",
 	"cumulus/parachains/integration-tests/emulated/tests/governance/westend",
@@ -125,6 +130,7 @@ members = [
 	"cumulus/parachains/runtimes/bridge-hubs/bridge-hub-westend/bridge-primitives",
 	"cumulus/parachains/runtimes/bridge-hubs/common",
 	"cumulus/parachains/runtimes/bridge-hubs/test-utils",
+	"cumulus/parachains/runtimes/bulletin/bulletin-westend",
 	"cumulus/parachains/runtimes/collectives/collectives-westend",
 	"cumulus/parachains/runtimes/constants",
 	"cumulus/parachains/runtimes/coretime/coretime-westend",
@@ -142,6 +148,10 @@ members = [
 	"cumulus/primitives/core",
 	"cumulus/primitives/parachain-inherent",
 	"cumulus/primitives/proof-size-hostfunction",
+	"cumulus/primitives/proof-size-hostfunction/fuzz",
+	"cumulus/primitives/spec-messaging",
+	"cumulus/primitives/spec-messaging/fuzzer",
+	"cumulus/primitives/spec-messaging/protocol",
 	"cumulus/primitives/storage-weight-reclaim",
 	"cumulus/primitives/timestamp",
 	"cumulus/primitives/utility",
@@ -350,20 +360,20 @@ members = [
 	"substrate/frame/benchmarking/pov",
 	"substrate/frame/bounties",
 	"substrate/frame/broker",
+	"substrate/frame/bulletin/common",
+	"substrate/frame/bulletin/data-renewal",
+	"substrate/frame/bulletin/hop-promotion",
+	"substrate/frame/bulletin/transaction-storage",
+	"substrate/frame/bulletin/transaction-storage/primitives",
+	"substrate/frame/bulletin/transaction-storage/runtime-api",
 	"substrate/frame/child-bounties",
 	"substrate/frame/collective",
-	"substrate/frame/contracts",
-	"substrate/frame/contracts/fixtures",
-	"substrate/frame/contracts/mock-network",
-	"substrate/frame/contracts/proc-macro",
-	"substrate/frame/contracts/uapi",
 	"substrate/frame/conviction-voting",
 	"substrate/frame/core-fellowship",
 	"substrate/frame/dap",
 	"substrate/frame/delegated-staking",
 	"substrate/frame/democracy",
 	"substrate/frame/derivatives",
-	"substrate/frame/dummy-dim",
 	"substrate/frame/election-provider-multi-block",
 	"substrate/frame/election-provider-multi-phase",
 	"substrate/frame/election-provider-multi-phase/test-staking-e2e",
@@ -389,8 +399,6 @@ members = [
 	"substrate/frame/fast-unstake",
 	"substrate/frame/glutton",
 	"substrate/frame/grandpa",
-	"substrate/frame/honzon/oracle",
-	"substrate/frame/honzon/oracle/runtime-api",
 	"substrate/frame/hrmp/para",
 	"substrate/frame/hrmp/primitives",
 	"substrate/frame/hrmp/relay",
@@ -421,11 +429,9 @@ members = [
 	"substrate/frame/offences",
 	"substrate/frame/offences/benchmarking",
 	"substrate/frame/on-demand",
-	"substrate/frame/origin-restriction",
 	"substrate/frame/paged-list",
 	"substrate/frame/paged-list/fuzzer",
 	"substrate/frame/parameters",
-	"substrate/frame/people",
 	"substrate/frame/preimage",
 	"substrate/frame/primitives/coretime",
 	"substrate/frame/proxy",
@@ -461,6 +467,7 @@ members = [
 	"substrate/frame/staking-async",
 	"substrate/frame/staking-async/ah-client",
 	"substrate/frame/staking-async/integration-tests",
+	"substrate/frame/staking-async/points-converter",
 	"substrate/frame/staking-async/rc-client",
 	"substrate/frame/staking-async/runtime-api",
 	"substrate/frame/staking-async/runtimes/parachain",
@@ -503,6 +510,7 @@ members = [
 	"substrate/frame/vesting",
 	"substrate/frame/vesting/precompiles",
 	"substrate/frame/whitelist",
+	"substrate/primitives/additional-data",
 	"substrate/primitives/api",
 	"substrate/primitives/api/proc-macro",
 	"substrate/primitives/api/test",
@@ -570,7 +578,6 @@ members = [
 	"substrate/primitives/virtualization/test-fixture",
 	"substrate/primitives/wasm-interface",
 	"substrate/primitives/weights",
-	"substrate/scripts/ci/node-template-release",
 	"substrate/test-utils",
 	"substrate/test-utils/cli",
 	"substrate/test-utils/client",
@@ -626,6 +633,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 	'cfg(ignore_flaky_test)',
 	'cfg(revive_debug)',
 	'cfg(substrate_runtime)',
+	'cfg(without_inherent_upgrade_pallet)',
 ] }
 
 [workspace.lints.clippy]
@@ -660,17 +668,17 @@ Inflector = { version = "0.11.4" }
 aes-gcm = { version = "0.10" }
 ahash = { version = "0.8.2" }
 alloy-consensus = { version = "1.0.41", default-features = false }
-alloy-core = { version = "1.2.1", default-features = false }
+alloy-core = { version = "1.7.3", default-features = false }
 alloy-network = { version = "1.8.3", default-features = false }
-alloy-primitives = { version = "1.2.1", default-features = false }
+alloy-primitives = { version = "1.7.3", default-features = false }
 alloy-provider = { version = "1.8.3", default-features = false }
 alloy-rlp = { version = "0.3", default-features = false }
 alloy-rpc-types = { version = "1.8.3", default-features = false }
 alloy-rpc-types-trace = { version = "1.8.3", default-features = false }
 alloy-signer = { version = "1.8.3", default-features = false }
 alloy-signer-local = { version = "1.8.3", default-features = false }
-alloy-sol-types = { version = "1.5.7", default-features = false }
-alloy-trie = { version = "0.9.1", default-features = false }
+alloy-sol-types = { version = "1.7.3", default-features = false }
+alloy-trie = { version = "0.9.9", default-features = false }
 always-assert = { version = "0.1" }
 anyhow = { version = "1.0.81", default-features = false }
 approx = { version = "0.5.1" }
@@ -694,7 +702,7 @@ ark-scale = { version = "0.0.14", default-features = false }
 ark-std = { version = "0.6.0", default-features = false }
 ark-vesta = { version = "0.6.0", default-features = false }
 ark-vesta-ext = { version = "0.6.0", default-features = false }
-ark-vrf = { version = "0.5.3", default-features = false }
+ark-vrf = { version = "0.6.1", default-features = false }
 array-bytes = { version = "6.2.2", default-features = false }
 arrayvec = { version = "0.7.4" }
 assert_cmd = { version = "2.0.14" }
@@ -719,7 +727,7 @@ bitvec = { version = "1.0.1", default-features = false }
 blake2 = { version = "0.10.4", default-features = false }
 blake2b_simd = { version = "1.0.2", default-features = false }
 bn = { package = "substrate-bn", version = "0.6", default-features = false }
-bounded-collections = { version = "0.3.2", default-features = false }
+bounded-collections = { version = "0.3.3", default-features = false }
 bounded-vec = { version = "0.7" }
 bp-asset-hub-rococo = { path = "cumulus/parachains/runtimes/assets/asset-hub-rococo/bridge-primitives", default-features = false }
 bp-asset-hub-westend = { path = "cumulus/parachains/runtimes/assets/asset-hub-westend/bridge-primitives", default-features = false }
@@ -747,21 +755,24 @@ bridge-hub-westend-runtime = { path = "cumulus/parachains/runtimes/bridge-hubs/b
 bridge-runtime-common = { path = "bridges/bin/runtime-common", default-features = false }
 bs58 = { version = "0.5.1", default-features = false }
 build-helper = { version = "0.1.1" }
+bulletin-pallets-common = { path = "substrate/frame/bulletin/common", default-features = false }
+bulletin-transaction-storage-primitives = { path = "substrate/frame/bulletin/transaction-storage/primitives", default-features = false }
+bulletin-westend-emulated-chain = { path = "cumulus/parachains/integration-tests/emulated/chains/parachains/bulletin/bulletin-westend" }
+bulletin-westend-runtime = { path = "cumulus/parachains/runtimes/bulletin/bulletin-westend" }
 byte-slice-cast = { version = "1.2.1", default-features = false }
 byteorder = { version = "1.3.2", default-features = false }
 bytes = { version = "1.4.0", default-features = false }
 cargo_metadata = { version = "0.15.4" }
-cfg-expr = { version = "0.15.5" }
 cfg-if = { version = "1.0" }
 chain-spec-builder = { path = "substrate/bin/utils/chain-spec-builder", default-features = false, package = "staging-chain-spec-builder" }
 chain-spec-guide-runtime = { path = "docs/sdk/src/reference_docs/chain_spec_runtime" }
 chrono = { version = "0.4.31" }
-cid = { version = "0.11.1" }
+cid = { version = "0.11.1", default-features = false }
 clap = { version = "4.5.13" }
 clap_complete = { version = "4.5.13" }
 cmd_lib = { version = "1.9.5" }
 coarsetime = { version = "0.1.22" }
-codec = { version = "3.7.5", default-features = false, package = "parity-scale-codec" }
+codec = { version = "3.8.0", default-features = false, package = "parity-scale-codec" }
 collectives-westend-emulated-chain = { path = "cumulus/parachains/integration-tests/emulated/chains/parachains/collectives/collectives-westend" }
 collectives-westend-runtime = { path = "cumulus/parachains/runtimes/collectives/collectives-westend" }
 color-eyre = { version = "0.6.3", default-features = false }
@@ -774,7 +785,8 @@ const-hex = { version = "1.10.0", default-features = false }
 coretime-westend-emulated-chain = { path = "cumulus/parachains/integration-tests/emulated/chains/parachains/coretime/coretime-westend" }
 coretime-westend-runtime = { path = "cumulus/parachains/runtimes/coretime/coretime-westend" }
 cpu-time = { version = "1.0.0" }
-criterion = { version = "0.5.1", default-features = false }
+criterion = { version = "0.8", default-features = false }
+cumulus-aura-authorizer-utils = { path = "cumulus/jam/aura-authorizer-utils", default-features = false }
 cumulus-client-bootnodes = { path = "cumulus/client/bootnodes", default-features = false }
 cumulus-client-cli = { path = "cumulus/client/cli", default-features = false }
 cumulus-client-collator = { path = "cumulus/client/collator", default-features = false }
@@ -799,6 +811,8 @@ cumulus-primitives-aura = { path = "cumulus/primitives/aura", default-features =
 cumulus-primitives-core = { path = "cumulus/primitives/core", default-features = false }
 cumulus-primitives-parachain-inherent = { path = "cumulus/primitives/parachain-inherent", default-features = false }
 cumulus-primitives-proof-size-hostfunction = { path = "cumulus/primitives/proof-size-hostfunction", default-features = false }
+cumulus-primitives-spec-messaging = { path = "cumulus/primitives/spec-messaging", default-features = false }
+cumulus-primitives-spec-messaging-protocol = { path = "cumulus/primitives/spec-messaging/protocol", default-features = false }
 cumulus-primitives-storage-weight-reclaim = { path = "cumulus/primitives/storage-weight-reclaim", default-features = false }
 cumulus-primitives-utility = { path = "cumulus/primitives/utility", default-features = false }
 cumulus-relay-chain-inprocess-interface = { path = "cumulus/client/relay-chain-inprocess-interface", default-features = false }
@@ -844,7 +858,6 @@ finality-grandpa = { version = "0.16.3", default-features = false }
 finality-relay = { path = "bridges/relays/finality" }
 first-pallet = { package = "polkadot-sdk-docs-first-pallet", path = "docs/sdk/packages/guides/first-pallet", default-features = false }
 first-runtime = { package = "polkadot-sdk-docs-first-runtime", path = "docs/sdk/packages/guides/first-runtime", default-features = false }
-flate2 = { version = "1.0" }
 fnv = { version = "1.0.6" }
 foldhash = { version = "0.1.5", default-features = false }
 fork-tree = { path = "substrate/utils/fork-tree", default-features = false }
@@ -871,26 +884,26 @@ frame-system-rpc-runtime-api = { path = "substrate/frame/system/rpc/runtime-api"
 frame-try-runtime = { path = "substrate/frame/try-runtime", default-features = false }
 fs4 = { version = "0.7.0" }
 fs_extra = { version = "1.3.0" }
-futures = { version = "0.3.31" }
+futures = { version = "0.3.34" }
 futures-timer = { version = "3.0.2" }
-futures-util = { version = "0.3.30", default-features = false }
+futures-util = { version = "0.3.34", default-features = false }
 generate-bags = { path = "substrate/utils/frame/generate-bags", default-features = false }
 gethostname = { version = "0.2.3" }
 git2 = { version = "0.20.0", default-features = false }
-glob = { version = "0.3" }
 glutton-westend-runtime = { path = "cumulus/parachains/runtimes/glutton/glutton-westend" }
 governor = { version = "0.6.0" }
 gum = { path = "polkadot/node/gum", default-features = false, package = "tracing-gum" }
 gum-proc-macro = { path = "polkadot/node/gum/proc-macro", default-features = false, package = "tracing-gum-proc-macro" }
 handlebars = { version = "5.1.0" }
-hash-db = { version = "0.16.0", default-features = false }
+hash-db = { version = "0.17.0", default-features = false }
 hash256-std-hasher = { version = "0.15.2", default-features = false }
-hashbrown = "0.15.3"
+hashbrown = "0.17.1"
 hex = { version = "0.4.3", default-features = false }
 hex-literal = { version = "0.4.1", default-features = false }
 hkdf = { version = "0.12.0" }
 hmac = { version = "0.12.1" }
 honggfuzz = { version = "0.5.55" }
+hrmp-primitives = { path = "substrate/frame/hrmp/primitives", default-features = false }
 http = { version = "1.1" }
 http-body-util = { version = "0.1.2", default-features = false }
 humantime-serde = { version = "1.1" }
@@ -906,16 +919,18 @@ hyper-rustls = { version = "0.27.3", default-features = false, features = [
 hyper-util = { version = "0.1.5", default-features = false }
 impl-serde = { version = "0.5.0", default-features = false }
 impl-trait-for-tuples = { version = "0.2.2" }
-indexmap = { version = "2.7.1" }
+indexmap = { version = "2.7.1", default-features = false }
 indicatif = { version = "0.17.7" }
 integer-sqrt = { version = "0.1.2" }
 ip_network = { version = "0.4.1" }
 is-terminal = { version = "0.4.9" }
 is_executable = { version = "1.0.1" }
 itertools = { version = "0.11" }
+jam-codec = { version = "0.1.1", default-features = false }
+jam-types = { version = "=0.1.29", default-features = false }
 jobserver = { version = "0.1.26" }
-jsonrpsee = { version = "0.24.11" }
-jsonrpsee-core = { version = "0.24.11" }
+jsonrpsee = { version = "0.26.2" }
+jsonrpsee-core = { version = "0.26.2" }
 k256 = { version = "0.13.4", default-features = false }
 kitchensink-runtime = { path = "substrate/bin/node/runtime" }
 kvdb = { version = "0.13.0" }
@@ -934,12 +949,12 @@ linked-hash-map = { version = "0.5.4" }
 linked_hash_set = { version = "0.1.4" }
 linregress = { version = "0.5.1" }
 lite-json = { version = "0.2.0", default-features = false }
-litep2p = { version = "0.15.3", features = ["rsa", "webrtc", "websocket"] }
+litep2p = { version = "0.18.0", features = ["rsa", "webrtc", "websocket"] }
 log = { version = "0.4.22", default-features = false }
 macro_magic = { version = "0.5.1" }
 maplit = { version = "1.0.2" }
 memmap2 = { version = "0.9.3" }
-memory-db = { version = "0.34.0", default-features = false }
+memory-db = { version = "0.35.0", default-features = false }
 merkleized-metadata = { version = "0.5.0" }
 merlin = { version = "3.0", default-features = false }
 messages-relay = { path = "bridges/relays/messages" }
@@ -948,7 +963,7 @@ milagro-bls = { version = "1.5.4", default-features = false, package = "snowbrid
 minimal-template-runtime = { path = "templates/minimal/runtime" }
 mixnet = { version = "0.7.0" }
 mmr-gadget = { path = "substrate/client/merkle-mountain-range", default-features = false }
-mmr-lib = { version = "0.8.2", package = "polkadot-ckb-merkle-mountain-range", default-features = false }
+mmr-lib = { version = "0.8.4", package = "polkadot-ckb-merkle-mountain-range", default-features = false }
 mmr-rpc = { path = "substrate/client/merkle-mountain-range/rpc", default-features = false }
 mockall = { version = "0.13.1" }
 multiaddr = { version = "0.18.1" }
@@ -962,7 +977,7 @@ node-inspect = { path = "substrate/bin/node/inspect", default-features = false, 
 node-primitives = { path = "substrate/bin/node/primitives", default-features = false }
 node-rpc = { path = "substrate/bin/node/rpc" }
 node-testing = { path = "substrate/bin/node/testing" }
-nohash-hasher = { version = "0.2.0" }
+nohash-hasher = { version = "0.2.0", default-features = false }
 novelpoly = { version = "2.0.0", package = "reed-solomon-novelpoly" }
 num-bigint = { version = "0.4.6", default-features = false }
 num-format = { version = "0.4.3" }
@@ -970,7 +985,7 @@ num-integer = { version = "0.1.46", default-features = false }
 num-rational = { version = "0.4.1" }
 num-traits = { version = "0.2.17", default-features = false }
 num_cpus = { version = "1.13.1" }
-once_cell = { version = "1.21.3" }
+once_cell = { version = "1.21.3", default-features = false }
 orchestra = { version = "0.4.0", default-features = false }
 p256 = { version = "0.13.2", default-features = false }
 pallet-accumulate-and-forward = { path = "substrate/frame/accumulate-and-forward", default-features = false }
@@ -1002,14 +1017,14 @@ pallet-bridge-messages = { path = "bridges/modules/messages", default-features =
 pallet-bridge-parachains = { path = "bridges/modules/parachains", default-features = false }
 pallet-bridge-relayers = { path = "bridges/modules/relayers", default-features = false }
 pallet-broker = { path = "substrate/frame/broker", default-features = false }
+pallet-bulletin-data-renewal = { path = "substrate/frame/bulletin/data-renewal", default-features = false }
+pallet-bulletin-hop-promotion = { path = "substrate/frame/bulletin/hop-promotion", default-features = false }
+pallet-bulletin-transaction-storage = { path = "substrate/frame/bulletin/transaction-storage", default-features = false }
+pallet-bulletin-transaction-storage-runtime-api = { path = "substrate/frame/bulletin/transaction-storage/runtime-api", default-features = false }
 pallet-child-bounties = { path = "substrate/frame/child-bounties", default-features = false }
 pallet-collator-selection = { path = "cumulus/pallets/collator-selection", default-features = false }
 pallet-collective = { path = "substrate/frame/collective", default-features = false }
 pallet-collective-content = { path = "cumulus/parachains/pallets/collective-content", default-features = false }
-pallet-contracts = { path = "substrate/frame/contracts", default-features = false }
-pallet-contracts-fixtures = { path = "substrate/frame/contracts/fixtures", default-features = false }
-pallet-contracts-proc-macro = { path = "substrate/frame/contracts/proc-macro", default-features = false }
-pallet-contracts-uapi = { path = "substrate/frame/contracts/uapi", default-features = false }
 pallet-conviction-voting = { path = "substrate/frame/conviction-voting", default-features = false }
 pallet-core-fellowship = { path = "substrate/frame/core-fellowship", default-features = false }
 pallet-dap = { path = "substrate/frame/dap", default-features = false }
@@ -1035,6 +1050,8 @@ pallet-examples = { path = "substrate/frame/examples" }
 pallet-fast-unstake = { path = "substrate/frame/fast-unstake", default-features = false }
 pallet-glutton = { path = "substrate/frame/glutton", default-features = false }
 pallet-grandpa = { path = "substrate/frame/grandpa", default-features = false }
+pallet-hrmp-para = { path = "substrate/frame/hrmp/para", default-features = false }
+pallet-hrmp-relay = { path = "substrate/frame/hrmp/relay", default-features = false }
 pallet-identity = { path = "substrate/frame/identity", default-features = false }
 pallet-im-online = { path = "substrate/frame/im-online", default-features = false }
 pallet-indices = { path = "substrate/frame/indices", default-features = false }
@@ -1059,7 +1076,6 @@ pallet-on-demand-para = { path = "substrate/frame/on-demand", default-features =
 pallet-paged-list = { path = "substrate/frame/paged-list", default-features = false }
 pallet-parachain-template = { path = "templates/parachain/pallets/template", default-features = false }
 pallet-parameters = { path = "substrate/frame/parameters", default-features = false }
-pallet-people = { path = "substrate/frame/people", default-features = false }
 pallet-pgas-allowance = { path = "substrate/frame/transaction-payment/pgas-allowance", default-features = false }
 pallet-preimage = { path = "substrate/frame/preimage", default-features = false }
 pallet-proxy = { path = "substrate/frame/proxy", default-features = false }
@@ -1086,6 +1102,7 @@ pallet-society = { path = "substrate/frame/society", default-features = false }
 pallet-staking = { path = "substrate/frame/staking", default-features = false }
 pallet-staking-async = { path = "substrate/frame/staking-async", default-features = false }
 pallet-staking-async-ah-client = { path = "substrate/frame/staking-async/ah-client", default-features = false }
+pallet-staking-async-points-converter = { path = "substrate/frame/staking-async/points-converter", default-features = false }
 pallet-staking-async-preset-store = { path = "substrate/frame/staking-async/runtimes/preset-store", default-features = false }
 pallet-staking-async-rc-client = { path = "substrate/frame/staking-async/rc-client", default-features = false }
 pallet-staking-async-rc-runtime-constants = { path = "substrate/frame/staking-async/runtimes/rc/constants", default-features = false }
@@ -1105,6 +1122,8 @@ pallet-transaction-storage = { path = "substrate/frame/transaction-storage", def
 pallet-treasury = { path = "substrate/frame/treasury", default-features = false }
 pallet-uniques = { path = "substrate/frame/uniques", default-features = false }
 pallet-utility = { path = "substrate/frame/utility", default-features = false }
+pallet-validator-collators = { path = "cumulus/pallets/validator-collators", default-features = false }
+pallet-validator-set-announcer = { path = "cumulus/pallets/validator-set-announcer", default-features = false }
 pallet-verify-signature = { path = "substrate/frame/verify-signature", default-features = false }
 pallet-vesting = { path = "substrate/frame/vesting", default-features = false }
 pallet-vesting-precompiles = { path = "substrate/frame/vesting/precompiles", default-features = false }
@@ -1190,10 +1209,10 @@ polkadot-subsystem-test-sim-macros = { path = "polkadot/node/test-sim/macros" }
 polkadot-test-client = { path = "polkadot/node/test/client" }
 polkadot-test-runtime = { path = "polkadot/runtime/test-runtime" }
 polkadot-test-service = { path = "polkadot/node/test/service" }
-polkavm = { version = "0.35.0", default-features = false }
-polkavm-common = { version = "0.35.0", default-features = false }
-polkavm-derive = "0.35.0"
-polkavm-linker = "0.35.0"
+polkavm = { version = "0.38.0", default-features = false }
+polkavm-common = { version = "0.38.0", default-features = false }
+polkavm-derive = "0.38.0"
+polkavm-linker = "0.38.0"
 portpicker = { version = "0.1.1" }
 pretty_assertions = { version = "1.3.0" }
 primitive-types = { version = "0.13.1", default-features = false, features = [
@@ -1313,7 +1332,7 @@ sc-transaction-pool-api = { path = "substrate/client/transaction-pool/api", defa
 sc-utils = { path = "substrate/client/utils", default-features = false }
 sc-virtualization = { path = "substrate/client/virtualization", default-features = false }
 scale-info = { version = "2.11.6", default-features = false }
-schemars = { version = "0.8.13", default-features = false }
+schemars = { version = "1.2.1", default-features = false }
 schnellru = { version = "0.2.3" }
 schnorrkel = { version = "0.11.5", default-features = false }
 seccompiler = { version = "0.4.0" }
@@ -1361,6 +1380,7 @@ snowbridge-test-utils = { path = "bridges/snowbridge/test-utils" }
 snowbridge-verification-primitives = { path = "bridges/snowbridge/primitives/verification", default-features = false }
 soketto = { version = "0.8.0" }
 solochain-template-runtime = { path = "templates/solochain/runtime" }
+sp-additional-data = { path = "substrate/primitives/additional-data", default-features = false }
 sp-api = { path = "substrate/primitives/api", default-features = false }
 sp-api-proc-macro = { path = "substrate/primitives/api/proc-macro", default-features = false }
 sp-application-crypto = { path = "substrate/primitives/application-crypto", default-features = false }
@@ -1442,13 +1462,12 @@ substrate-test-runtime-client = { path = "substrate/test-utils/runtime/client" }
 substrate-test-runtime-transaction-pool = { path = "substrate/test-utils/runtime/transaction-pool" }
 substrate-test-utils = { path = "substrate/test-utils" }
 substrate-wasm-builder = { path = "substrate/utils/wasm-builder", default-features = false }
-subxt = { version = "0.50", default-features = false }
-subxt-metadata = { version = "0.50", default-features = false }
-subxt-rpcs = { version = "0.50", default-features = false }
-subxt-signer = { version = "0.50" }
+subxt = { version = "0.51", default-features = false }
+subxt-metadata = { version = "0.51", default-features = false }
+subxt-rpcs = { version = "0.51", default-features = false }
+subxt-signer = { version = "0.51" }
 syn = { version = "2.0.87" }
 sysinfo = { version = "0.30" }
-tar = { version = "0.4" }
 tempfile = { version = "3.8.1" }
 # pinned test-case to 3.3.1 because they support only the latest stable version of rust
 num_enum = { version = "0.7.5", default-features = false }
@@ -1473,8 +1492,7 @@ tokio-test = { version = "0.4.4" }
 tokio-tungstenite = { version = "0.26.2" }
 tokio-util = { version = "0.7.8" }
 toml = { version = "0.8.12" }
-toml_edit = { version = "0.19" }
-tower = { version = "0.4.13" }
+tower = { version = "0.5.3" }
 tower-http = { version = "0.5.2" }
 tracing = { version = "0.1.37", default-features = false }
 tracing-core = { version = "0.1.32", default-features = false }
@@ -1482,15 +1500,16 @@ tracing-futures = { version = "0.2.4" }
 tracing-log = { version = "0.2.0" }
 tracing-subscriber = { version = "0.3.24" }
 tracking-allocator = { path = "polkadot/node/tracking-allocator", default-features = false, package = "staging-tracking-allocator" }
-trie-bench = { version = "0.42.2" }
-trie-db = { version = "0.32.0", default-features = false }
-trie-root = { version = "0.18.0", default-features = false }
-trie-standardmap = { version = "0.16.0" }
+trie-bench = { version = "0.44.0" }
+trie-db = { version = "0.34.0", default-features = false }
+trie-root = { version = "0.19.0", default-features = false }
+trie-standardmap = { version = "0.17.0" }
 trybuild = { version = "1.0.103" }
 tt-call = { version = "1.0.8" }
 tuplex = { version = "0.1", default-features = false }
 twox-hash = { version = "1.6.3", default-features = false }
 txtesttool = { version = "0.7.0", package = "substrate-txtesttool" }
+typeid = { version = "1.0.3" }
 unsigned-varint = { version = "0.7.2" }
 url = { version = "2.5.4" }
 verifiable = { version = "0.1", default-features = false }
@@ -1501,7 +1520,6 @@ walkdir = { version = "2.5.0" }
 wasm-instrument = { version = "0.4", default-features = false }
 wasm-opt = { version = "0.116" }
 wasm-timer = { version = "0.2.5" }
-wasmi = { version = "0.32.3", default-features = false }
 wasmtime = { version = "36.0.7", default-features = false }
 wat = { version = "1.0.0" }
 westend-emulated-chain = { path = "cumulus/parachains/integration-tests/emulated/chains/relays/westend", default-features = false }
@@ -1520,9 +1538,9 @@ xcm-runtime-apis = { path = "polkadot/xcm/xcm-runtime-apis", default-features = 
 xcm-simulator = { path = "polkadot/xcm/xcm-simulator", default-features = false }
 yet-another-parachain-runtime = { path = "cumulus/parachains/runtimes/testing/yet-another-parachain" }
 zeroize = { version = "1.7.0", default-features = false }
-zombienet-configuration = { version = "0.4.13" }
-zombienet-orchestrator = { version = "0.4.13" }
-zombienet-sdk = { version = "0.4.13" }
+zombienet-configuration = { version = "0.7.2" }
+zombienet-orchestrator = { version = "0.7.2" }
+zombienet-sdk = { version = "0.7.2" }
 zstd = { version = "0.12.4", default-features = false }
 
 ## quip
@@ -1587,7 +1605,6 @@ sha3 = { opt-level = 3 }
 smallvec = { opt-level = 3 }
 substrate-bip39 = { opt-level = 3 }
 twox-hash = { opt-level = 3 }
-wasmi = { opt-level = 3 }
 x25519-dalek = { opt-level = 3 }
 zeroize = { opt-level = 3 }
 

@@ -1,0 +1,15 @@
+title: Remove `frame/honzon` as it was superseded
+doc:
+- audience: Runtime Dev
+  description: |-
+    `pallet-oracle` and `pallet-oracle-runtime-api` (`substrate/frame/honzon`) have
+    been removed. They were added in #9815 as a prerequisite of the Polkadot
+    stablecoin work, which shipped in `pallet-psm` without an oracle dependency.
+    No runtime in the Polkadot SDK uses them besides the development
+    (`kitchensink`) runtime, which no longer includes the pallet.
+
+    Users of the `polkadot-sdk` umbrella crate should remove the `pallet-oracle`
+    and `pallet-oracle-runtime-api` features from their dependency declaration.
+crates:
+- name: polkadot-sdk
+  bump: major

@@ -1125,7 +1125,7 @@ fn core_index_from_statement(
 	let core_index =
 		sp_state.group_rotation_info.core_for_group(*group_index, sp_state.n_cores as _);
 
-	if core_index.0 > sp_state.n_cores {
+	if core_index.0 >= sp_state.n_cores {
 		gum::warn!(target: LOG_TARGET, ?candidate_hash, ?core_index, n_cores = sp_state.n_cores, "Invalid CoreIndex");
 		return None;
 	}
@@ -1145,6 +1145,22 @@ fn core_index_from_statement(
 			);
 			return None;
 		}
+
+		// Ensure injected core index matches the descriptor core index.
+		if let Some(descriptor_core_index) = candidate.descriptor.core_index() {
+			if descriptor_core_index != core_index {
+				gum::debug!(
+					target: LOG_TARGET,
+					?candidate_hash,
+					?core_index,
+					?descriptor_core_index,
+					?candidate_para_id,
+					"Invalid CoreIndex, descriptor core index is not the core assigned to the backing group"
+				);
+				return None;
+			}
+		}
+
 		Some(core_index)
 	} else {
 		Some(core_index)
@@ -1599,6 +1615,10 @@ async fn import_statement<Context>(
 		"Importing statement",
 	);
 
+	// Fail early here. Don't introduce to prospective parachains a candidate which
+	// we cannot import.
+	let core = core_index_from_statement(sp_state, statement).ok_or(Error::CoreIndexUnavailable)?;
+
 	// If this is a new candidate (statement is 'seconded' and candidate is unknown),
 	// we need to create an entry in the `PerCandidateState` map.
 	//
@@ -1652,8 +1672,6 @@ async fn import_statement<Context>(
 	}
 
 	let stmt = primitive_statement_to_table(statement);
-
-	let core = core_index_from_statement(sp_state, statement).ok_or(Error::CoreIndexUnavailable)?;
 
 	Ok(sp_state.table.import_statement(&sp_state.table_context, core, stmt))
 }

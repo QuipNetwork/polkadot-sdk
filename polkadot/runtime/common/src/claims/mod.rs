@@ -544,7 +544,7 @@ pub mod pallet {
 				priority: PRIORITY,
 				requires: vec![],
 				provides: vec![("claims", signer).encode()],
-				longevity: TransactionLongevity::max_value(),
+				longevity: TransactionLongevity::MAX,
 				propagate: true,
 			})
 		}
@@ -583,6 +583,10 @@ impl<T: Config> Pallet<T> {
 	// Attempts to recover the Ethereum address from a message signature signed by using
 	// the Ethereum RPC's `personal_sign` and `eth_sign`.
 	fn eth_recover(s: &EcdsaSignature, what: &[u8], extra: &[u8]) -> Option<EthereumAddress> {
+		// Reject high-S signatures (EIP-2 / BIP-62 malleability protection)
+		if !sp_core::ecdsa::is_signature_normalized(&s.0) {
+			return None;
+		}
 		let msg = keccak_256(&Self::ethereum_signable_message(what, extra));
 		let mut res = EthereumAddress::default();
 		res.0
@@ -671,9 +675,11 @@ where
 	}
 }
 
-impl<T: Config> TransactionExtension<T::RuntimeCall> for PrevalidateAttests<T>
+impl<Call, T: Config> TransactionExtension<Call> for PrevalidateAttests<T>
 where
-	<T as frame_system::Config>::RuntimeCall: IsSubType<Call<T>>,
+	Call: Dispatchable<RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin>
+		+ IsSubType<pallet::Call<T>>,
+	<T as frame_system::Config>::RuntimeCall: IsSubType<pallet::Call<T>>,
 	<<T as frame_system::Config>::RuntimeCall as Dispatchable>::RuntimeOrigin:
 		AsSystemOriginSigner<T::AccountId> + AsTransactionAuthorizedOrigin + Clone,
 {
@@ -682,8 +688,8 @@ where
 	type Pre = ();
 	type Val = ();
 
-	fn weight(&self, call: &T::RuntimeCall) -> Weight {
-		if let Some(Call::attest { .. }) = call.is_sub_type() {
+	fn weight(&self, call: &Call) -> Weight {
+		if let Some(pallet::Call::attest { .. }) = call.is_sub_type() {
 			T::WeightInfo::prevalidate_attests()
 		} else {
 			Weight::zero()
@@ -693,8 +699,8 @@ where
 	fn validate(
 		&self,
 		origin: <T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		call: &T::RuntimeCall,
-		_info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		_info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
@@ -703,7 +709,7 @@ where
 		(ValidTransaction, Self::Val, <T::RuntimeCall as Dispatchable>::RuntimeOrigin),
 		TransactionValidityError,
 	> {
-		if let Some(Call::attest { statement: attested_statement }) = call.is_sub_type() {
+		if let Some(pallet::Call::attest { statement: attested_statement }) = call.is_sub_type() {
 			let who = origin.as_system_origin_signer().ok_or(InvalidTransaction::BadSigner)?;
 			let signer = Preclaims::<T>::get(who)
 				.ok_or(InvalidTransaction::Custom(ValidityError::SignerHasNoClaim.into()))?;
@@ -715,34 +721,33 @@ where
 		Ok((ValidTransaction::default(), (), origin))
 	}
 
-	impl_tx_ext_default!(T::RuntimeCall; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }
 
 #[cfg(any(test, feature = "runtime-benchmarks"))]
 mod secp_utils {
 	use super::*;
+	use k256::ecdsa::SigningKey;
 
-	pub fn public(secret: &libsecp256k1::SecretKey) -> libsecp256k1::PublicKey {
-		libsecp256k1::PublicKey::from_secret_key(secret)
-	}
-	pub fn eth(secret: &libsecp256k1::SecretKey) -> EthereumAddress {
+	pub fn eth(secret: &SigningKey) -> EthereumAddress {
+		let vk = secret.verifying_key();
+		let uncompressed = vk.to_encoded_point(false);
 		let mut res = EthereumAddress::default();
-		res.0.copy_from_slice(&keccak_256(&public(secret).serialize()[1..65])[12..]);
+		res.0.copy_from_slice(&keccak_256(&uncompressed.as_bytes()[1..])[12..]);
 		res
 	}
-	pub fn sig<T: Config>(
-		secret: &libsecp256k1::SecretKey,
-		what: &[u8],
-		extra: &[u8],
-	) -> EcdsaSignature {
+	pub fn sig<T: Config>(secret: &SigningKey, what: &[u8], extra: &[u8]) -> EcdsaSignature {
 		let msg = keccak_256(&super::Pallet::<T>::ethereum_signable_message(
 			&to_ascii_hex(what)[..],
 			extra,
 		));
-		let (sig, recovery_id) = libsecp256k1::sign(&libsecp256k1::Message::parse(&msg), secret);
+
+		let (signature, recovery_id) = secret
+			.sign_prehash_recoverable(&msg)
+			.expect("Signing can't fail with a 32-byte hash. qed.");
 		let mut r = [0u8; 65];
-		r[0..64].copy_from_slice(&sig.serialize()[..]);
-		r[64] = recovery_id.serialize();
+		r[0..64].copy_from_slice(&signature.to_bytes());
+		r[64] = recovery_id.to_byte();
 		EcdsaSignature(r)
 	}
 }

@@ -106,7 +106,9 @@ use sp_runtime::{
 };
 
 use frame_support::{
-	dispatch::{DispatchResult, DispatchResultWithPostInfo, GetDispatchInfo, PostDispatchInfo},
+	dispatch::{
+		CachedCall, DispatchResult, DispatchResultWithPostInfo, GetDispatchInfo, PostDispatchInfo,
+	},
 	ensure,
 	traits::{
 		ChangeMembers, Currency, Get, InitializeMembers, IsSubType, OnUnbalanced,
@@ -170,7 +172,7 @@ pub trait ProposalProvider<AccountId, Hash, Proposal> {
 	fn propose_proposal(
 		who: AccountId,
 		threshold: u32,
-		proposal: Box<Proposal>,
+		proposal: Box<CachedCall<Proposal>>,
 		length_bound: u32,
 	) -> Result<(u32, u32), DispatchError>;
 
@@ -508,7 +510,7 @@ pub mod pallet {
 		pub fn propose(
 			origin: OriginFor<T>,
 			#[pallet::compact] threshold: u32,
-			proposal: Box<<T as Config<I>>::Proposal>,
+			proposal: Box<CachedCall<<T as Config<I>>::Proposal>>,
 			#[pallet::compact] length_bound: u32,
 		) -> DispatchResult {
 			let proposer = ensure_signed(origin)?;

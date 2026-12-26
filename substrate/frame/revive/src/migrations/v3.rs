@@ -20,6 +20,9 @@
 //! Iterates `frame_system::Account` and for each account:
 //! - If unmapped: calls `map_no_deposit_unchecked` to create a deposit-free mapping.
 //! - If already mapped: releases the held address mapping deposit.
+//!
+//! It declares no storage of this pallet. It iterates `frame_system::Account`, which belongs to
+//! `frame_system`, and reads and writes `OriginalAccount` only through `T::AddressMapper`.
 
 use super::PALLET_MIGRATIONS_ID;
 use crate::{AddressMapper, Config, HoldReason, LOG_TARGET, weights::WeightInfo};

@@ -16,6 +16,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use super::error::Error;
+use sc_rpc_api::MaxResponseSize;
+use sp_core::storage::StorageData;
 use std::{
 	sync::{
 		atomic::{AtomicBool, Ordering},
@@ -23,6 +26,42 @@ use std::{
 	},
 	time::Duration,
 };
+
+/// Tracks the serialized size of a response while it is assembled.
+pub struct ResponseBudget {
+	max: u32,
+	remaining: usize,
+}
+
+impl ResponseBudget {
+	/// Create a new budget of `max` bytes.
+	pub fn new(MaxResponseSize(max): MaxResponseSize) -> Self {
+		Self { max, remaining: max as usize }
+	}
+
+	/// Charge `size` serialized bytes to the response.
+	pub fn consume_bytes(&mut self, size: usize) -> Result<(), Error> {
+		self.remaining = self
+			.remaining
+			.checked_sub(size)
+			.ok_or(Error::ResponseTooBig { max: self.max })?;
+		Ok(())
+	}
+
+	/// Charge `bytes` as a hex string.
+	pub fn consume_hex(&mut self, bytes: &[u8]) -> Result<(), Error> {
+		// Two characters per byte, the `0x` prefix and the quotes.
+		self.consume_bytes(bytes.len().saturating_mul(2).saturating_add(4))
+	}
+
+	/// Charge a storage value as a hex string or JSON `null`.
+	pub fn consume_value(&mut self, value: Option<&StorageData>) -> Result<(), Error> {
+		match value {
+			Some(data) => self.consume_hex(&data.0),
+			None => self.consume_bytes(b"null".len()),
+		}
+	}
+}
 
 /// An error signifying that a task has been cancelled due to a timeout.
 #[derive(Debug)]

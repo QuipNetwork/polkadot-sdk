@@ -41,8 +41,8 @@ use sc_network_common::sync::message::{
 use sc_network_types::PeerId;
 use sp_blockchain::HeaderBackend;
 use sp_runtime::{
-	traits::{Block as BlockT, Header, NumberFor, Zero},
-	Justifications, SaturatedConversion,
+	traits::{Block as BlockT, Hash as HashT, HashingFor, Header, NumberFor, Zero},
+	Justifications, SaturatedConversion, StateVersion,
 };
 use std::{any::Any, collections::HashMap, fmt, sync::Arc};
 
@@ -407,7 +407,6 @@ where
 					hash: header.hash(),
 					header: Some(header),
 					body: None,
-					indexed_body: None,
 					justifications: Some(justifications),
 					origin: Some(*peer_id),
 					// We are still in warp sync, so we don't have the state. This means
@@ -416,7 +415,7 @@ where
 					skip_execution: true,
 					// Shouldn't already exist in the database.
 					import_existing: false,
-					state: None,
+					state_synced: false,
 				}
 			};
 
@@ -536,10 +535,21 @@ where
 			return Err(BadPeer(peer_id, rep::VERIFICATION_FAIL));
 		}
 
-		if block.body.is_none() {
+		let Some(body) = &block.body else {
 			debug!(
 				target: LOG_TARGET,
 				"Downloading target block failed: missing body in response from {peer_id}.",
+			);
+			return Err(BadPeer(peer_id, rep::VERIFICATION_FAIL));
+		};
+
+		// The warp proof vouches for the header only. The state sync records the body next to
+		// its target, and the import of the target refuses a body that does not match.
+		if !body_matches_extrinsics_root::<B>(header, body) {
+			debug!(
+				target: LOG_TARGET,
+				"Downloading target block failed: the body in the response from {peer_id} does \
+				 not match the extrinsics root.",
 			);
 			return Err(BadPeer(peer_id, rep::VERIFICATION_FAIL));
 		}
@@ -780,8 +790,19 @@ where
 	}
 }
 
+/// Whether `body` hashes to the extrinsics root of `header`.
+fn body_matches_extrinsics_root<B: BlockT>(header: &B::Header, body: &[B::Extrinsic]) -> bool {
+	let extrinsics = body.iter().map(Encode::encode).collect::<Vec<_>>();
+	let expected = *header.extrinsics_root();
+
+	// The trie layout of the extrinsics root depends on the `system_version` of the runtime, which
+	// is not known before the state is downloaded, so both layouts are accepted.
+	HashingFor::<B>::ordered_trie_root(extrinsics.clone(), StateVersion::V0) == expected ||
+		HashingFor::<B>::ordered_trie_root(extrinsics, StateVersion::V1) == expected
+}
+
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 	use super::*;
 	use crate::{mock::MockBlockDownloader, service::network::NetworkServiceProvider};
 	use sc_block_builder::BlockBuilderBuilder;
@@ -1353,13 +1374,12 @@ mod test {
 				hash: target_header.hash(),
 				header: Some(target_header),
 				body: None,
-				indexed_body: None,
 				justifications: Some(justifications),
 				origin: Some(request_peer_id),
 				allow_missing_state: true,
 				skip_execution: true,
 				import_existing: false,
-				state: None,
+				state_synced: false,
 			}
 		);
 		assert!(matches!(warp_sync.phase, Phase::WarpProof { .. }));
@@ -1473,13 +1493,12 @@ mod test {
 				hash: warp_synced_header.hash(),
 				header: Some(warp_synced_header),
 				body: None,
-				indexed_body: None,
 				justifications: Some(warp_justifications),
 				origin: Some(request_peer_id),
 				allow_missing_state: true,
 				skip_execution: true,
 				import_existing: false,
-				state: None,
+				state_synced: false,
 			}
 		);
 		assert!(matches!(&warp_sync.phase, Phase::TargetBlock(header) if *header == target_header));
@@ -1741,7 +1760,6 @@ mod test {
 				hash: target_block.header().hash(),
 				header: Some(target_block.header().clone()),
 				body: Some(target_block.extrinsics().iter().cloned().collect::<Vec<_>>()),
-				indexed_body: None,
 				receipt: None,
 				message_queue: None,
 				justification: None,
@@ -1751,7 +1769,6 @@ mod test {
 				hash: extra_block.header().hash(),
 				header: Some(extra_block.header().clone()),
 				body: Some(extra_block.extrinsics().iter().cloned().collect::<Vec<_>>()),
-				indexed_body: None,
 				receipt: None,
 				message_queue: None,
 				justification: None,
@@ -1819,7 +1836,6 @@ mod test {
 			hash: wrong_block.header().hash(),
 			header: Some(wrong_block.header().clone()),
 			body: Some(wrong_block.extrinsics().iter().cloned().collect::<Vec<_>>()),
-			indexed_body: None,
 			receipt: None,
 			message_queue: None,
 			justification: None,
@@ -1830,6 +1846,73 @@ mod test {
 			warp_sync.on_block_response_inner(peer_id, request, response),
 			Err(BadPeer(id, _rep)) if id == peer_id,
 		));
+	}
+
+	/// The warp proof vouches for the header of the target block, not for its body. A body that
+	/// does not hash to the extrinsics root is refused, and the target block is asked for again.
+	#[test]
+	fn target_block_response_with_wrong_body_drops_peer() {
+		sp_tracing::try_init_simple();
+
+		let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+		let mut provider = MockWarpSyncProvider::<Block>::new();
+		let mut verifier = MockVerifier::<Block>::new();
+		let header_for_ctx = client.info().genesis_hash;
+		verifier.expect_next_proof_context().returning(move || header_for_ctx);
+		let target_block = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.chain_info().best_hash)
+			.with_parent_block_number(client.chain_info().best_number)
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+
+		let mut other_block_builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(client.chain_info().best_hash)
+			.with_parent_block_number(client.chain_info().best_number)
+			.build()
+			.unwrap();
+		other_block_builder
+			.push_storage_change(vec![1, 2, 3], Some(vec![4, 5, 6]))
+			.unwrap();
+		let other_block = other_block_builder.build().unwrap().block;
+		assert_ne!(target_block.extrinsics(), other_block.extrinsics());
+
+		provider.expect_create_verifier().return_once(move || Box::new(verifier));
+		let config = WarpSyncConfig::WithProvider(Arc::new(provider));
+		let mut warp_sync =
+			WarpSync::new(client, config, None, Arc::new(MockBlockDownloader::new()), None);
+
+		// Make sure we have enough peers to make a request.
+		for best_number in 1..11 {
+			warp_sync.add_peer(PeerId::random(), Hash::random(), best_number);
+		}
+
+		// Manually set `TargetBlock` phase.
+		warp_sync.phase = Phase::TargetBlock(target_block.header().clone());
+
+		let (peer_id, request) = warp_sync.target_block_request().unwrap();
+
+		// The right header with the body of another block.
+		let response = vec![BlockData::<Block> {
+			hash: target_block.header().hash(),
+			header: Some(target_block.header().clone()),
+			body: Some(other_block.extrinsics().iter().cloned().collect::<Vec<_>>()),
+			receipt: None,
+			message_queue: None,
+			justification: None,
+			justifications: None,
+		}];
+		// Peer is dropped.
+		assert!(matches!(
+			warp_sync.on_block_response_inner(peer_id, request, response),
+			Err(BadPeer(id, _rep)) if id == peer_id,
+		));
+		// Nothing is handed to the state sync, and the target block is still wanted.
+		assert!(warp_sync.result.is_none());
+		assert!(matches!(warp_sync.phase, Phase::TargetBlock(_)));
+		assert!(warp_sync.target_block_request().is_some());
 	}
 
 	#[test]
@@ -1876,7 +1959,6 @@ mod test {
 			hash: target_block.header().hash(),
 			header: Some(target_block.header().clone()),
 			body: body.clone(),
-			indexed_body: None,
 			receipt: None,
 			message_queue: None,
 			justification: None,

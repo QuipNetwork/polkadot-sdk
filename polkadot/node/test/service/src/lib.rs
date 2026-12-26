@@ -104,6 +104,7 @@ pub fn new_full<OverseerGenerator: OverseerGen>(
 		collator_protocol_hold_off: None,
 		experimental_collator_protocol: false,
 		collator_reputation_persist_interval: None,
+		enable_pvf_logging: false,
 	};
 
 	match config.network.network_backend {
@@ -208,7 +209,7 @@ pub fn node_config(
 			id_provider: None,
 			max_subs_per_conn: Default::default(),
 			port: 9944,
-			message_buffer_capacity: Default::default(),
+			message_buffer_capacity: sc_cli::RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN,
 			batch_config: RpcBatchRequestConfig::Unlimited,
 			rate_limit: None,
 			rate_limit_whitelisted_ips: Default::default(),
@@ -342,7 +343,7 @@ impl PolkadotTestNode {
 		caller: Sr25519Keyring,
 		nonce: u32,
 	) -> Result<(), RpcTransactionError> {
-		let sudo = SudoCall::sudo { call: Box::new(call.into()) };
+		let sudo = SudoCall::sudo { call: Box::new(call.into().into()) };
 
 		let extrinsic = construct_extrinsic(&self.client, sudo, caller, nonce);
 		self.rpc_handlers.send_transaction(extrinsic.into()).await.map(drop)

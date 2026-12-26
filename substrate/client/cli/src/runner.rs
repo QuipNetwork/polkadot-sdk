@@ -277,7 +277,7 @@ mod tests {
 					max_response_size: Default::default(),
 					id_provider: Default::default(),
 					max_subs_per_conn: Default::default(),
-					message_buffer_capacity: Default::default(),
+					message_buffer_capacity: crate::RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN,
 					port: 9944,
 					batch_config: sc_service::config::RpcBatchRequestConfig::Unlimited,
 					rate_limit: None,

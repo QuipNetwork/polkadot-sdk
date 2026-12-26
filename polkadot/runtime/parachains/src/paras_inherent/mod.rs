@@ -22,7 +22,7 @@
 //! this module.
 
 use crate::{
-	configuration,
+	configuration, coretime,
 	disputes::DisputesHandler,
 	inclusion::{self, CandidateCheckContext},
 	initializer,
@@ -82,6 +82,13 @@ mod tests;
 
 const LOG_TARGET: &str = "runtime::inclusion-inherent";
 
+/// Block size reserved when creating the inherent.
+///
+/// Max 23 bytes for the encoding overhead of the extrinsic and max 13 bytes for
+/// the timestamp inherent. The pallet cannot know the encoded size, so we
+/// reserve more than the maximum possible overhead.
+pub const INHERENT_OVERHEAD_SIZE: u32 = 100;
+
 /// A bitfield concerning concluded disputes for candidates
 /// associated to the core index equivalent to the bit position.
 #[derive(Default, PartialEq, Eq, Clone, Encode, Decode, Debug, TypeInfo)]
@@ -114,7 +121,11 @@ pub mod pallet {
 	#[pallet::config]
 	#[pallet::disable_frame_system_supertrait_check]
 	pub trait Config:
-		inclusion::Config + scheduler::Config + initializer::Config + pallet_babe::Config
+		inclusion::Config
+		+ scheduler::Config
+		+ initializer::Config
+		+ coretime::Config
+		+ pallet_babe::Config
 	{
 		/// Weight information for extrinsics in this pallet.
 		type WeightInfo: WeightInfo;
@@ -240,7 +251,10 @@ pub mod pallet {
 			Included::<T>::set(Some(()));
 			let initial_data = data.clone();
 
-			Self::process_inherent_data(data).and_then(|(processed, post_info)| {
+			let max_block_size = *<T as frame_system::Config>::BlockLength::get()
+				.max
+				.get(DispatchClass::Mandatory);
+			Self::process_inherent_data(data, max_block_size).and_then(|(processed, post_info)| {
 				ensure!(initial_data == processed, Error::<T>::InherentDataFilteredDuringExecution);
 				Ok(post_info)
 			})
@@ -253,15 +267,24 @@ impl<T: Config> Pallet<T> {
 	/// [`Self::create_inherent`]. This code is pulled out of [`Self::create_inherent`] so it can be
 	/// unit tested.
 	fn create_inherent_inner(data: &InherentData) -> Option<ParachainsInherentData<HeaderFor<T>>> {
-		let parachains_inherent_data = match data.get_data(&Self::INHERENT_IDENTIFIER) {
-			Ok(Some(d)) => d,
-			Ok(None) => return None,
-			Err(_) => {
-				log::warn!(target: LOG_TARGET, "ParachainsInherentData failed to decode");
-				return None;
-			},
-		};
-		match Self::process_inherent_data(parachains_inherent_data) {
+		let parachains_inherent_data: ParachainsInherentData<HeaderFor<T>> =
+			match data.get_data(&Self::INHERENT_IDENTIFIER) {
+				Ok(Some(d)) => d,
+				Ok(None) => return None,
+				Err(_) => {
+					log::warn!(target: LOG_TARGET, "ParachainsInherentData failed to decode");
+					return None;
+				},
+			};
+		// `CheckWeight` also counts the current block size and the rest of the extrinsic against
+		// the block length.
+		let max_block_size = <T as frame_system::Config>::BlockLength::get()
+			.max
+			.get(DispatchClass::Mandatory)
+			.saturating_sub(frame_system::Pallet::<T>::block_size())
+			.saturating_sub(parachains_inherent_data.parent_header.encoded_size() as u32)
+			.saturating_sub(INHERENT_OVERHEAD_SIZE);
+		match Self::process_inherent_data(parachains_inherent_data, max_block_size) {
 			Ok((processed, _)) => Some(processed),
 			Err(err) => {
 				log::warn!(target: LOG_TARGET, "Processing inherent data failed: {:?}", err);
@@ -275,10 +298,13 @@ impl<T: Config> Pallet<T> {
 	/// The given inherent data is processed and state is altered accordingly. If any data could
 	/// not be applied (inconsistencies, weight limit, ...) it is removed.
 	///
+	/// The size of the data is limited to `max_block_size`.
+	///
 	/// Returns: Result containing processed inherent data and weight, the processed inherent would
 	/// consume.
 	fn process_inherent_data(
 		data: ParachainsInherentData<HeaderFor<T>>,
+		max_block_size: u32,
 	) -> Result<(ParachainsInherentData<HeaderFor<T>>, PostDispatchInfo), DispatchErrorWithPostInfo>
 	{
 		#[cfg(feature = "runtime-metrics")]
@@ -359,12 +385,10 @@ impl<T: Config> Pallet<T> {
 				.unwrap_or(max_block_weight_full.max_block);
 			log::debug!(target: LOG_TARGET, "Used max block time weight: {}", max_weight);
 
-			let max_block_size_full = <T as frame_system::Config>::BlockLength::get();
-			let max_block_size = max_block_size_full.max.get(dispatch_class);
 			log::debug!(target: LOG_TARGET, "Used max block size: {}", max_block_size);
 
 			// Adjust proof size to max block size as we are tracking tx size.
-			max_weight.set_proof_size(*max_block_size as u64)
+			max_weight.set_proof_size(max_block_size as u64)
 		};
 		log::debug!(target: LOG_TARGET, "Used max block weight: {}", max_block_weight);
 
@@ -942,6 +966,7 @@ pub(crate) fn sanitize_bitfields<T: crate::inclusion::Config>(
 /// - for V2/V3: scheduling_session != current session
 /// - for V2/V3: the core index in descriptor doesn't match the one computed from the commitments,
 ///   or the `SelectCore` signal does not refer to a core at the top of claim queue
+/// - for V2/V3: the core index in descriptor doesn't match the one injected in `validator_indices`
 fn check_descriptor_version_and_signals<T: crate::inclusion::Config>(
 	candidate: &BackedCandidate<T::Hash>,
 	allowed_scheduling_parents: &AllowedSchedulingParentsTracker<T::Hash, BlockNumberFor<T>>,
@@ -1053,6 +1078,20 @@ fn check_descriptor_version_and_signals<T: crate::inclusion::Config>(
 		return false;
 	}
 
+	// Check the injected core index is equal to the core index in the descriptor.
+	let (_, injected_core_index) = candidate.validator_indices_and_core_index();
+	if injected_core_index != candidate.descriptor().core_index() {
+		log::debug!(
+			target: LOG_TARGET,
+			"Dropping candidate receipt {:?} for paraid {:?}, descriptor core index {:?} doesn't match the injected core index {:?}",
+			candidate.candidate().hash(),
+			candidate.descriptor().para_id(),
+			candidate.descriptor().core_index(),
+			injected_core_index,
+		);
+		return false;
+	}
+
 	true
 }
 
@@ -1157,7 +1196,40 @@ fn sanitize_backed_candidates<T: crate::inclusion::Config>(
 		&allowed_scheduling_parents,
 	);
 
+	// Drop a candidate whose `Requires` miss the provides windows, with its descendants. Last, so
+	// only candidates that pass every other filter cost the window reads.
+	retain_candidates::<T, _, _>(&mut backed_candidates_with_core, |_, (candidate, _)| {
+		check_speculative_messaging::<T>(candidate)
+	});
+
 	backed_candidates_with_core
+}
+
+/// Whether to keep a candidate: every root its `Requires` names must be in the stored provides
+/// windows (inclusion tier).
+fn check_speculative_messaging<T: crate::inclusion::Config>(
+	candidate: &BackedCandidate<T::Hash>,
+) -> bool {
+	let Ok(signals) = candidate.candidate().commitments.ump_signals() else {
+		return false;
+	};
+
+	let Some(requires) = signals.requires() else {
+		return true;
+	};
+	let Err((source, root)) = crate::inclusion::Pallet::<T>::requires_satisfied(requires) else {
+		return true;
+	};
+
+	log::debug!(
+			target: LOG_TARGET,
+			"Dropping candidate {:?} for para {:?}: requires root {:?} not in source {:?}'s provides window.",
+			candidate.candidate().hash(),
+			candidate.descriptor().para_id(),
+			root,
+			source,
+	);
+	false
 }
 
 fn count_backed_candidates<B>(backed_candidates: &BTreeMap<ParaId, Vec<B>>) -> usize {

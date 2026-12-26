@@ -212,5 +212,9 @@ pub fn expand_tt_default_parts(def: &mut Def) -> proc_macro2::TokenStream {
 		}
 
 		pub use #default_parts_unique_id_v2 as tt_default_parts_v2;
+
+		/// Only used to name the missing `pub use pallet::*;` in the error of the runtime macro.
+		#[doc(hidden)]
+		pub mod pallet_definition_exported_by_frame_macro_if_not_found_add_pub_use_pallet_glob {}
 	)
 }

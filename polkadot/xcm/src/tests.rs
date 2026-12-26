@@ -14,9 +14,9 @@
 // You should have received a copy of the GNU General Public License
 // along with Polkadot. If not, see <http://www.gnu.org/licenses/>.
 
-use crate::{double_encoded::DECODE_RECURSION_LIMIT_MSG, *};
+use crate::*;
 use alloc::vec;
-use codec::MemTrackingInput;
+use codec::{DecodeLimit, MemTrackingInput};
 
 #[derive(Encode, Decode)]
 enum TestCall {
@@ -49,6 +49,15 @@ fn new_remote_transact(call: TestCall) -> latest::Instruction<()> {
 		fallback_max_weight: None,
 		call: call.encode().into(),
 	}
+}
+
+#[test]
+fn versioned_location_max_encoded_len_includes_tag_and_all_versions() {
+	let largest_payload = v3::MultiLocation::max_encoded_len()
+		.max(v4::Location::max_encoded_len())
+		.max(v5::Location::max_encoded_len());
+
+	assert_eq!(VersionedLocation::max_encoded_len(), 1 + largest_payload);
 }
 
 #[test]
@@ -337,71 +346,76 @@ fn ensure_decode_tracks_nested_transacts_mem() {
 }
 
 #[test]
-fn ensure_decode_checks_transacts_recursion_and_depth() {
-	use crate::{
-		double_encoded::DECODE_MAX_DEPTH_MSG,
-		latest::{Instruction, Junctions, NetworkId, Xcm},
-	};
+fn transacts_share_the_decode_depth_limit() {
+	use crate::latest::{Instruction, Xcm};
 
 	fn nest_xcm_in_transact(xcm: Xcm<TestCall>) -> Xcm<TestCall> {
 		Xcm(vec![
-			// Add some more transacts on the same level
 			new_local_transact(TestCall::Empty),
-			new_local_transact(TestCall::Empty),
-			new_local_transact(TestCall::Empty),
-			// Add one more recursion level
 			new_local_transact(TestCall::new_xcm(VersionedXcm::V5(xcm))),
 		])
 	}
 
-	fn nest_xcm_in_error_handler(xcm: Xcm<TestCall>) -> Xcm<TestCall> {
-		Xcm(vec![
-			// Add a remote double encoded call
-			Instruction::ExportMessage {
-				network: NetworkId::Polkadot,
-				destination: Junctions::Here,
-				xcm: Xcm(vec![new_remote_transact(TestCall::Allocate { arg: vec![1; 10] })]),
-			},
-			// Add one more nesting level
-			Instruction::SetErrorHandler(xcm),
-		])
+	fn decode(xcm: Xcm<TestCall>) -> Result<VersionedXcm<TestCall>, codec::Error> {
+		VersionedXcm::decode_all_with_mem_and_depth_limit(&mut &VersionedXcm::V5(xcm).encode()[..])
 	}
 
-	fn encode_and_decode(
-		xcm: Xcm<TestCall>,
-	) -> (VersionedXcm<TestCall>, Result<VersionedXcm<TestCall>, codec::Error>) {
-		let transact_xcm = VersionedXcm::V5(nest_xcm_in_transact(xcm));
-		let encoded_xcm = transact_xcm.encode();
-		(transact_xcm, VersionedXcm::decode(&mut &encoded_xcm[..]))
+	// Every `Xcm` adds one level and every `TestCall::Xcm` one more for its `Box`, so this has a
+	// depth of 9.
+	let xcm = (0..4).fold(Xcm(vec![]), |xcm, _| nest_xcm_in_transact(xcm));
+	assert!(decode(xcm.clone()).is_ok());
+	assert!(decode(nest_xcm_in_transact(xcm.clone())).is_err());
+
+	// The depth outside of the transacts counts as well.
+	let xcm = Xcm(vec![Instruction::SetErrorHandler(xcm)]);
+	assert!(decode(xcm.clone()).is_ok());
+	assert!(decode(Xcm(vec![Instruction::SetErrorHandler(xcm)])).is_err());
+}
+
+#[test]
+fn decode_applies_depth_and_size_limits() {
+	use crate::latest::{Instruction, OriginKind, Xcm};
+
+	fn decode(xcm: Xcm<()>) -> Result<VersionedXcm<()>, codec::Error> {
+		VersionedXcm::decode(&mut &VersionedXcm::V5(xcm).encode()[..])
 	}
 
-	// We start with a simple XCM with depth level = 2.
-	let mut xcm = Xcm(vec![]);
-	// We add recursion levels and depth levels.
-	for _recursion_lvl in 1..=RECURSION_LIMIT {
-		let mut deep_xcm = xcm.clone();
+	let nested =
+		|depth| (1..depth).fold(Xcm(vec![]), |xcm, _| Xcm(vec![Instruction::SetAppendix(xcm)]));
+	assert!(decode(nested(MAX_XCM_DECODE_DEPTH)).is_ok());
+	assert!(decode(nested(MAX_XCM_DECODE_DEPTH + 1)).is_err());
 
-		// The depth should be tracked only in the context of the current recursion level.
-		// The depth of the upper recursion levels shouldn't be taken into account in this check.
-		for _depth in 2..MAX_XCM_DECODE_DEPTH {
-			deep_xcm = nest_xcm_in_error_handler(deep_xcm);
-			let (transact_xcm, res) = encode_and_decode(deep_xcm.clone());
-			assert_eq!(res.as_ref(), Ok(&transact_xcm));
-		}
+	let transact = |len| {
+		Xcm(vec![Instruction::Transact {
+			origin_kind: OriginKind::Native,
+			fallback_max_weight: None,
+			call: vec![0; len].into(),
+		}])
+	};
+	assert!(decode(transact(MAX_XCM_SIZE / 2)).is_ok());
+	assert!(decode(transact(MAX_XCM_SIZE)).is_err());
+}
 
-		// An error should be thrown when we exceed the depth limit inside the current recursion
-		// level.
-		let err_xcm = nest_xcm_in_error_handler(deep_xcm.clone());
-		let (_, res) = encode_and_decode(err_xcm);
-		assert!(res.is_err());
-		assert!(res.err().unwrap().to_string().contains(DECODE_MAX_DEPTH_MSG));
+#[test]
+fn double_encoded_depth_is_charged_against_enclosing_decode() {
+	let xcm = VersionedXcm::V5(latest::Xcm::<TestCall>(vec![new_local_transact(
+		TestCall::new_xcm_from_instrs(vec![new_local_transact(TestCall::Empty)]),
+	)]));
+	let encoded = xcm.encode();
 
-		// Add 1 more recursion level
-		xcm = nest_xcm_in_transact(xcm);
+	// Outer `Xcm`, `Box` of `TestCall::Xcm` and inner `Xcm`.
+	for (limit, ok) in [(3, true), (2, false)] {
+		assert_eq!(
+			VersionedXcm::<TestCall>::decode_all_with_depth_limit(limit, &mut &encoded[..]).is_ok(),
+			ok
+		);
+		assert_eq!(
+			frame_support::decode_depth::decode_all_with_depth_limit::<VersionedXcm<TestCall>>(
+				limit,
+				&mut &encoded[..],
+			)
+			.is_ok(),
+			ok
+		);
 	}
-
-	// An error should be thrown when we exceed the recursion limit.
-	let (_, res) = encode_and_decode(xcm);
-	assert!(res.is_err());
-	assert!(res.err().unwrap().to_string().contains(DECODE_RECURSION_LIMIT_MSG));
 }

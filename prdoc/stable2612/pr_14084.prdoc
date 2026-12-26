@@ -1,0 +1,10 @@
+title: 'pallet-nfts: report only newly locked properties in ItemPropertiesLocked'
+doc:
+- audience: Runtime User
+  description: |-
+    The `ItemPropertiesLocked` event now reports only the properties that the call newly locked.
+    Previously its `lock_metadata` and `lock_attributes` flags were copied from the call
+    arguments, even when the property was already locked.
+crates:
+- name: pallet-nfts
+  bump: patch

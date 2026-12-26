@@ -1,0 +1,13 @@
+title: Remove sp-std from asset-rewards, meta-tx and derivatives
+doc:
+- audience: Runtime Dev
+  description: |-
+    Removes the `sp-std` dependency from `pallet-asset-rewards`, `pallet-meta-tx` and
+    `pallet-derivatives` in favour of `alloc`. The public API of these crates is unchanged.
+crates:
+- name: pallet-asset-rewards
+  bump: patch
+- name: pallet-meta-tx
+  bump: patch
+- name: pallet-derivatives
+  bump: patch

@@ -1,6 +1,6 @@
 [package]
 name = "pallet-whitelist"
-version = "49.0.0"
+version = "51.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -22,6 +22,7 @@ scale-info = { features = ["derive"], workspace = true }
 [dev-dependencies]
 pallet-balances = { workspace = true, default-features = true }
 pallet-preimage = { workspace = true, default-features = true }
+pallet-transaction-payment = { workspace = true, default-features = true }
 
 [features]
 default = ["std"]
@@ -34,9 +35,11 @@ runtime-benchmarks = [
 	"frame/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
 	"pallet-preimage/runtime-benchmarks",
+	"pallet-transaction-payment/runtime-benchmarks",
 ]
 try-runtime = [
 	"frame/try-runtime",
 	"pallet-balances/try-runtime",
 	"pallet-preimage/try-runtime",
+	"pallet-transaction-payment/try-runtime",
 ]

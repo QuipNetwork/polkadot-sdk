@@ -570,6 +570,8 @@ impl Decode for Assets {
 	}
 }
 
+/// Fails if an asset can't be converted, or if the converted assets aren't sorted, or an asset id
+/// is repeated, which decoding would reject.
 impl TryFrom<OldAssets> for Assets {
 	type Error = ();
 	fn try_from(old: OldAssets) -> Result<Self, ()> {
@@ -578,7 +580,7 @@ impl TryFrom<OldAssets> for Assets {
 			.into_iter()
 			.map(Asset::try_from)
 			.collect::<Result<Vec<_>, ()>>()?;
-		Ok(Assets(v))
+		Self::from_sorted_and_deduplicated(v)
 	}
 }
 
@@ -1012,6 +1014,41 @@ mod tests {
 	#[test]
 	fn conversion_works() {
 		let _: Assets = (Here, 1u128).into();
+	}
+
+	#[test]
+	fn converting_from_v4_rejects_duplicate_or_unsorted_assets() {
+		use super::*;
+		use crate::{v4, v5::WESTEND_GENESIS_HASH};
+		use alloc::vec;
+		let global = |network| v4::Location::new(2, [v4::Junction::GlobalConsensus(network)]);
+		let westend = global(v4::NetworkId::Westend);
+		let westend_by_genesis = global(v4::NetworkId::ByGenesis(WESTEND_GENESIS_HASH));
+		let rococo = global(v4::NetworkId::Rococo);
+
+		// Two different v4 assets that become the same v5 asset.
+		let colliding: v4::Assets =
+			vec![(westend.clone(), 10u128).into(), (westend_by_genesis, 9u128).into()].into();
+		assert_eq!(colliding.len(), 2);
+		assert_eq!(Assets::try_from(colliding), Err(()));
+
+		// Two v4 assets whose order flips: `Westend` sorts before `Rococo` in v4, but in v5 both
+		// are `ByGenesis` and Rococo's genesis hash sorts first.
+		let flipping: v4::Assets =
+			vec![(rococo.clone(), 10u128).into(), (westend.clone(), 10u128).into()].into();
+		assert_eq!(flipping.inner()[0].id, v4::AssetId(westend.clone()));
+		assert_eq!(Assets::try_from(flipping), Err(()));
+
+		// Each converts on its own, and assets that keep their order and ids convert together.
+		for location in [westend, rococo] {
+			let single: v4::Assets = vec![(location, 10u128).into()].into();
+			assert!(Assets::try_from(single).is_ok());
+		}
+		let kept: v4::Assets =
+			vec![(v4::Location::here(), 1u128).into(), (v4::Location::parent(), 2u128).into()]
+				.into();
+		let converted = Assets::try_from(kept).expect("order and ids are kept");
+		assert_eq!(converted, vec![(Here, 1u128).into(), (Parent, 2u128).into()].into());
 	}
 
 	#[test]

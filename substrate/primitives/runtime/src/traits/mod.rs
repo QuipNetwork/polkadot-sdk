@@ -32,7 +32,6 @@ use codec::{
 };
 #[doc(hidden)]
 pub use core::{fmt::Debug, marker::PhantomData};
-use impl_trait_for_tuples::impl_for_tuples;
 #[cfg(feature = "serde")]
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sp_application_crypto::AppCrypto;
@@ -151,6 +150,9 @@ impl Verify for sp_core::sr25519::Signature {
 impl Verify for sp_core::ecdsa::Signature {
 	type Signer = sp_core::ecdsa::Public;
 	fn verify<L: Lazy<[u8]>>(&self, mut msg: L, signer: &sp_core::ecdsa::Public) -> bool {
+		if !sp_core::ecdsa::is_signature_normalized(self.as_ref()) {
+			return false;
+		}
 		match sp_io::crypto::secp256k1_ecdsa_recover_compressed(
 			self.as_ref(),
 			&sp_io::hashing::blake2_256(msg.get()),
@@ -1136,9 +1138,7 @@ impl CheckEqual for sp_core::H256 {
 	#[cfg(not(feature = "std"))]
 	fn check_equal(&self, other: &Self) {
 		if self != other {
-			"Hash not equal".print();
-			self.as_bytes().print();
-			other.as_bytes().print();
+			log::error!("Hash not equal: given={:?}, expected={:?}", self, other);
 		}
 	}
 }
@@ -1154,9 +1154,7 @@ impl CheckEqual for super::generic::DigestItem {
 	#[cfg(not(feature = "std"))]
 	fn check_equal(&self, other: &Self) {
 		if self != other {
-			"DigestItem not equal".print();
-			(&Encode::encode(self)[..]).print();
-			(&Encode::encode(other)[..]).print();
+			log::error!("DigestItem not equal: given={:?}, expected={:?}", self, other);
 		}
 	}
 }
@@ -1595,6 +1593,8 @@ impl ExtensionPostDispatchWeightHandler<()> for () {
 /// A lazy call (module function and argument values) that can be executed via its `dispatch`
 /// method.
 pub trait Dispatchable {
+	/// Whether the call encodes the exact bytes it was decoded from.
+	const PRESERVES_ENCODED_BYTES: bool = false;
 	/// Every function call from your runtime has an origin, which specifies where the extrinsic was
 	/// generated from. In the case of a signed extrinsic (transaction), the origin contains an
 	/// identifier for the caller. The origin can be empty in the case of an inherent extrinsic.
@@ -1613,7 +1613,6 @@ pub trait Dispatchable {
 		+ Copy
 		+ Encode
 		+ Decode
-		+ Printable
 		+ ExtensionPostDispatchWeightHandler<Self::Info>;
 	/// Actually dispatch this call and return the result of it.
 	fn dispatch(self, origin: Self::RuntimeOrigin)
@@ -2015,6 +2014,18 @@ impl<'a, T: codec::Input> codec::Input for AppendZerosInput<'a, T> {
 			*i = 0;
 		}
 		Ok(())
+	}
+
+	fn descend_ref(&mut self) -> Result<(), codec::Error> {
+		self.0.descend_ref()
+	}
+
+	fn ascend_ref(&mut self) {
+		self.0.ascend_ref()
+	}
+
+	fn on_before_alloc_mem(&mut self, size: usize) -> Result<(), codec::Error> {
+		self.0.on_before_alloc_mem(size)
 	}
 }
 
@@ -2458,89 +2469,6 @@ macro_rules! impl_opaque_keys {
 	}
 }
 
-/// Trait for things which can be printed from the runtime.
-pub trait Printable {
-	/// Print the object.
-	fn print(&self);
-}
-
-impl<T: Printable> Printable for &T {
-	fn print(&self) {
-		(*self).print()
-	}
-}
-
-impl Printable for u8 {
-	fn print(&self) {
-		(*self as u64).print()
-	}
-}
-
-impl Printable for u32 {
-	fn print(&self) {
-		(*self as u64).print()
-	}
-}
-
-impl Printable for usize {
-	fn print(&self) {
-		(*self as u64).print()
-	}
-}
-
-impl Printable for u64 {
-	fn print(&self) {
-		sp_io::misc::print_num(*self);
-	}
-}
-
-impl Printable for &[u8] {
-	fn print(&self) {
-		sp_io::misc::print_hex(self);
-	}
-}
-
-impl<const N: usize> Printable for [u8; N] {
-	fn print(&self) {
-		sp_io::misc::print_hex(&self[..]);
-	}
-}
-
-impl Printable for &str {
-	fn print(&self) {
-		sp_io::misc::print_utf8(self.as_bytes());
-	}
-}
-
-impl Printable for bool {
-	fn print(&self) {
-		if *self {
-			"true".print()
-		} else {
-			"false".print()
-		}
-	}
-}
-
-impl Printable for sp_weights::Weight {
-	fn print(&self) {
-		self.ref_time().print()
-	}
-}
-
-impl Printable for () {
-	fn print(&self) {
-		"()".print()
-	}
-}
-
-#[impl_for_tuples(1, 12)]
-impl Printable for Tuple {
-	fn print(&self) {
-		for_tuples!( #( Tuple.print(); )* )
-	}
-}
-
 /// Something that can convert a [`BlockId`](crate::generic::BlockId) to a number or a hash.
 #[cfg(feature = "std")]
 pub trait BlockIdTo<Block: self::Block> {
@@ -2622,6 +2550,30 @@ mod tests {
 		sr25519,
 	};
 	use std::sync::Arc;
+
+	#[test]
+	fn append_zeros_input_respects_resource_limits() {
+		use codec::{DecodeLimit, MemTrackingInput};
+
+		let encoded = vec![1u8; 100].encode();
+
+		let mut input = &encoded[..];
+		let mut input = MemTrackingInput::new(&mut input, 50);
+		assert!(Vec::<u8>::decode(&mut AppendZerosInput::new(&mut input)).is_err());
+		let mut input = &encoded[..];
+		let mut input = MemTrackingInput::new(&mut input, 101);
+		assert_eq!(Vec::<u8>::decode(&mut AppendZerosInput::new(&mut input)), Ok(vec![1u8; 100]));
+
+		let encoded = 7u8.encode();
+		struct ViaAppendZeros(Box<Box<u8>>);
+		impl Decode for ViaAppendZeros {
+			fn decode<I: Input>(input: &mut I) -> Result<Self, codec::Error> {
+				Decode::decode(&mut AppendZerosInput::new(input)).map(Self)
+			}
+		}
+		assert!(ViaAppendZeros::decode_with_depth_limit(1, &mut &encoded[..]).is_err());
+		assert_eq!(**ViaAppendZeros::decode_with_depth_limit(2, &mut &encoded[..]).unwrap().0, 7);
+	}
 
 	macro_rules! signature_verify_test {
 		($algorithm:ident) => {
@@ -2759,6 +2711,13 @@ mod tests {
 	#[test]
 	fn ecdsa_verify_works() {
 		signature_verify_test!(ecdsa);
+
+		let msg = &b"test-message"[..];
+		let (pair, _) = ecdsa::Pair::generate();
+		let signature = pair.sign(msg);
+		let high_s_signature =
+			ecdsa::Signature::from_raw(crate::tests::make_high_s_signature(signature.as_ref()));
+		assert!(!high_s_signature.verify(msg, &pair.public()));
 	}
 
 	#[test]

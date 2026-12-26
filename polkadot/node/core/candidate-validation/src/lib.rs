@@ -116,6 +116,8 @@ pub struct Config {
 	pub pvf_prepare_workers_soft_max_num: usize,
 	/// The absolute number of pvf workers that can be spawned in the pvf prepare pool.
 	pub pvf_prepare_workers_hard_max_num: usize,
+	/// Enable logging for `PVFs`?
+	pub enable_pvf_logging: bool,
 }
 
 /// The candidate validation subsystem.
@@ -542,9 +544,10 @@ async fn run<Context>(
 		pvf_execute_workers_max_num,
 		pvf_prepare_workers_soft_max_num,
 		pvf_prepare_workers_hard_max_num,
+		enable_pvf_logging,
 	}: Config,
 ) -> SubsystemResult<()> {
-	let (mut validation_host, task) = polkadot_node_core_pvf::start(
+	let (validation_host, task) = polkadot_node_core_pvf::start(
 		polkadot_node_core_pvf::Config::new(
 			artifacts_cache_path,
 			node_version,
@@ -554,12 +557,27 @@ async fn run<Context>(
 			pvf_execute_workers_max_num,
 			pvf_prepare_workers_soft_max_num,
 			pvf_prepare_workers_hard_max_num,
+			enable_pvf_logging,
 		),
 		pvf_metrics,
 	)
 	.await?;
 	ctx.spawn_blocking("pvf-validation-host", task.boxed())?;
 
+	run_loop(ctx, keystore, metrics, validation_host).await
+}
+
+/// The main loop of the subsystem, generic over the validation backend so that tests can drive it.
+#[overseer::contextbounds(CandidateValidation, prefix = self::overseer)]
+async fn run_loop<Context, V>(
+	mut ctx: Context,
+	keystore: KeystorePtr,
+	metrics: Metrics,
+	mut validation_host: V,
+) -> SubsystemResult<()>
+where
+	V: ValidationBackend + Clone + Send + 'static,
+{
 	let mut tasks = FuturesUnordered::new();
 	let mut state = State::default();
 
@@ -638,7 +656,18 @@ async fn run<Context>(
 			futures::select! {
 				signal = ctx.recv_signal().fuse() => {
 					match signal {
-						Ok(OverseerSignal::ActiveLeaves(_)) => {},
+						// Apply leaves even at the task limit. The overseer delivers a request
+						// only after the leaves its sender has seen, and session params are
+						// fetched at `state.last_active_leaf`.
+						Ok(OverseerSignal::ActiveLeaves(update)) => {
+							handle_active_leaves_update(
+								ctx.sender(),
+								keystore.clone(),
+								&mut validation_host,
+								update,
+								&mut state,
+							).await
+						},
 						Ok(OverseerSignal::BlockFinalized(..)) => {},
 						Ok(OverseerSignal::Conclude) => return Ok(()),
 						Err(e) => return Err(SubsystemError::from(e)),

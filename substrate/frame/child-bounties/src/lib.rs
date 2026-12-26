@@ -197,11 +197,6 @@ pub mod pallet {
 		Canceled { index: BountyIndex, child_index: BountyIndex },
 	}
 
-	/// DEPRECATED: Replaced with `ParentTotalChildBounties` storage item keeping dedicated counts
-	/// for each parent bounty. Number of total child bounties. Will be removed in May 2025.
-	#[pallet::storage]
-	pub type ChildBountyCount<T: Config> = StorageValue<_, BountyIndex, ValueQuery>;
-
 	/// Number of active child bounties per parent bounty.
 	/// Map of parent bounty index to number of child bounties.
 	#[pallet::storage]
@@ -239,7 +234,7 @@ pub mod pallet {
 
 	/// The mapping of the child bounty ids from storage version `V0` to the new `V1` version.
 	///
-	/// The `V0` ids based on total child bounty count [`ChildBountyCount`]`. The `V1` version ids
+	/// The `V0` ids were based on a single total child-bounty count. The `V1` version ids are
 	/// based on the child bounty count per parent bounty [`ParentTotalChildBounties`].
 	/// The item intended solely for client convenience and not used in the pallet's core logic.
 	#[pallet::storage]
@@ -383,11 +378,12 @@ pub mod pallet {
 					// Ensure child-bounty curator fee is less than child-bounty value.
 					ensure!(fee < child_bounty.value, BountiesError::<T>::InvalidFee);
 
-					// Add child-bounty curator fee to the cumulative sum. To be
+					// Replace the child-bounty curator fee in the cumulative sum. To be
 					// subtracted from the parent bounty curator when claiming
-					// bounty.
+					// bounty. The previous fee is still part of the sum if a curator
+					// was proposed before and then unassigned.
 					ChildrenCuratorFees::<T>::mutate(parent_bounty_id, |value| {
-						*value = value.saturating_add(fee)
+						*value = value.saturating_sub(child_bounty.fee).saturating_add(fee)
 					});
 
 					// Update the child-bounty curator fee.
@@ -714,7 +710,8 @@ pub mod pallet {
 						// Make curator fee payment.
 						let child_bounty_account =
 							Self::child_bounty_account_id(parent_bounty_id, child_bounty_id);
-						let balance = T::Currency::free_balance(&child_bounty_account);
+						let balance =
+							pallet_bounties::Pallet::<T>::spendable_balance(&child_bounty_account);
 						let curator_fee = child_bounty.fee.min(balance);
 						let payout = balance.saturating_sub(curator_fee);
 
@@ -724,24 +721,20 @@ pub mod pallet {
 						let _ = T::Currency::unreserve(curator, child_bounty.curator_deposit);
 
 						// Make payout to child-bounty curator.
-						// Should not fail because curator fee is always less than bounty value.
-						let fee_transfer_result = T::Currency::transfer(
+						T::Currency::transfer(
 							&child_bounty_account,
 							curator,
 							curator_fee,
 							AllowDeath,
-						);
-						debug_assert!(fee_transfer_result.is_ok());
+						)?;
 
 						// Make payout to beneficiary.
-						// Should not fail.
-						let payout_transfer_result = T::Currency::transfer(
+						T::Currency::transfer(
 							&child_bounty_account,
 							beneficiary,
 							payout,
 							AllowDeath,
-						);
-						debug_assert!(payout_transfer_result.is_ok());
+						)?;
 
 						// Trigger the Claimed event.
 						Self::deposit_event(Event::<T>::Claimed {
@@ -804,10 +797,17 @@ pub mod pallet {
 				.map(Some)
 				.or_else(|_| T::RejectOrigin::ensure_origin(origin).map(|_| None))?;
 
-			// Ensure parent bounty exist, get parent curator.
-			let (parent_curator, _) = Self::ensure_bounty_active(parent_bounty_id)?;
-
-			ensure!(maybe_sender.map_or(true, |sender| parent_curator == sender), BadOrigin);
+			// A signed caller must be the active parent curator. `RejectOrigin` is
+			// allowed to force cleanup even after the parent leaves the active state.
+			if let Some(sender) = maybe_sender {
+				let (parent_curator, _) = Self::ensure_bounty_active(parent_bounty_id)?;
+				ensure!(parent_curator == sender, BadOrigin);
+			} else {
+				ensure!(
+					pallet_bounties::Bounties::<T>::contains_key(parent_bounty_id),
+					BountiesError::<T>::InvalidIndex,
+				);
+			}
 
 			Self::impl_close_child_bounty(parent_bounty_id, child_bounty_id)?;
 			Ok(())
@@ -936,14 +936,14 @@ impl<T: Config> Pallet<T> {
 					pallet_bounties::Pallet::<T>::bounty_account_id(parent_bounty_id);
 				let child_bounty_account =
 					Self::child_bounty_account_id(parent_bounty_id, child_bounty_id);
-				let balance = T::Currency::free_balance(&child_bounty_account);
-				let transfer_result = T::Currency::transfer(
+				let balance =
+					pallet_bounties::Pallet::<T>::spendable_balance(&child_bounty_account);
+				T::Currency::transfer(
 					&child_bounty_account,
 					&parent_bounty_account,
 					balance,
 					AllowDeath,
-				); // Should not fail; child bounty account gets this balance during creation.
-				debug_assert!(transfer_result.is_ok());
+				)?;
 
 				// Remove the child-bounty description.
 				ChildBountyDescriptionsV1::<T>::remove(parent_bounty_id, child_bounty_id);

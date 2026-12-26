@@ -57,10 +57,13 @@ pub struct ContractResult<R, Balance> {
 	///
 	/// # Note
 	///
-	/// This can only be different from [`Self::weight_consumed`] when weight pre charging
-	/// is used. Currently, only `seal_call_runtime` makes use of pre charging.
-	/// Additionally, any `seal_call` or `seal_instantiate` makes use of pre-charging
-	/// when a non-zero `weight_limit` argument is supplied.
+	/// This can be higher than [`Self::weight_consumed`] in the following cases:
+	/// - Nested calls: under the EIP-150 63/64 rule, each caller keeps part of its remaining
+	///   weight, so the retained weight is added on top of what each nested call needs.
+	/// - Weight pre-charging: an operation charges its worst-case weight up front and refunds the
+	///   unused part once its actual cost is known.
+	/// - Call stipends: a call that gets a stipend counts the whole stipend as required, even if
+	///   the callee uses less.
 	pub weight_required: Weight,
 	/// How much balance was paid by the origin into the contract's deposit account in order to
 	/// pay for storage.
@@ -69,9 +72,16 @@ pub struct ContractResult<R, Balance> {
 	/// is `Err`. This is because on error all storage changes are rolled back including the
 	/// payment of the deposit.
 	pub storage_deposit: StorageDeposit<Balance>,
-	/// The maximal storage deposit amount that occured at any time during the execution.
-	/// This can be higher than the final storage_deposit due to refunds
-	/// This is always a StorageDeposit::Charge(..)
+	/// The maximal storage deposit amount required at any time during the execution.
+	///
+	/// This can be higher than [`Self::storage_deposit`] in the following cases:
+	/// - Nested calls: under the EIP-150 63/64 rule, each caller keeps part of its remaining
+	///   deposit, so the retained deposit is added on top of what each nested call needs.
+	/// - Refunds: deposit charged and then refunded during the execution.
+	/// - Reverted calls: deposit charged by a nested call that reverted, which discards its
+	///   storage changes.
+	///
+	/// This is always a `StorageDeposit::Charge(..)`.
 	pub max_storage_deposit: StorageDeposit<Balance>,
 	/// The amount of Ethereum gas that has been consumed during execution.
 	pub gas_consumed: Balance,
@@ -112,10 +122,15 @@ where
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct EthTransactInfo<Balance> {
 	/// The amount of weight that was necessary to execute the transaction.
+	///
+	/// This is [`ContractResult::weight_required`].
 	pub weight_required: Weight,
 	/// Final storage deposit charged.
 	pub storage_deposit: Balance,
-	/// Maximal storage deposit charged at any time during execution.
+	/// Maximal storage deposit required at any time during execution.
+	///
+	/// This is [`ContractResult::max_storage_deposit`], or the worst-case deposit for the
+	/// transaction's authorizations if that is higher.
 	pub max_storage_deposit: Balance,
 	/// The weight and deposit equivalent in EVM Gas.
 	pub eth_gas: U256,
@@ -457,6 +472,15 @@ pub struct ExecConfig<T: Config> {
 	/// Whether this configuration was created for a dry-run execution.
 	/// Use to enable logic that should only run in dry-run mode.
 	pub is_dry_run: Option<DryRunConfigurations<MomentOf<T>>>,
+	/// Whether the dispatchable's weight already paid for reading the called contract's mapping
+	/// and contract info, and both sides of the transfer when the call moves value.
+	///
+	/// When set, these entries are added to the access list, so later accesses to them are
+	/// charged hot.
+	///
+	/// A dry run must set it exactly when the dispatch it estimates does. A different access list
+	/// changes what the execution is charged, and the estimate can end up below the real cost.
+	pub first_frame_reads_paid: bool,
 	/// An optional mock handler that can be used to override certain behaviors.
 	/// This is primarily used for testing purposes and should be `None` in production
 	/// environments.
@@ -476,6 +500,7 @@ impl<T: Config> ExecConfig<T> {
 			collect_deposit_from_hold: None,
 			effective_gas_price: None,
 			is_dry_run: None,
+			first_frame_reads_paid: false,
 			mock_handler: None,
 			test_env_transient_storage: None,
 		}
@@ -488,6 +513,7 @@ impl<T: Config> ExecConfig<T> {
 			effective_gas_price: None,
 			mock_handler: None,
 			is_dry_run: None,
+			first_frame_reads_paid: false,
 			test_env_transient_storage: None,
 		}
 	}
@@ -500,6 +526,7 @@ impl<T: Config> ExecConfig<T> {
 			effective_gas_price: Some(effective_gas_price),
 			mock_handler: None,
 			is_dry_run: None,
+			first_frame_reads_paid: false,
 			test_env_transient_storage: None,
 		}
 	}
@@ -508,6 +535,14 @@ impl<T: Config> ExecConfig<T> {
 	pub fn with_dry_run(mut self, timestamp_override: impl Into<Option<MomentOf<T>>>) -> Self {
 		self.is_dry_run =
 			Some(DryRunConfigurations { timestamp_override: timestamp_override.into() });
+		self
+	}
+
+	/// Returns this config with [`Self::first_frame_reads_paid`] set.
+	///
+	/// Only use it when the dispatchable's weight already paid for the reads that field lists.
+	pub fn with_first_frame_reads_paid(mut self) -> Self {
+		self.first_frame_reads_paid = true;
 		self
 	}
 
@@ -530,6 +565,7 @@ impl<T: Config> ExecConfig<T> {
 			collect_deposit_from_hold: self.collect_deposit_from_hold,
 			effective_gas_price: self.effective_gas_price,
 			is_dry_run: self.is_dry_run.clone(),
+			first_frame_reads_paid: self.first_frame_reads_paid,
 			mock_handler: None,
 			test_env_transient_storage: None,
 		}

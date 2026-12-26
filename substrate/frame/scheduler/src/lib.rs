@@ -89,7 +89,7 @@ use alloc::{boxed::Box, vec::Vec};
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use core::{borrow::Borrow, cmp::Ordering, marker::PhantomData};
 use frame_support::{
-	dispatch::{DispatchResult, GetDispatchInfo, Parameter, RawOrigin},
+	dispatch::{CachedCall, DispatchResult, GetDispatchInfo, Parameter, RawOrigin},
 	ensure,
 	traits::{
 		schedule::{self, DispatchTime, MaybeHashed},
@@ -460,7 +460,7 @@ pub mod pallet {
 			when: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -469,7 +469,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -496,7 +496,7 @@ pub mod pallet {
 			when: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -506,7 +506,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -529,7 +529,7 @@ pub mod pallet {
 			after: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -538,7 +538,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -552,7 +552,7 @@ pub mod pallet {
 			after: BlockNumberFor<T>,
 			maybe_periodic: Option<schedule::Period<BlockNumberFor<T>>>,
 			priority: schedule::Priority,
-			call: Box<<T as Config>::RuntimeCall>,
+			call: Box<CachedCall<<T as Config>::RuntimeCall>>,
 		) -> DispatchResult {
 			T::ScheduleOrigin::ensure_origin(origin.clone())?;
 			let origin = <T as Config>::RuntimeOrigin::from(origin);
@@ -562,7 +562,7 @@ pub mod pallet {
 				maybe_periodic,
 				priority,
 				origin.caller().clone(),
-				T::Preimages::bound(*call)?,
+				T::Preimages::bound((*call).into_inner())?,
 			)?;
 			Ok(())
 		}
@@ -580,7 +580,8 @@ pub mod pallet {
 		/// original task's configuration, but will have a lower value for `remaining` than the
 		/// original `total_retries`.
 		///
-		/// This call **cannot** be used to set a retry configuration for a named task.
+		/// This call **cannot** be used to set a retry configuration for a named task; it fails
+		/// with [`Error::Named`]. Use [`Pallet::set_retry_named`] for those.
 		#[pallet::call_index(6)]
 		#[pallet::weight(<T as Config>::WeightInfo::set_retry())]
 		pub fn set_retry(
@@ -598,6 +599,8 @@ pub mod pallet {
 				.and_then(Option::as_ref)
 				.ok_or(Error::<T>::NotFound)?;
 			Self::ensure_privilege(origin.caller(), &scheduled.origin)?;
+			// Named tasks must go through `set_retry_named`.
+			ensure!(scheduled.maybe_id.is_none(), Error::<T>::Named);
 			Retries::<T>::insert(
 				(when, index),
 				RetryConfig { total_retries: retries, remaining: retries, period },
@@ -651,6 +654,10 @@ pub mod pallet {
 		}
 
 		/// Removes the retry configuration of a task.
+		///
+		/// Unlike [`Pallet::set_retry`], this accepts named tasks too: dropping a retry
+		/// configuration is always safe, and configurations left by older runtimes still need a
+		/// way out. The `RetryCancelled` event therefore carries `id: None` even for a named task.
 		#[pallet::call_index(8)]
 		#[pallet::weight(<T as Config>::WeightInfo::cancel_retry())]
 		pub fn cancel_retry(

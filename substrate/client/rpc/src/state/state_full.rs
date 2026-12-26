@@ -18,20 +18,30 @@
 
 //! State API backend for full nodes.
 
-use std::{collections::HashMap, marker::PhantomData, sync::Arc, time::Duration};
+use std::{
+	collections::{HashMap, HashSet},
+	marker::PhantomData,
+	sync::Arc,
+	time::Duration,
+};
 
 use super::{
 	client_err,
 	error::{Error, Result},
+	utils::{spawn_blocking_with_timeout, IsTimedOut, ResponseBudget},
 	ChildStateBackend, StateBackend,
 };
 use crate::{
 	utils::{spawn_subscription_task, BoundedVecDeque, PendingSubscription},
-	DenyUnsafe, SubscriptionTaskExecutor,
+	DenyUnsafe, MaxResponseSize, SubscriptionTaskExecutor,
 };
 
 use futures::{future, stream, StreamExt};
-use jsonrpsee::{core::async_trait, types::ErrorObject, PendingSubscriptionSink};
+use jsonrpsee::{
+	core::async_trait,
+	types::{ErrorObject, SubscriptionId, SubscriptionPayload, SubscriptionResponse},
+	PendingSubscriptionSink,
+};
 use sc_client_api::{
 	Backend, BlockBackend, BlockchainEvents, CallExecutor, ExecutorProvider, ProofProvider,
 	StorageProvider,
@@ -55,6 +65,45 @@ use sp_version::RuntimeVersion;
 
 /// The maximum time allowed for an RPC call when running without unsafe RPC enabled.
 const MAXIMUM_SAFE_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Removes repeated keys, keeping the first occurrence of each.
+fn dedup_keys(keys: Vec<StorageKey>) -> Vec<StorageKey> {
+	let mut seen = HashSet::with_capacity(keys.len());
+	keys.into_iter().filter(|key| seen.insert(key.clone())).collect()
+}
+
+/// Builds the read proof of `keys` at `block` from the proof nodes `prove` returns per key.
+///
+/// Fails as soon as the proof doesn't fit into `max_response_size`.
+fn read_proof_within_budget<Block: BlockT, Nodes: IntoIterator<Item = Vec<u8>>>(
+	block: Block::Hash,
+	keys: Vec<StorageKey>,
+	max_response_size: MaxResponseSize,
+	mut prove: impl FnMut(&[u8]) -> ClientResult<Nodes>,
+) -> Result<ReadProof<Block::Hash>> {
+	let mut budget = ResponseBudget::new(max_response_size);
+	let mut read_proof = ReadProof { at: block, proof: Vec::new() };
+	let envelope_size =
+		serde_json::to_vec(&read_proof).map_err(|e| Error::Client(Box::new(e)))?.len();
+	budget.consume_bytes(envelope_size)?;
+
+	// The proof of all keys is the union of the nodes of the proofs of the single keys.
+	let mut nodes = HashSet::new();
+	for key in dedup_keys(keys) {
+		for node in prove(&key.0).map_err(client_err)? {
+			if nodes.contains(&node) {
+				continue;
+			}
+			// The comma separating the node from the previous one.
+			budget.consume_bytes(if nodes.is_empty() { 0 } else { 1 })?;
+			budget.consume_hex(&node)?;
+			nodes.insert(node);
+		}
+	}
+
+	read_proof.proof = nodes.into_iter().map(Into::into).collect();
+	Ok(read_proof)
+}
 
 /// Ranges to query in `state_queryStorage`.
 struct QueryStorageRange<Block: BlockT> {
@@ -144,13 +193,56 @@ where
 		Ok(QueryStorageRange { hashes })
 	}
 
+	/// Builds the initial notification of `state_subscribeStorage` from the values of `keys` at
+	/// the best block.
+	///
+	/// Fails as soon as the notification doesn't fit into `max_response_size` or the read timed
+	/// out.
+	fn initial_storage_changes(
+		client: &Client,
+		keys: Vec<StorageKey>,
+		method: &str,
+		subscription: SubscriptionId,
+		max_response_size: MaxResponseSize,
+		is_timed_out: &IsTimedOut,
+	) -> Result<StorageChangeSet<Block::Hash>> {
+		let block = client.info().best_hash;
+		let mut initial = StorageChangeSet { block, changes: Vec::new() };
+		let mut budget = ResponseBudget::new(max_response_size);
+
+		// The notification without any changes.
+		let envelope = SubscriptionResponse::new(
+			method.into(),
+			SubscriptionPayload { subscription, result: &initial },
+		);
+		let envelope_size =
+			serde_json::to_vec(&envelope).map_err(|e| Error::Client(Box::new(e)))?.len();
+		budget.consume_bytes(envelope_size)?;
+		// The commas between the changes.
+		budget.consume_bytes(keys.len().saturating_sub(1))?;
+
+		for key in keys {
+			is_timed_out.check_if_timed_out().map_err(|e| Error::Client(Box::new(e)))?;
+			budget.consume_bytes(b"[,]".len())?;
+			budget.consume_hex(&key.0)?;
+			let value = client.storage(block, &key).ok().flatten();
+			budget.consume_value(value.as_ref())?;
+			initial.changes.push((key, value));
+		}
+
+		Ok(initial)
+	}
+
 	/// Iterates through range.unfiltered_range and check each block for changes of keys' values.
+	///
+	/// Fails as soon as the changes don't fit into `budget`.
 	fn query_storage_unfiltered(
 		&self,
 		range: &QueryStorageRange<Block>,
 		keys: &[StorageKey],
 		last_values: &mut HashMap<StorageKey, Option<StorageData>>,
 		changes: &mut Vec<StorageChangeSet<Block::Hash>>,
+		budget: &mut ResponseBudget,
 	) -> Result<()> {
 		for block_hash in &range.hashes {
 			let mut block_changes = StorageChangeSet { block: *block_hash, changes: Vec::new() };
@@ -163,6 +255,9 @@ where
 					}
 				};
 				if has_changed {
+					budget.consume_bytes(b"[,]".len())?;
+					budget.consume_hex(&key.0)?;
+					budget.consume_value(data.as_ref())?;
 					block_changes.changes.push((key.clone(), data.clone()));
 				}
 				last_values.insert(key.clone(), data);
@@ -345,12 +440,22 @@ where
 		from: Block::Hash,
 		to: Option<Block::Hash>,
 		keys: Vec<StorageKey>,
+		max_response_size: MaxResponseSize,
 	) -> std::result::Result<Vec<StorageChangeSet<Block::Hash>>, Error> {
 		let call_fn = move || {
 			let range = self.query_storage_range(from, to)?;
+			// Repeated keys don't change the result.
+			let keys = dedup_keys(keys);
 			let mut changes = Vec::new();
 			let mut last_values = HashMap::new();
-			self.query_storage_unfiltered(&range, &keys, &mut last_values, &mut changes)?;
+			let mut budget = ResponseBudget::new(max_response_size);
+			self.query_storage_unfiltered(
+				&range,
+				&keys,
+				&mut last_values,
+				&mut changes,
+				&mut budget,
+			)?;
 			Ok(changes)
 		};
 		call_fn()
@@ -360,24 +465,24 @@ where
 		&self,
 		keys: Vec<StorageKey>,
 		at: Option<Block::Hash>,
+		max_response_size: MaxResponseSize,
 	) -> std::result::Result<Vec<StorageChangeSet<Block::Hash>>, Error> {
 		let at = at.unwrap_or_else(|| self.client.info().best_hash);
-		self.query_storage(at, Some(at), keys)
+		self.query_storage(at, Some(at), keys, max_response_size)
 	}
 
 	fn read_proof(
 		&self,
 		block: Option<Block::Hash>,
 		keys: Vec<StorageKey>,
+		max_response_size: MaxResponseSize,
 	) -> std::result::Result<ReadProof<Block::Hash>, Error> {
-		self.block_or_best(block)
-			.and_then(|block| {
-				self.client
-					.read_proof(block, &mut keys.iter().map(|key| key.0.as_ref()))
-					.map(|proof| proof.into_iter_nodes().map(|node| node.into()).collect())
-					.map(|proof| ReadProof { at: block, proof })
-			})
-			.map_err(client_err)
+		let block = self.block_or_best(block).map_err(client_err)?;
+		read_proof_within_budget::<Block, _>(block, keys, max_response_size, |key| {
+			self.client
+				.read_proof(block, &mut std::iter::once(key))
+				.map(|proof| proof.into_iter_nodes())
+		})
 	}
 
 	fn subscribe_runtime_version(&self, pending: PendingSubscriptionSink) {
@@ -428,6 +533,7 @@ where
 		pending: PendingSubscriptionSink,
 		keys: Option<Vec<StorageKey>>,
 		deny_unsafe: DenyUnsafe,
+		max_response_size: MaxResponseSize,
 	) {
 		if keys.is_none() {
 			if let Err(err) = deny_unsafe.check_if_safe() {
@@ -435,6 +541,9 @@ where
 				return;
 			}
 		}
+
+		// Changes are notified once per key, also when the key was passed more than once.
+		let keys = keys.map(dedup_keys);
 
 		let stream = match self.client.storage_changes_notification_stream(keys.as_deref(), None) {
 			Ok(stream) => stream,
@@ -447,17 +556,32 @@ where
 			},
 		};
 
-		let initial = stream::iter(keys.map(|keys| {
-			let block = self.client.info().best_hash;
-			let changes = keys
-				.into_iter()
-				.map(|key| {
-					let v = self.client.storage(block, &key).ok().flatten();
-					(key, v)
-				})
-				.collect();
-			StorageChangeSet { block, changes }
-		}));
+		let client = self.client.clone();
+		let method = pending.method_name().to_owned();
+		let subscription = pending.subscription_id();
+		let timeout = match deny_unsafe {
+			DenyUnsafe::Yes => Some(MAXIMUM_SAFE_RPC_CALL_TIMEOUT),
+			DenyUnsafe::No => None,
+		};
+		let initial = async move {
+			// Without keys there is no initial notification.
+			let Some(keys) = keys.filter(|keys| !keys.is_empty()) else { return Ok(None) };
+
+			// Reading storage blocks, so it must not run on the async threads.
+			spawn_blocking_with_timeout(timeout, move |is_timed_out| {
+				Ok(Self::initial_storage_changes(
+					&client,
+					keys,
+					&method,
+					subscription,
+					max_response_size,
+					&is_timed_out,
+				))
+			})
+			.await
+			.map_err(|e| Error::Client(Box::new(e)))?
+			.map(Some)
+		};
 
 		let storage_stream = stream.map(|storage_notif| StorageChangeSet {
 			block: storage_notif.block,
@@ -468,14 +592,19 @@ where
 				.collect(),
 		});
 
-		let stream = initial
-			.chain(storage_stream)
-			.filter(|storage| future::ready(!storage.changes.is_empty()));
+		spawn_subscription_task(&self.executor, async move {
+			let initial = match initial.await {
+				Ok(initial) => initial,
+				Err(err) => return pending.reject(err).await,
+			};
+			let stream = stream::iter(initial)
+				.chain(storage_stream)
+				.filter(|storage| future::ready(!storage.changes.is_empty()));
 
-		spawn_subscription_task(
-			&self.executor,
-			PendingSubscription::from(pending).pipe_from_stream(stream, BoundedVecDeque::default()),
-		);
+			PendingSubscription::from(pending)
+				.pipe_from_stream(stream, BoundedVecDeque::default())
+				.await
+		});
 	}
 
 	fn trace_block(
@@ -543,25 +672,18 @@ where
 		block: Option<Block::Hash>,
 		storage_key: PrefixedStorageKey,
 		keys: Vec<StorageKey>,
+		max_response_size: MaxResponseSize,
 	) -> std::result::Result<ReadProof<Block::Hash>, Error> {
-		self.block_or_best(block)
-			.and_then(|block| {
-				let child_info = match ChildType::from_prefixed_key(&storage_key) {
-					Some((ChildType::ParentKeyId, storage_key)) => {
-						ChildInfo::new_default(storage_key)
-					},
-					None => return Err(sp_blockchain::Error::InvalidChildStorageKey),
-				};
-				self.client
-					.read_child_proof(
-						block,
-						&child_info,
-						&mut keys.iter().map(|key| key.0.as_ref()),
-					)
-					.map(|proof| proof.into_iter_nodes().map(|node| node.into()).collect())
-					.map(|proof| ReadProof { at: block, proof })
-			})
-			.map_err(client_err)
+		let child_info = match ChildType::from_prefixed_key(&storage_key) {
+			Some((ChildType::ParentKeyId, storage_key)) => ChildInfo::new_default(storage_key),
+			None => return Err(client_err(sp_blockchain::Error::InvalidChildStorageKey)),
+		};
+		let block = self.block_or_best(block).map_err(client_err)?;
+		read_proof_within_budget::<Block, _>(block, keys, max_response_size, |key| {
+			self.client
+				.read_child_proof(block, &child_info, &mut std::iter::once(key))
+				.map(|proof| proof.into_iter_nodes())
+		})
 	}
 
 	fn storage_keys(
@@ -636,6 +758,7 @@ where
 		block: Option<Block::Hash>,
 		storage_key: PrefixedStorageKey,
 		keys: Vec<StorageKey>,
+		max_response_size: MaxResponseSize,
 	) -> std::result::Result<Vec<Option<StorageData>>, Error> {
 		let child_info = if let Some((ChildType::ParentKeyId, storage_key)) =
 			ChildType::from_prefixed_key(&storage_key)
@@ -646,10 +769,16 @@ where
 		};
 		let block = self.block_or_best(block).map_err(client_err)?;
 		let client = self.client.clone();
+		let mut budget = ResponseBudget::new(max_response_size);
+		// The brackets of the result and the commas between its entries.
+		budget.consume_bytes(b"[]".len() + keys.len().saturating_sub(1))?;
 
 		keys.into_iter()
 			.map(move |key| {
-				client.clone().child_storage(block, &child_info, &key).map_err(client_err)
+				let value =
+					client.clone().child_storage(block, &child_info, &key).map_err(client_err)?;
+				budget.consume_value(value.as_ref())?;
+				Ok(value)
 			})
 			.collect()
 	}

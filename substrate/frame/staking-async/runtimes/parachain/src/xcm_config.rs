@@ -22,6 +22,7 @@ use super::{
 	StakingAdmin, ToRococoXcmRouter, TransactionByteFee, Treasurer, TrustBackedAssetsInstance,
 	Uniques, WeightToFee, XcmpQueue,
 };
+use crate::governance::TreasuryInteriorLocation;
 use assets_common::{
 	matching::{FromSiblingParachain, IsForeignConcreteAsset, ParentLocation},
 	TrustBackedAssetsAsLocation,
@@ -42,7 +43,7 @@ use parachains_common::xcm_config::{
 };
 use polkadot_parachain_primitives::primitives::Sibling;
 use polkadot_runtime_common::xcm_sender::ExponentialPrice;
-use sp_runtime::traits::{AccountIdConversion, ConvertInto, TryConvertInto};
+use sp_runtime::traits::{ConvertInto, TryConvertInto};
 use westend_runtime_constants::{
 	system_parachain::COLLECTIVES_ID, xcm::body::FELLOWSHIP_ADMIN_INDEX,
 };
@@ -81,9 +82,12 @@ parameter_types! {
 		PalletInstance(<PoolAssets as PalletInfoAccess>::index() as u8).into();
 	pub UniquesPalletLocation: Location =
 		PalletInstance(<Uniques as PalletInfoAccess>::index() as u8).into();
+	/// `PayOverXcm` charges treasury payout delivery fees from this location. No converter
+	/// maps it to an account, so it must stay in `WaivedLocations`.
+	pub TreasuryLocation: Location = TreasuryInteriorLocation::get().into();
 	pub CheckingAccount: AccountId = PolkadotXcm::check_account();
 	pub StakingPot: AccountId = CollatorSelection::account_id();
-	pub DapBufferAccount: AccountId = crate::staking::DapPalletId::get().into_account_truncating();
+	pub DapStagingAccount: AccountId = pallet_dap::Pallet::<Runtime>::staging_account();
 }
 
 /// Type for specifying how a `Location` can be converted into an `AccountId`. This is used
@@ -345,6 +349,7 @@ pub type WaivedLocations = (
 	FellowshipEntities,
 	AmbassadorEntities,
 	LocalPlurality,
+	Equals<TreasuryLocation>,
 );
 
 /// Cases where a remote origin is accepted as trusted Teleporter for a given asset:
@@ -444,7 +449,7 @@ impl xcm_executor::Config for XcmConfig {
 	type AssetExchanger = PoolAssetsExchanger;
 	type FeeManager = XcmFeeManagerFromComponents<
 		WaivedLocations,
-		SendXcmFeeToAccount<Self::AssetTransactor, DapBufferAccount>,
+		SendXcmFeeToAccount<Self::AssetTransactor, DapStagingAccount>,
 	>;
 	type MessageExporter = ();
 	type UniversalAliases =
@@ -561,6 +566,7 @@ impl pallet_xcm::Config for Runtime {
 	type CurrencyMatcher = ();
 	type TrustedLockers = ();
 	type SovereignAccountOf = LocationToAccountId;
+	type TrapAccountLocation = pallet_xcm::AccountId32TrapLocation;
 	type MaxLockers = ConstU32<8>;
 	type WeightInfo = crate::weights::pallet_xcm::WeightInfo<Runtime>;
 	type AdminOrigin = EnsureRoot<AccountId>;
@@ -754,5 +760,28 @@ pub mod bridging {
 				});
 			Some(alias.expect("we expect here BridgeHubWestend to Rococo mapping at least"))
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use xcm_executor::traits::{FeeManager, FeeReason};
+
+	#[test]
+	fn treasury_location_delivery_fees_are_waived() {
+		sp_io::TestExternalities::default().execute_with(|| {
+			// GIVEN the location `PayOverXcm` charges treasury payout delivery fees from
+			let treasury = TreasuryLocation::get();
+
+			// WHEN the fee manager decides whether to charge it
+			let waived = <XcmConfig as xcm_executor::Config>::FeeManager::is_waived(
+				Some(&treasury),
+				FeeReason::ChargeFees,
+			);
+
+			// THEN it is waived, as no account backs that location
+			assert!(waived);
+		});
 	}
 }

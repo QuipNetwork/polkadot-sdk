@@ -56,7 +56,6 @@ rules:
     type: basic
     condition:
       include:
-        - ^substrate/frame/contracts/.*
         - ^substrate/frame/revive/.*
     minApprovals: 1
     teams:

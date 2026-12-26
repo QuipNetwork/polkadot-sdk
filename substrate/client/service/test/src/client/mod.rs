@@ -21,12 +21,15 @@ use codec::{Decode, Encode, Joiner};
 use futures::executor::block_on;
 use sc_block_builder::BlockBuilderBuilder;
 use sc_client_api::{
-	in_mem, Backend as BackendT, BlockBackend, BlockchainEvents, ExecutorProvider,
-	FinalityNotifications, HeaderBackend, StorageProvider,
+	in_mem,
+	partial_state::{PartialStateTarget, StateSyncChunkFor},
+	Backend as BackendT, BlockBackend, BlockchainEvents, ExecutorProvider, FinalityNotifications,
+	HeaderBackend, PartialStateImport, ProofProvider, StorageProvider,
 };
 use sc_client_db::{Backend, BlocksPruning, DatabaseSettings, DatabaseSource, PruningMode};
 use sc_consensus::{
 	BlockCheckParams, BlockImport, BlockImportParams, ForkChoiceStrategy, ImportResult,
+	StateAction, StorageChanges,
 };
 use sc_executor::WasmExecutor;
 use sc_service::client::{new_with_backend, Client, LocalCallExecutor};
@@ -43,7 +46,11 @@ use sp_state_machine::{
 	InMemoryBackend, OverlayedChanges, StateMachine,
 };
 use sp_storage::{ChildInfo, StorageKey};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+	collections::HashSet,
+	sync::Arc,
+	time::{Duration, Instant},
+};
 use substrate_test_runtime::TestAPI;
 use substrate_test_runtime_client::{
 	runtime::{
@@ -55,6 +62,7 @@ use substrate_test_runtime_client::{
 	TestClientBuilder, TestClientBuilderExt,
 };
 
+mod check_inherents;
 mod db;
 
 const TEST_ENGINE_ID: ConsensusEngineId = *b"TEST";
@@ -88,6 +96,7 @@ fn construct_block(
 		&mut Default::default(),
 		&runtime_code,
 		CallContext::Onchain { import: false },
+		substrate_test_runtime::VERSION.state_version(),
 	)
 	.execute()
 	.unwrap();
@@ -102,6 +111,7 @@ fn construct_block(
 			&mut Default::default(),
 			&runtime_code,
 			CallContext::Onchain { import: false },
+			substrate_test_runtime::VERSION.state_version(),
 		)
 		.execute()
 		.unwrap();
@@ -116,6 +126,7 @@ fn construct_block(
 		&mut Default::default(),
 		&runtime_code,
 		CallContext::Onchain { import: false },
+		substrate_test_runtime::VERSION.state_version(),
 	)
 	.execute()
 	.unwrap();
@@ -187,6 +198,7 @@ fn construct_genesis_should_work_with_native() {
 		&mut Default::default(),
 		&runtime_code,
 		CallContext::Onchain { import: false },
+		substrate_test_runtime::VERSION.state_version(),
 	)
 	.execute()
 	.unwrap();
@@ -219,6 +231,7 @@ fn construct_genesis_should_work_with_wasm() {
 		&mut Default::default(),
 		&runtime_code,
 		CallContext::Onchain { import: false },
+		substrate_test_runtime::VERSION.state_version(),
 	)
 	.execute()
 	.unwrap();
@@ -2339,4 +2352,166 @@ fn finalize_after_best_block_updates_best() {
 
 	assert_eq!(client.chain_info().finalized_hash, a3.hash());
 	assert_eq!(client.chain_info().best_hash, a3.hash());
+}
+
+#[test]
+fn execution_proof_works() {
+	// The uncapped path: no execution timeout.
+	let client = substrate_test_runtime_client::new();
+
+	// The method must read storage for the recorded proof to be non-empty.
+	let (result, proof) = client
+		.execution_proof(client.chain_info().genesis_hash, "TestAPI_get_block_number", &[], None)
+		.unwrap();
+
+	assert!(!result.is_empty());
+	assert!(!proof.is_empty());
+}
+
+#[test]
+fn execution_proof_with_generous_timeout_works() {
+	// A generous timeout must not interfere: the call is routed through the interruptible
+	// runtime (including waiting for its background compilation) and succeeds.
+	let client = substrate_test_runtime_client::new();
+
+	// The method must read storage for the recorded proof to be non-empty.
+	let (result, proof) = client
+		.execution_proof(
+			client.chain_info().genesis_hash,
+			"TestAPI_get_block_number",
+			&[],
+			Some(Duration::from_secs(60)),
+		)
+		.unwrap();
+
+	assert!(!result.is_empty());
+	assert!(!proof.is_empty());
+}
+
+#[test]
+fn execution_proof_timeout_interrupts_runtime_call() {
+	let client = substrate_test_runtime_client::new();
+	let timeout = Duration::from_millis(300);
+
+	let started = Instant::now();
+	let error = client
+		.execution_proof(client.chain_info().genesis_hash, "TestAPI_spin", &[], Some(timeout))
+		.unwrap_err();
+
+	assert!(started.elapsed() >= timeout);
+	assert!(error.to_string().contains("Execution timed out"), "{error}");
+}
+
+/// Builds block `#1` containing a transfer, so the header commits to a non-empty
+/// `extrinsics_root`.
+fn block_with_transfer(
+	client: &substrate_test_runtime_client::TestClient,
+) -> sc_block_builder::BuiltBlock<Block> {
+	let mut builder = BlockBuilderBuilder::new(client)
+		.on_parent_block(client.chain_info().genesis_hash)
+		.with_parent_block_number(0)
+		.build()
+		.unwrap();
+	builder
+		.push_transfer(Transfer {
+			from: Sr25519Keyring::Alice.into(),
+			to: Sr25519Keyring::Ferdie.into(),
+			amount: 1 * DOLLARS,
+			nonce: 0,
+		})
+		.unwrap();
+	builder.build().unwrap()
+}
+
+/// Imports block `#1` using the client and the state action returned by `prepare`, once with
+/// the genuine body and once with a body that does not match the header's `extrinsics_root`.
+/// The block is never executed, so the client itself must reject the forged body.
+///
+/// `prepare` gets the fresh client the block was built on and returns the client to import
+/// into: the same one, or another it prepared.
+fn assert_forged_body_rejected_without_execution(
+	prepare: impl Fn(
+		substrate_test_runtime_client::TestClient,
+		&Header,
+		sc_block_builder::BuiltBlock<Block>,
+	) -> (substrate_test_runtime_client::TestClient, StateAction<Block>),
+) {
+	// Signatures are randomized, so every built block has a different hash.
+	let import = |forge_body: bool| {
+		let client = substrate_test_runtime_client::new();
+		let built = block_with_transfer(&client);
+		let (header, genuine_body) = built.block.clone().deconstruct();
+		assert!(!genuine_body.is_empty());
+		let (client, state_action) = prepare(client, &header, built);
+		let hash = header.hash();
+		let mut import = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header);
+		import.body = Some(if forge_body { Vec::new() } else { genuine_body.clone() });
+		import.state_action = state_action;
+		import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+		let result = block_on(client.import_block(import));
+		(client, result, hash, genuine_body)
+	};
+
+	// Sanity check: the genuine body is imported.
+	let (client, result, hash, genuine_body) = import(false);
+	assert!(matches!(result, Ok(ImportResult::Imported(_))), "{result:?}");
+	assert_eq!(client.body(hash).unwrap(), Some(genuine_body));
+
+	// The forged body must not be imported under the genuine header.
+	let (client, result, hash, _) = import(true);
+	assert!(
+		!matches!(result, Ok(ImportResult::Imported(_))),
+		"Body not matching `extrinsics_root` was imported: {result:?}",
+	);
+	assert_eq!(client.body(hash).unwrap(), None);
+}
+
+/// Gap sync imports blocks with `skip_execution: true` and no state.
+#[test]
+fn forged_body_is_rejected_when_execution_is_skipped() {
+	assert_forged_body_rejected_without_execution(|client, _, _| (client, StateAction::Skip));
+}
+
+/// Warp/state sync writes the state of the target block to the database first, then imports
+/// the block with `StorageChanges::Import`.
+#[test]
+fn forged_body_is_rejected_when_importing_state() {
+	assert_forged_body_rejected_without_execution(|remote, header, built| {
+		let hash = header.hash();
+		let state_root = *header.state_root();
+		// The client the block was built on serves the state, as a peer does.
+		block_on(remote.import(BlockOrigin::Own, built.block)).unwrap();
+
+		// A state sync only runs on a database that holds no block state.
+		let client = TestClientBuilder::new().set_no_genesis().build();
+		let target =
+			PartialStateTarget { header: header.clone(), body: None, justifications: None };
+		block_on(client.begin_partial_state(target))
+			.expect("The task that records the target finishes")
+			.unwrap();
+
+		let (proof, _) = remote.read_proof_collection(hash, &[], usize::MAX).unwrap();
+		let (values, depth, nodes) = client.verify_range_proof(state_root, proof, &[]).unwrap();
+		assert_eq!(depth, 0, "The whole state fits in one chunk");
+		client
+			.import_partial_state(&StateSyncChunkFor::<Block> {
+				block_hash: hash,
+				state_root,
+				nodes,
+				start: Vec::new(),
+				end: None,
+				child_trie_copies: values.child_trie_copies(),
+			})
+			.unwrap();
+
+		(client, StateAction::ApplyChanges(StorageChanges::Import))
+	});
+}
+
+/// Locally built blocks are imported with the storage changes of the block builder.
+#[test]
+fn forged_body_is_rejected_when_applying_storage_changes() {
+	assert_forged_body_rejected_without_execution(|client, _, built| {
+		(client, StateAction::ApplyChanges(StorageChanges::Changes(built.storage_changes)))
+	});
 }

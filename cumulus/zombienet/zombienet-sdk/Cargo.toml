@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
+bs58 = { features = ["alloc"], workspace = true, default-features = true }
 env_logger = { workspace = true }
 log = { workspace = true }
 polkadot-primitives = { workspace = true, default-features = true }
@@ -21,6 +22,8 @@ zombienet-orchestrator = { workspace = true }
 zombienet-configuration = { workspace = true }
 cumulus-zombienet-sdk-helpers = { workspace = true }
 sp-rpc = { workspace = true, default-features = true }
+sc-rpc-spec-v2 = { workspace = true, default-features = true }
+jsonrpsee = { workspace = true, features = ["ws-client"] }
 sp-statement-store = { workspace = true, default-features = true, features = ["serde"] }
 sc-network-statement = { workspace = true, default-features = true }
 sc-statement-store = { workspace = true, default-features = true, features = ["test-helpers"] }
@@ -46,7 +49,7 @@ rstest = { workspace = true }
 subxt = { workspace = true, features = ["native"] }
 subxt-signer = { workspace = true, features = ["sr25519"] }
 
-cid = { workspace = true }
+cid = { workspace = true, default-features = true }
 hex = { workspace = true, default-features = true }
 multihash = { workspace = true, default-features = true }
 tempfile = { workspace = true }

@@ -1,12 +1,15 @@
 [package]
 name = "emulated-integration-tests-common"
-version = "41.0.0"
+version = "46.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
 description = "Common resources for integration testing with xcm-emulator"
 homepage.workspace = true
 repository.workspace = true
+
+[package.metadata.polkadot-sdk]
+exclude-from-umbrella = true # test utilities, used as direct dependencies
 
 [lints]
 workspace = true

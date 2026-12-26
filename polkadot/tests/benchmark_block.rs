@@ -68,6 +68,7 @@ async fn build_chain(runtime: &str, base_path: &Path) {
 		.arg("-d")
 		.arg(base_path)
 		.arg("--no-hardware-benchmarks")
+		.arg("--disable-webrtc")
 		.spawn()
 		.unwrap();
 

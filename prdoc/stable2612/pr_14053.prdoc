@@ -1,0 +1,9 @@
+title: "sync: retry a justification with another peer after a failed import"
+doc:
+- audience: Node Dev
+  description: |-
+    When an imported justification fails, the peer that served it is not asked for the same
+    justification again until the retry delay has passed, so the request moves to another peer.
+crates:
+- name: sc-network-sync
+  bump: patch

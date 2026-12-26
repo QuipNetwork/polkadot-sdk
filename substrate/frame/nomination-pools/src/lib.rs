@@ -2358,10 +2358,15 @@ pub mod pallet {
 			// For now we only allow a pool to withdraw unbonded if its not destroying. If the pool
 			// is destroying then `withdraw_unbonded` can be used.
 			ensure!(pool.state != PoolState::Destroying, Error::<T>::NotDestroying);
-			T::StakeAdapter::withdraw_unbonded(
+			let stash_killed = T::StakeAdapter::withdraw_unbonded(
 				Pool::from(pool.bonded_account()),
 				num_slashing_spans,
 			)?;
+
+			ensure!(
+				!stash_killed,
+				Error::<T>::Defensive(DefensiveError::BondedStashKilledPrematurely)
+			);
 
 			Ok(())
 		}

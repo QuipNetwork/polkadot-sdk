@@ -1,0 +1,13 @@
+title: 'pallet-accumulate-and-forward: split credit passed to DealWithFeesSplit::on_unbalanced'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `DealWithFeesSplit` only implemented `on_unbalanceds`, so a single `on_unbalanced` call fell
+    back to the trait default and burned the credit. The XCM trader `UsingComponents` pays its fee
+    this way, so XCM execution fees were burned instead of split.
+
+    `DealWithFeesSplit` now implements `on_nonzero_unbalanced` by forwarding the credit to
+    `on_unbalanceds`, so a single credit is split the same way as transaction fees.
+crates:
+- name: pallet-accumulate-and-forward
+  bump: patch

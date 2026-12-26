@@ -18,10 +18,11 @@
 use crate::{
 	Config, Key,
 	access_list::StorageOp,
+	exec::BuiltinPrecompileExt,
 	limits,
-	precompiles::{BuiltinAddressMatcher, BuiltinPrecompile, Error, Ext},
+	precompiles::{BuiltinAddressMatcher, BuiltinPrecompile, Error},
 	storage::WriteOutcome,
-	vm::RuntimeCosts,
+	vm::{RuntimeCosts, StorageAccessKind},
 };
 use alloc::vec::Vec;
 use alloy_core::sol_types::SolValue;
@@ -41,7 +42,7 @@ impl<T: Config> BuiltinPrecompile for Storage<T> {
 	fn call(
 		_address: &[u8; 20],
 		input: &Self::Interface,
-		env: &mut impl Ext<T = Self::T>,
+		env: &mut impl BuiltinPrecompileExt<T = Self::T>,
 	) -> Result<Vec<u8>, Error> {
 		// Benchmarks call the pre-compile functions directly, without the delegate
 		// call overhead. The `delegate_call` overhead is benchmarked individually.
@@ -63,8 +64,13 @@ impl<T: Config> BuiltinPrecompile for Storage<T> {
 
 			IStorageCalls::clearStorage(IStorage::clearStorageCall { flags, key, isFixedKey }) => {
 				let transient = is_transient(*flags)?;
+				if !transient {
+					env.ensure_not_stipend_limited()?;
+				}
 				let key = decode_key(key.as_bytes_ref(), *isFixedKey)?;
-				let access_kind = env.touch_storage_access(transient, &key, StorageOp::Write);
+				let access_kind = StorageAccessKind::new(transient, || {
+					env.warm(env.slot_access(&key, StorageOp::Write))
+				});
 				let charged =
 					env.frame_meter_mut().charge_weight_token(RuntimeCosts::ClearStorage {
 						len: max_size,
@@ -90,7 +96,9 @@ impl<T: Config> BuiltinPrecompile for Storage<T> {
 			}) => {
 				let transient = is_transient(*flags)?;
 				let key = decode_key(key.as_bytes_ref(), *isFixedKey)?;
-				let access_kind = env.touch_storage_access(transient, &key, StorageOp::Read);
+				let access_kind = StorageAccessKind::new(transient, || {
+					env.warm(env.slot_access(&key, StorageOp::Read))
+				});
 				let charged =
 					env.frame_meter_mut().charge_weight_token(RuntimeCosts::ContainsStorage {
 						len: max_size,
@@ -110,8 +118,13 @@ impl<T: Config> BuiltinPrecompile for Storage<T> {
 			},
 			IStorageCalls::takeStorage(IStorage::takeStorageCall { flags, key, isFixedKey }) => {
 				let transient = is_transient(*flags)?;
+				if !transient {
+					env.ensure_not_stipend_limited()?;
+				}
 				let key = decode_key(key.as_bytes_ref(), *isFixedKey)?;
-				let access_kind = env.touch_storage_access(transient, &key, StorageOp::Write);
+				let access_kind = StorageAccessKind::new(transient, || {
+					env.warm(env.slot_access(&key, StorageOp::Write))
+				});
 				let charged =
 					env.frame_meter_mut().charge_weight_token(RuntimeCosts::TakeStorage {
 						len: max_size,

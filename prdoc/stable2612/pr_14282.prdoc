@@ -1,0 +1,16 @@
+title: 'pallet-validator-collators: count only the blocks of drawn validators'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `note_author` counts a block only if its author is in `DrawnCollators` when the block is
+    authored. Blocks of invulnerables, candidates and undrawn validators are not counted, and a
+    later redraw does not change which counts are reported.
+crates:
+- name: pallet-validator-collators
+  bump: minor
+- name: asset-hub-westend-runtime
+  bump: patch
+- name: people-westend-runtime
+  bump: patch
+- name: bulletin-westend-runtime
+  bump: patch

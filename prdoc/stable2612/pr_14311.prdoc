@@ -1,0 +1,13 @@
+title: 'UMP signal fixes'
+doc:
+- audience: [Runtime Dev, Node Dev]
+  description: |-
+    Fixed the decoding of UMP signals and made the `paras_inherent` size accounting more accurate.
+
+crates:
+- name: polkadot-primitives
+  bump: patch
+- name: polkadot-runtime-parachains
+  bump: minor
+- name: westend-runtime
+  bump: none

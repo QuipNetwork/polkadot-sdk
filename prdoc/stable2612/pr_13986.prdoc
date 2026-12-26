@@ -1,0 +1,10 @@
+title: 'conviction-voting: remove empty storage entries and reject zero balance delegations'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `unlock` and `undelegate` remove `VotingFor` and `ClassLocksFor` entries that hold no
+    information instead of storing default values. `delegate` fails with the new error
+    `ZeroBalance` when the balance is zero.
+crates:
+- name: pallet-conviction-voting
+  bump: major

@@ -15,6 +15,7 @@
 
 pub use asset_hub_westend_emulated_chain;
 pub use bridge_hub_westend_emulated_chain;
+pub use bulletin_westend_emulated_chain;
 pub use collectives_westend_emulated_chain;
 pub use coretime_westend_emulated_chain;
 pub use penpal_emulated_chain;
@@ -23,6 +24,7 @@ pub use westend_emulated_chain;
 
 use asset_hub_westend_emulated_chain::AssetHubWestend;
 use bridge_hub_westend_emulated_chain::BridgeHubWestend;
+use bulletin_westend_emulated_chain::BulletinWestend;
 use collectives_westend_emulated_chain::CollectivesWestend;
 use coretime_westend_emulated_chain::CoretimeWestend;
 use penpal_emulated_chain::{PenpalA, PenpalB};
@@ -41,6 +43,7 @@ decl_test_networks! {
 		parachains = vec![
 			AssetHubWestend,
 			BridgeHubWestend,
+			BulletinWestend,
 			CollectivesWestend,
 			CoretimeWestend,
 			PeopleWestend,
@@ -55,6 +58,7 @@ decl_test_sender_receiver_accounts_parameter_types! {
 	WestendRelay { sender: ALICE, receiver: BOB },
 	AssetHubWestendPara { sender: ALICE, receiver: BOB },
 	BridgeHubWestendPara { sender: ALICE, receiver: BOB },
+	BulletinWestendPara { sender: ALICE, receiver: BOB },
 	CollectivesWestendPara { sender: ALICE, receiver: BOB },
 	CoretimeWestendPara { sender: ALICE, receiver: BOB },
 	PeopleWestendPara { sender: ALICE, receiver: BOB },

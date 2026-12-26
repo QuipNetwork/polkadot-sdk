@@ -1,0 +1,14 @@
+title: Apply depth limits globally + decrease the depth limit
+doc:
+- audience: Runtime Dev
+  description: |-
+    This changes the depth limit handling for extrinsics. Right now certain nested types like `XCM` have their own depth limit applied. With this pull request they are going to share the same global depth limit, while still honoring their own internal depth limit. So, even if there are still 100 levels left, XCM will still only allow 10. This limit and the `MAX_XCM_SIZE` are now applied whenever a `VersionedXcm` is decoded, including the `XCM` passed to `pallet_xcm::execute`.
+
+    Globally this also decreases the depth limit to 64, because these are more than enough levels.
+crates:
+- name: frame-support
+  bump: minor
+- name: frame-executive
+  bump: patch
+- name: staging-xcm
+  bump: minor

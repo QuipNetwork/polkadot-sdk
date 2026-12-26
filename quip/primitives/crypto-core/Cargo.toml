@@ -15,7 +15,7 @@ workspace = true
 # and recover public keys from imported secrets. All key derivation, message
 # binding, signing, and verification delegate to pqhybridsign.
 schnorrkel = { workspace = true, default-features = false }
-ed25519-zebra = { version = "4", default-features = false }
+ed25519-zebra = { workspace = true, default-features = false }
 fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-44"]}
 zeroize = { version = "1", default-features = false, features = ["derive"] }
 rand_core = { version = "0.6", default-features = false  } # can't be bumped due to schnorrkel and fips204 depending on this api version.

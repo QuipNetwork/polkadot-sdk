@@ -32,7 +32,7 @@ async fn call_function_actually_work() {
 	let output = alice.send_extrinsic(function, Bob).await.unwrap();
 
 	let res = output.result;
-	let json = serde_json::from_str::<serde_json::Value>(res.as_str()).expect("valid JSON");
+	let json = serde_json::from_str::<serde_json::Value>(res.get()).expect("valid JSON");
 	let object = json.as_object().expect("JSON is an object");
 	assert!(object.contains_key("jsonrpc"), "key jsonrpc exists");
 	let result = object.get("result");

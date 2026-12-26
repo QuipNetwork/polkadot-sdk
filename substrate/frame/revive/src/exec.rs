@@ -17,12 +17,14 @@
 
 use crate::{
 	AccountInfo, AccountInfoOf, BalanceOf, BalanceWithDust, Code, CodeInfo, CodeInfoOf,
-	CodeRemoved, Config, ContractInfo, Error, Event, ImmutableData, ImmutableDataOf, LOG_TARGET,
-	Pallet as Contracts, RuntimeCosts,
-	access_list::{AccessEntry, AccessList, StorageAccessKind, StorageOp},
+	CodeRemoved, Config, ContractInfo, ContractLogTopics, Error, Event, ImmutableData,
+	ImmutableDataOf, LOG_TARGET, Pallet as Contracts, RuntimeCosts,
+	access_list::{
+		self, Access, AccessList, CallItems, CodeLoadWarmth, StorageItems, StorageOp, Summarized,
+	},
 	address::{self, AddressMapper},
-	deposit_payment::Deposit as _,
-	evm::{block_storage, fees::InfoT as _, transfer_with_dust},
+	deposit_payment::{Deposit as _, Funds},
+	evm::{BurnKind, block_storage, burn_with_dust, fees::InfoT as _, transfer_with_dust},
 	limits,
 	metering::{ChargedAmount, Diff, FrameMeter, ResourceMeter, State, Token, TransactionMeter},
 	precompiles::{All as AllPrecompiles, Instance as PrecompileInstance, Precompiles},
@@ -33,21 +35,21 @@ use crate::{
 	transient_storage::TransientStorage,
 };
 use alloc::{
-	collections::{BTreeMap, BTreeSet, btree_map},
+	collections::{BTreeMap, BTreeSet},
 	vec::Vec,
 };
 use core::{cmp, fmt::Debug, marker::PhantomData, mem, ops::ControlFlow};
 use frame_support::{
 	Blake2_128Concat, BoundedVec, DebugNoBound, StorageHasher,
 	crypto::ecdsa::ECDSAExt,
-	defensive,
+	defensive, defensive_assert,
 	dispatch::DispatchResult,
 	ensure,
 	storage::{TransactionOutcome, with_transaction},
 	traits::{
 		Time,
 		fungible::{Balanced as _, Inspect, Mutate},
-		tokens::Preservation,
+		tokens::{Fortitude, Precision, Preservation},
 	},
 	weights::Weight,
 };
@@ -132,14 +134,40 @@ pub enum ReentrancyProtection {
 	/// Activate strict reentrancy protection. The direct callee and none of its own recursive
 	/// callees must be the calling contract.
 	Strict,
-	/// Activate reentrancy protection where the direct callee can be the same contract as the
-	/// caller but none of the recursive callees of the callee must be the caller.
-	///
-	/// This is used for calls that transfer value but restrict gas so that the callee only has a
-	/// stipend gas amount. In Ethereum that is not sufficient for the callee to make another call.
-	/// However, due to gas scale differences that guarantee does not automatically hold in revive
-	/// and we enforce it explicitly here.
-	AllowNext,
+}
+
+/// The protections a caller sets for its callee.
+#[derive(Copy, Clone)]
+pub struct CallProtections {
+	/// The reentrancy protection to enforce on the callee.
+	pub reentrancy: ReentrancyProtection,
+	/// Whether the callee and every frame it creates cannot change state.
+	pub read_only: bool,
+	/// Whether the callee and every frame it creates cannot write persistent storage, move value,
+	/// or create or terminate contracts. Set for calls shaped like a `transfer` or `send`, and for
+	/// delegate calls with a gas limit of exactly 2300.
+	pub stipend_limited: bool,
+}
+
+impl CallProtections {
+	/// Builds an empty `CallProtections`.
+	pub fn none() -> Self {
+		Self {
+			reentrancy: ReentrancyProtection::AllowReentry,
+			read_only: false,
+			stipend_limited: false,
+		}
+	}
+
+	/// Combines the provided protections with the restrictions the caller runs under, which the
+	/// callee cannot lift.
+	fn inherit<T: Config>(self, caller: &Frame<T>) -> Self {
+		Self {
+			reentrancy: self.reentrancy,
+			read_only: self.read_only || caller.read_only,
+			stipend_limited: self.stipend_limited || caller.stipend_limited,
+		}
+	}
 }
 
 /// Origin of the error.
@@ -220,7 +248,8 @@ impl<T: Config> Origin<T> {
 /// call.
 #[derive(DebugNoBound)]
 pub enum CallResources<T: Config> {
-	/// Resources are not limited
+	/// The caller sets no limit, so the callee gets as much of the caller's remaining resources as
+	/// the EIP-150 63/64 rule allows.
 	NoLimits,
 	/// Resources encoded using their actual values.
 	WeightDeposit { weight: Weight, deposit_limit: BalanceOf<T> },
@@ -249,18 +278,8 @@ impl<T: Config> Default for CallResources<T> {
 	}
 }
 
-/// Stored inside the `Stack` for each contract that is scheduled for termination.
-struct TerminateArgs<T: Config> {
-	/// Where to send the free balance of the terminated contract.
-	beneficiary: T::AccountId,
-	/// Triggered by the EVM opcode.
-	only_if_same_tx: bool,
-	/// The storage deposit already refunded when the termination was scheduled.
-	refunded: BalanceOf<T>,
-}
-
 /// Environment functions only available to host functions.
-pub trait Ext: PrecompileWithInfoExt {
+pub trait Ext: PrecompileWithInfoExt + BuiltinPrecompileExt {
 	/// Execute code in the current frame.
 	///
 	/// Returns the code size of the called contract.
@@ -269,24 +288,22 @@ pub trait Ext: PrecompileWithInfoExt {
 		call_resources: &CallResources<Self::T>,
 		address: H160,
 		input_data: Vec<u8>,
+		call_protections: CallProtections,
 	) -> Result<(), ExecError>;
 
 	/// Register the contract for destruction at the end of the call stack.
 	///
 	/// Transfer all funds to `beneficiary`.
 	/// Contract is deleted only if it was created in the same call stack.
-	///
-	/// This function will fail if called from constructor.
 	fn terminate_if_same_tx(&mut self, beneficiary: &H160) -> Result<CodeRemoved, DispatchError>;
 
 	/// Returns the code hash of the contract being executed.
 	#[allow(dead_code)]
 	fn own_code_hash(&mut self) -> &H256;
 
-	/// Get the length of the immutable data.
-	///
 	/// This query is free as it does not need to load the immutable data from storage.
 	/// Useful when we need a constant time lookup of the length.
+	/// For foreign code (delegate call, EIP-7702 delegated EOA) returns the `IMMUTABLE_BYTES` cap.
 	fn immutable_data_len(&mut self) -> u32;
 
 	/// Returns the immutable data of the current contract.
@@ -296,10 +313,34 @@ pub trait Ext: PrecompileWithInfoExt {
 
 	/// Set the immutable data of the current contract.
 	///
-	/// Returns `Err(InvalidImmutableAccess)` if not called from a constructor.
+	/// Returns `Err(InvalidImmutableAccess)` if not called from a constructor. The value is
+	/// stored under the address of the contract being constructed and a later call overwrites
+	/// it, so an instantiation stores at most one value.
 	///
 	/// Note: Requires &mut self to access the contract info.
 	fn set_immutable_data(&mut self, data: ImmutableData) -> Result<(), DispatchError>;
+
+	/// Returns whether `value` sent to `address` needs the existential deposit from the origin.
+	///
+	/// The value transfer decides by the same condition whether the origin pays the existential
+	/// deposit of `address`. It depends on `value`, see [`Stack::needs_ed_from_origin`].
+	fn transfer_needs_ed(&self, address: &H160, value: U256) -> bool;
+}
+
+/// Environment functions available to builtin pre-compiles and host functions, but not to
+/// external pre-compiles.
+pub trait BuiltinPrecompileExt: PrecompileExt {
+	/// Warms the state items the access touches, returning the warmth each had
+	/// **before** this call, with its entries counted.
+	fn warm<A: Access>(&mut self, access: A) -> Summarized<A::Warmth>;
+
+	/// Reports the warmth of the state items the access touches, without recording anything.
+	fn warmth_of<A: Access>(&self, access: A) -> Summarized<A::Warmth>;
+
+	/// Builds the access for `op` of the executing contract's storage slot `key`.
+	fn slot_access(&self, key: &Key, op: StorageOp) -> StorageItems {
+		StorageItems::new(self.address(), key, op)
+	}
 }
 
 /// Environment functions which are available to pre-compiles with `HAS_CONTRACT_INFO = true`.
@@ -352,8 +393,7 @@ pub trait PrecompileExt: sealing::Sealed {
 		to: &H160,
 		value: U256,
 		input_data: Vec<u8>,
-		reentrancy: ReentrancyProtection,
-		read_only: bool,
+		call_protections: CallProtections,
 	) -> Result<(), ExecError>;
 
 	/// Returns the transient storage entry of the executing account for the given `key`.
@@ -370,6 +410,8 @@ pub trait PrecompileExt: sealing::Sealed {
 
 	/// Sets the transient storage entry for the given key to the specified value. If `value` is
 	/// `None` then the storage entry is deleted.
+	///
+	/// Returns `StateChangeDenied` if the current frame is read-only.
 	fn set_transient_storage(
 		&mut self,
 		key: &Key,
@@ -437,8 +479,19 @@ pub trait PrecompileExt: sealing::Sealed {
 
 	/// Deposit an event with the given topics.
 	///
-	/// There should not be any duplicates in `topics`.
-	fn deposit_event(&mut self, topics: Vec<H256>, data: Vec<u8>);
+	/// There should not be any duplicates in `topics`. [`ContractLogTopics`] bounds `topics` to
+	/// [`limits::NUM_EVENT_TOPICS`], so no event with more topics reaches the event sink.
+	///
+	/// Fails with [`Error::ReceiptTooLarge`] when the log would take the open ethereum
+	/// transaction's receipt past [`limits::MAX_RECEIPT_LOGS_BYTES`]. Nothing is deposited then.
+	/// The frame fails with the same error when it returns, also if the error is ignored here,
+	/// unless a storage layer opened inside the frame around this call is rolled back: the
+	/// overflow then rolls back with that layer's changes.
+	fn deposit_event(
+		&mut self,
+		topics: ContractLogTopics,
+		data: Vec<u8>,
+	) -> Result<(), DispatchError>;
 
 	/// Returns the current block number.
 	fn block_number(&self) -> U256;
@@ -494,6 +547,12 @@ pub trait PrecompileExt: sealing::Sealed {
 	/// Check if running in read-only context.
 	fn is_read_only(&self) -> bool;
 
+	/// Returns `OutOfGas` if the current frame is stipend-limited.
+	///
+	/// A precompile that changes state by calling into another pallet, for example to move
+	/// balances or assets, must call this first.
+	fn ensure_not_stipend_limited(&self) -> Result<(), DispatchError>;
+
 	/// Check if running as a delegate call.
 	fn is_delegate_call(&self) -> bool;
 
@@ -517,10 +576,17 @@ pub trait PrecompileExt: sealing::Sealed {
 	/// This is supposed to be used by the terminate precompile.
 	///
 	/// Transfer all funds to `beneficiary`.
-	/// Contract is deleted at the end of the call stack.
+	/// Contract is deleted only if it was created in the same call stack.
 	///
 	/// This function will fail if called from constructor.
 	fn terminate_caller(&mut self, beneficiary: &H160) -> Result<(), DispatchError>;
+
+	/// Burn `value` from the balance of the caller of the current contract.
+	/// `value` has EVM decimals. The amount is removed from the total issuance.
+	/// This is supposed to be used by `burn` on the `System` pre-compile.
+	///
+	/// This function will fail if called via delegate call or if the caller is the root origin.
+	fn burn_from_caller(&mut self, value: U256) -> Result<(), DispatchError>;
 
 	/// Returns the effective gas price of this transaction.
 	fn effective_gas_price(&self) -> U256;
@@ -542,29 +608,15 @@ pub trait PrecompileExt: sealing::Sealed {
 
 	/// Sets the storage entry by the given key to the specified value. If `value` is `None` then
 	/// the storage entry is deleted.
+	///
+	/// Returns `StateChangeDenied` if the current frame is read-only, and `OutOfGas` if it is
+	/// stipend-limited.
 	fn set_storage(
 		&mut self,
 		key: &Key,
 		value: Option<Vec<u8>>,
 		take_old: bool,
 	) -> Result<WriteOutcome, DispatchError>;
-
-	/// Checks if `key` was already accessed in this transaction and inserts it
-	/// otherwise, so subsequent accesses to the same slot bill as hot. Returns
-	/// the slot's [`StorageAccessKind`]. `op` is the operation being performed:
-	/// a write upgrades a slot that had only paid for a read. When
-	/// `transient` is true, skips the access list and returns the `Transient`
-	/// variant.
-	fn touch_storage_access(
-		&mut self,
-		transient: bool,
-		key: &Key,
-		op: StorageOp,
-	) -> StorageAccessKind;
-
-	/// Non-mutating sibling of `touch_storage_access`: prices the access without
-	/// warming the slot.
-	fn peek_storage_access(&self, transient: bool, key: &Key) -> StorageAccessKind;
 
 	/// Charges `diff` from the meter.
 	fn charge_storage(&mut self, diff: &Diff) -> DispatchResult;
@@ -603,8 +655,32 @@ pub trait Executable<T: Config>: Sized {
 		meter: &mut ResourceMeter<T, S>,
 	) -> Result<Self, DispatchError>;
 
+	/// Load the executable from storage, charging the code load at the code's `warmth`.
+	/// The default implementation ignores `warmth` and calls [`Self::from_storage`].
+	#[doc(hidden)]
+	fn from_storage_with_warmth<S: State>(
+		code_hash: H256,
+		meter: &mut ResourceMeter<T, S>,
+		_warmth: Summarized<CodeLoadWarmth>,
+	) -> Result<Self, DispatchError> {
+		Self::from_storage(code_hash, meter)
+	}
+
 	/// Load the executable from EVM bytecode
 	fn from_evm_init_code(code: Vec<u8>, owner: AccountIdOf<T>) -> Result<Self, DispatchError>;
+
+	/// Charges `meter` for the memory that is allocated for a frame that runs the executable
+	/// when the frame starts.
+	///
+	/// The call stack calls it once for every frame it creates, with the meter of the calling
+	/// frame, or with the transaction meter for the first frame. The default implementation
+	/// charges nothing.
+	fn charge_frame_memory<S: State>(
+		&self,
+		_meter: &mut ResourceMeter<T, S>,
+	) -> Result<(), DispatchError> {
+		Ok(())
+	}
 
 	/// Execute the specified exported function and return the result.
 	///
@@ -687,15 +763,69 @@ struct Frame<T: Config> {
 	allows_reentry: bool,
 	/// If `true` subsequent calls cannot modify storage.
 	read_only: bool,
+	/// If `true` this frame and every frame it creates cannot write persistent storage, move
+	/// value, or create or terminate contracts.
+	stipend_limited: bool,
 	/// The delegate call info of the currently executing frame which was spawned by
 	/// `delegate_call`.
 	delegate: Option<DelegateInfo<T>>,
+	/// The address where the code (and immutable data) originates from.
+	///
+	/// For regular contracts, this equals the contract's own address.
+	/// For delegated accounts (EIP-7702), this is the delegation target's address.
+	/// For explicit delegate_call, this is the callee's address.
+	code_address: H160,
 	/// The output of the last executed call frame.
 	last_frame_output: ExecReturnValue,
-	/// The set of contracts that were created during this call stack.
-	contracts_created: BTreeSet<T::AccountId>,
+	/// The frame runs a pre-compile with a contract info, and no contract info is stored for it
+	/// yet: [`Stack::new_frame`] created a new one. [`Stack::run`] then takes the references of
+	/// the pallet on the account of the pre-compile.
+	precompile_info_is_new: bool,
+	/// The contracts that were created during this call stack, and what their creation did to
+	/// their account.
+	contracts_created: BTreeMap<T::AccountId, CreatedAccount>,
+	/// The accounts whose existential deposit the origin paid in this frame, see
+	/// [`Stack::transfer`]. This includes the account of the frame itself if its own value
+	/// transfer paid it.
+	///
+	/// Like [`Self::contracts_created`], it passes to the caller's frame when this frame
+	/// succeeds and is dropped when it reverts, together with the payments it records.
+	ed_paid_by_origin: BTreeSet<T::AccountId>,
 	/// The set of contracts that are registered for destruction at the end of this call stack.
-	contracts_to_be_destroyed: BTreeMap<T::AccountId, TerminateArgs<T>>,
+	contracts_to_be_destroyed: BTreeMap<T::AccountId, T::AccountId>,
+	/// [`Stack::new_frame`] charged the meter of the calling frame for the existential deposit
+	/// (ED) of the account of this frame.
+	///
+	/// It does so for a call with value that is not a delegate call, into an account that
+	/// [`Stack::needs_ed_from_origin`]. The value transfer of this frame pays the ED, see
+	/// [`Stack::transfer`], but the deposit limit of this frame cannot be relied on to cover it:
+	/// a call with only the stipend has a deposit limit of zero. The charge is made before the
+	/// meter of this frame is created, so that the limits of this frame leave room for it. The
+	/// value transfer of this frame then charges no meter for the ED.
+	///
+	/// If this frame does not complete, its storage changes are rolled back, which includes the
+	/// payment of the ED, and the calling frame is refunded the charge. The same holds if the
+	/// frame is not pushed after all, or if a mock handler answers the call in its place.
+	ed_charged_to_caller: bool,
+}
+
+/// What the creation of a contract in this call stack did to the contract's account.
+///
+/// The frame that runs the constructor records it, which covers the first frame of
+/// `run_instantiate` as well as nested instantiations. As long as a contract exists its account
+/// must exist: the pallet holds a provider and a consumer reference on every contract account,
+/// from the start of the constructor until the contract is deleted, so a correct runtime cannot
+/// remove the account, whatever its balance. The account needs no existential deposit (ED) for
+/// that. [`Stack::transfer`] asks the origin for the ED once value is sent to the contract.
+///
+/// A contract is only deleted in the transaction that created it, so this does not need to be
+/// stored. The end of the call stack uses it to undo exactly what the creation did. If contracts
+/// created in an earlier transaction ever become deletable, this has to be stored per contract.
+#[derive(Clone, Copy)]
+struct CreatedAccount {
+	/// The account did not exist before, so [`Deposit::init_contract`](crate::Deposit) set up
+	/// its backend balance state.
+	is_new: bool,
 }
 
 /// This structure is used to represent the arguments in a delegate call frame in order to
@@ -726,10 +856,6 @@ impl<T: Config, E: Executable<T>, Env> ExecutableOrPrecompile<T, E, Env> {
 			Self::Executable(e) => e.code_info().is_pvm(),
 			_ => false,
 		}
-	}
-
-	fn as_precompile(&self) -> Option<&PrecompileInstance<Env>> {
-		if let Self::Precompile { instance, .. } = self { Some(instance) } else { None }
 	}
 
 	#[cfg(any(feature = "runtime-benchmarks", test))]
@@ -780,28 +906,6 @@ impl<T: Config> Frame<T> {
 	/// Return the `contract_info` of the current contract.
 	fn contract_info(&mut self) -> &mut ContractInfo<T> {
 		self.contract_info.get(&self.account_id)
-	}
-
-	/// Schedule `account_id` for termination at the end of the call stack.
-	///
-	/// A contract can be scheduled more than once, for example by `System.terminate` followed by
-	/// `SELFDESTRUCT`. A later termination must never downgrade an earlier one: once any of them
-	/// is unconditional the contract is deleted, since `System.terminate` already refunded the
-	/// deposit when it was called. The refunds add up, so the transaction meter sees each one.
-	/// The `beneficiary` comes from the later termination, since it is the one the contract named
-	/// last.
-	fn schedule_termination(&mut self, account_id: T::AccountId, args: TerminateArgs<T>) {
-		match self.contracts_to_be_destroyed.entry(account_id) {
-			btree_map::Entry::Occupied(mut entry) => {
-				let old = entry.get();
-				let only_if_same_tx = old.only_if_same_tx && args.only_if_same_tx;
-				let refunded = old.refunded.saturating_add(args.refunded);
-				entry.insert(TerminateArgs { only_if_same_tx, refunded, ..args });
-			},
-			btree_map::Entry::Vacant(entry) => {
-				entry.insert(args);
-			},
-		}
 	}
 }
 
@@ -914,6 +1018,7 @@ where
 					T::AddressMapper::to_address(&dest),
 					None,
 					false,
+					false,
 					value,
 					&input_data,
 					Default::default(),
@@ -931,9 +1036,12 @@ where
 					&origin,
 					&dest,
 					value,
-					transaction_meter,
+					Some(transaction_meter),
 					exec_config,
+					true,
+					false,
 				)
+				.map(|_| Default::default())
 			};
 
 			if_tracing(|t| {
@@ -1047,15 +1155,24 @@ where
 		input_data: &Vec<u8>,
 	) -> Result<Option<(Self, ExecutableOrPrecompile<T, E, Self>)>, ExecError> {
 		origin.ensure_mapped()?;
+		let mut access_list = if exec_config.first_frame_reads_paid {
+			Self::new_access_list_with_warm_target(&args, &origin, value)
+		} else {
+			AccessList::new()
+		};
+		if matches!(origin, Origin::Root) {
+			transaction_meter.waive_storage_deposits();
+		}
 		let Some((first_frame, executable)) = Self::new_frame(
 			args,
 			value,
 			transaction_meter,
 			&CallResources::NoLimits,
-			false,
+			CallProtections::none(),
 			true,
 			input_data,
 			exec_config,
+			&mut access_list,
 		)?
 		else {
 			return Ok(None);
@@ -1081,27 +1198,112 @@ where
 			first_frame,
 			frames: Default::default(),
 			transient_storage: TransientStorage::new(limits::TRANSIENT_STORAGE_BYTES),
-			access_list: AccessList::new(),
+			access_list,
 			exec_config,
 			_phantom: Default::default(),
 		};
 		Ok(Some((stack, executable)))
 	}
 
+	/// Creates the access list with the target's entries warm, plus the transfer's when the call
+	/// moves value.
+	fn new_access_list_with_warm_target(
+		args: &FrameArgs<T, E>,
+		origin: &Origin<T>,
+		value: U256,
+	) -> AccessList {
+		let mut access_list = AccessList::new();
+		let FrameArgs::Call { dest, delegated_call: None, .. } = args else { return access_list };
+		let address = T::AddressMapper::to_address(dest);
+		if is_precompile::<T, E>(&address) {
+			return access_list;
+		}
+		access_list.warm_each(CallItems::new(address, false));
+		// Only a signed origin has a sender account, and a Root origin cannot move value.
+		if !value.is_zero() &&
+			let Origin::Signed(account) = origin
+		{
+			access_list.warm_each(access_list::TransferItems {
+				from: T::AddressMapper::to_address(account),
+				to: address,
+				dust: Contracts::<T>::has_dust(value),
+			});
+		}
+		access_list
+	}
+
+	/// Loads code, warming the code info and blob on success.
+	fn load_code<S: State>(
+		access_list: &mut AccessList,
+		meter: &mut ResourceMeter<T, S>,
+		code_load_items: access_list::CodeLoadItems,
+	) -> Result<E, DispatchError> {
+		let warmth = access_list.warmth_of(code_load_items);
+		let executable = E::from_storage_with_warmth(code_load_items.hash, meter, warmth)?;
+		access_list.warm_each(code_load_items);
+		Ok(executable)
+	}
+
+	/// EIP-7702 chained delegation check for an account with no loadable code.
+	///
+	/// A chained delegation always surfaces with an empty snapshot: `set_delegation` only
+	/// snapshots a `code_hash` when the target is a deployed contract, and a contract can
+	/// never become delegated. So when `load_contract_with_delegation` returns no contract
+	/// info but a delegation target, one read of the target decides: if the target is itself
+	/// delegated, the spec resolves one hop, retrieves the target's indicator bytes
+	/// `0xef0100 || ..`, and traps on the leading `0xef` invalid opcode. Otherwise the
+	/// resolved code is genuinely empty and the call falls through to the transfer path.
+	pub fn ensure_not_chained_delegation<S: State>(
+		access_list: &mut AccessList,
+		meter: &mut ResourceMeter<T, S>,
+		target: Option<H160>,
+	) -> Result<(), ExecError> {
+		let Some(target) = target else { return Ok(()) };
+		access_list.charge_and_warm(
+			access_list::AccessEntry::AccountInfo { address: target },
+			StorageOp::Read,
+			|warmth| meter.charge_weight_token(RuntimeCosts::ChainedDelegationCheck(warmth)),
+		)?;
+		if AccountInfo::<T>::is_delegated(&target) {
+			return Err(ExecError {
+				error: <Error<T>>::ContractTrapped.into(),
+				origin: ErrorOrigin::Callee,
+			});
+		}
+		Ok(())
+	}
+
 	/// Construct a new frame.
 	///
 	/// This does not take `self` because when constructing the first frame `self` is
 	/// not initialized, yet.
+	///
+	/// `meter` is the meter of the calling frame, or the transaction meter if `origin_is_caller`
+	/// is set, which it is for the first frame only. It is charged for the memory that is
+	/// allocated when the frame starts, see [`Executable::charge_frame_memory`]. For a frame that
+	/// another frame calls with value, `meter` is charged for the existential deposit (ED) of the
+	/// account the frame runs on before the meter of the new frame is created from it, see
+	/// [`Frame::ed_charged_to_caller`].
 	fn new_frame<S: State>(
 		frame_args: FrameArgs<T, E>,
 		value_transferred: U256,
 		meter: &mut ResourceMeter<T, S>,
 		call_resources: &CallResources<T>,
-		read_only: bool,
+		call_protections: CallProtections,
 		origin_is_caller: bool,
 		input_data: &[u8],
 		exec_config: &ExecConfig<T>,
+		access_list: &mut AccessList,
 	) -> Result<Option<(Frame<T>, ExecutableOrPrecompile<T, E, Self>)>, ExecError> {
+		// `Some` once the account entry has been read: the delegation target it carried, so
+		// `code_address` below does not decode the same entry a second time.
+		let mut read_delegation: Option<Option<H160>> = None;
+		// `Some` when this is a delegate call whose callee is an EIP-7702 delegated EOA: the
+		// callee's delegation target, which is where the executed code (and therefore its
+		// immutable data) lives.
+		let mut delegate_code_target: Option<H160> = None;
+		let mut precompile_info_is_new = false;
+
 		let (account_id, contract_info, executable, delegate, entry_point) = match frame_args {
 			FrameArgs::Call { dest, cached_info, delegated_call } => {
 				let address = T::AddressMapper::to_address(&dest);
@@ -1112,22 +1314,34 @@ where
 				let mut contract = match (cached_info, &precompile) {
 					(Some(info), _) => CachedContract::Cached(info),
 					(None, None) => {
-						if let Some(info) = AccountInfo::<T>::load_contract(&address) {
+						let (info, target) =
+							AccountInfo::<T>::load_contract_with_delegation(&address);
+						read_delegation = Some(target);
+						if let Some(info) = info {
 							CachedContract::Cached(info)
 						} else {
+							Self::ensure_not_chained_delegation(access_list, meter, target)?;
 							return Ok(None);
 						}
 					},
 					(None, Some(precompile)) if precompile.has_contract_info() => {
 						log::trace!(target: LOG_TARGET, "found precompile for address {address:?}");
-						if let Some(info) = AccountInfo::<T>::load_contract(&address) {
+						let (info, target) =
+							AccountInfo::<T>::load_contract_with_delegation(&address);
+						read_delegation = Some(target);
+						if let Some(info) = info {
 							CachedContract::Cached(info)
 						} else {
-							let info = ContractInfo::new(&address, 0u32.into(), H256::zero())?;
-							CachedContract::Cached(info)
+							precompile_info_is_new = true;
+							CachedContract::Cached(ContractInfo::new_for_precompile(&address))
 						}
 					},
-					(None, Some(_)) => CachedContract::None,
+					// A precompile address can never be delegated: skip the `code_address`
+					// delegation lookup below.
+					(None, Some(_)) => {
+						read_delegation = Some(None);
+						CachedContract::None
+					},
 				};
 
 				let delegated_call = delegated_call.or_else(|| {
@@ -1145,29 +1359,36 @@ where
 							_phantom: Default::default(),
 						}
 					} else {
-						let Some(info) = AccountInfo::<T>::load_contract(&delegated_call.callee)
-						else {
+						let (info, target) =
+							AccountInfo::<T>::load_contract_with_delegation(&delegated_call.callee);
+						let Some(info) = info else {
+							Self::ensure_not_chained_delegation(access_list, meter, target)?;
 							return Ok(None);
 						};
-						let executable = E::from_storage(info.code_hash, meter)?;
-						ExecutableOrPrecompile::Executable(executable)
-					}
-				} else {
-					if let Some(precompile) = precompile {
-						ExecutableOrPrecompile::Precompile {
-							instance: precompile,
-							_phantom: Default::default(),
-						}
-					} else {
-						let executable = E::from_storage(
-							contract
-								.as_contract()
-								.expect("When not a precompile the contract was loaded above; qed")
-								.code_hash,
+						delegate_code_target = target;
+						let executable = Self::load_code(
+							access_list,
 							meter,
+							access_list::CodeLoadItems::new(info.code_hash),
 						)?;
 						ExecutableOrPrecompile::Executable(executable)
 					}
+				} else if let Some(precompile) = precompile {
+					ExecutableOrPrecompile::Precompile {
+						instance: precompile,
+						_phantom: Default::default(),
+					}
+				} else {
+					let code_hash = contract
+						.as_contract()
+						.expect("When not a precompile the contract was loaded above; qed")
+						.code_hash;
+					let executable = Self::load_code(
+						access_list,
+						meter,
+						access_list::CodeLoadItems::new(code_hash),
+					)?;
+					ExecutableOrPrecompile::Executable(executable)
 				};
 
 				(dest, contract, executable, delegated_call, ExportedFunction::Call)
@@ -1190,11 +1411,7 @@ where
 						},
 					)
 				};
-				let contract = ContractInfo::new(
-					&address,
-					<System<T>>::account_nonce(&sender),
-					*executable.code_hash(),
-				)?;
+				let contract = ContractInfo::new(&address, account_nonce, *executable.code_hash())?;
 				(
 					T::AddressMapper::to_fallback_account_id(&address),
 					CachedContract::Cached(contract),
@@ -1205,12 +1422,43 @@ where
 			},
 		};
 
-		// A constructor frame creates its contract in this transaction. Marking it here covers
-		// the first frame of `run_instantiate` as well as nested instantiations.
-		let mut contracts_created = BTreeSet::new();
-		if entry_point == ExportedFunction::Constructor {
-			contracts_created.insert(account_id.clone());
+		if let Some(executable) = executable.as_executable() {
+			executable.charge_frame_memory(meter)?;
 		}
+
+		// Compute the code_address: the address where the code (and immutable data) comes from.
+		// For delegate_call this is the callee — or the callee's delegation target when the
+		// callee is itself a delegated EOA. For a call to an EIP-7702 delegated account it's
+		// the delegation target, otherwise it's the account's own address.
+		let address = T::AddressMapper::to_address(&account_id);
+		let code_address = delegate
+			.as_ref()
+			.map(|d| delegate_code_target.unwrap_or(d.callee))
+			.or_else(|| {
+				// Constructors can't be delegated, skip the storage read.
+				if entry_point == ExportedFunction::Constructor {
+					return None;
+				}
+				read_delegation.unwrap_or_else(|| AccountInfo::<T>::get_delegation_target(&address))
+			})
+			.unwrap_or(address);
+
+		let ed_charged_to_caller = !origin_is_caller &&
+			entry_point == ExportedFunction::Call &&
+			delegate.is_none() &&
+			!value_transferred.is_zero() &&
+			Self::needs_ed_from_origin(&account_id, Self::native_part(value_transferred), false);
+		if ed_charged_to_caller {
+			// The meter records the charge before it checks that the gas covers it.
+			meter
+				.charge_deposit(&StorageDeposit::Charge(<T as Config>::Currency::minimum_balance()))
+				.inspect_err(|_| Self::refund_ed_to_caller(meter))?;
+		}
+		let frame_meter = meter.new_nested(call_resources).inspect_err(|_| {
+			if ed_charged_to_caller {
+				Self::refund_ed_to_caller(meter);
+			}
+		})?;
 
 		let frame = Frame {
 			delegate,
@@ -1218,24 +1466,33 @@ where
 			contract_info,
 			account_id,
 			entry_point,
-			frame_meter: meter.new_nested(call_resources)?,
+			code_address,
+			frame_meter,
 			allows_reentry: true,
-			read_only,
+			read_only: call_protections.read_only,
+			stipend_limited: call_protections.stipend_limited,
 			last_frame_output: Default::default(),
-			contracts_created,
+			precompile_info_is_new,
+			contracts_created: Default::default(),
+			ed_paid_by_origin: Default::default(),
 			contracts_to_be_destroyed: Default::default(),
+			ed_charged_to_caller,
 		};
 
 		Ok(Some((frame, executable)))
 	}
 
 	/// Create a subsequent nested frame.
+	///
+	/// When the new frame runs PVM code, the interpreter cache of the innermost PVM frame that
+	/// waits on a sub-call is reset first (see `vm::pvm::reset_caller_cache`), so that only one
+	/// PVM frame of the call stack holds a cache. Pre-compiles and EVM frames reset nothing.
 	fn push_frame(
 		&mut self,
 		frame_args: FrameArgs<T, E>,
 		value_transferred: U256,
 		call_resources: &CallResources<T>,
-		read_only: bool,
+		call_protections: CallProtections,
 		input_data: &[u8],
 	) -> Result<Option<ExecutableOrPrecompile<T, E, Self>>, ExecError> {
 		if self.frames.len() as u32 == limits::CALL_STACK_DEPTH {
@@ -1264,37 +1521,56 @@ where
 			);
 		}
 
-		let frame = top_frame_mut!(self);
-		let meter = &mut frame.frame_meter;
-		if let Some((frame, executable)) = Self::new_frame(
+		let Some((frame, executable)) = Self::new_frame(
 			frame_args,
 			value_transferred,
-			meter,
+			&mut top_frame_mut!(self).frame_meter,
 			call_resources,
-			read_only,
+			call_protections,
 			false,
 			input_data,
 			self.exec_config,
-		)? {
-			// EIP-684: an in-construction address is not in `AccountInfoOf` yet, so the
-			// `is_contract` guard in `ContractInfo::new` misses this re-entrant collision.
-			if frame.entry_point == ExportedFunction::Constructor &&
-				self.frames().any(|f| {
-					f.entry_point == ExportedFunction::Constructor &&
-						f.account_id == frame.account_id
-				}) {
-				return Err(Error::<T>::DuplicateContract.into());
-			}
-			self.frames.try_push(frame).map_err(|_| Error::<T>::MaxCallDepthReached)?;
-			Ok(Some(executable))
+			&mut self.access_list,
+		)?
+		else {
+			return Ok(None);
+		};
+		let ed_charged_to_caller = frame.ed_charged_to_caller;
+		// EIP-684: an in-construction address is not in `AccountInfoOf` yet, so the
+		// `is_contract` guard in `ContractInfo::new` misses this re-entrant collision.
+		let pushed = if frame.entry_point == ExportedFunction::Constructor &&
+			self.frames().any(|f| {
+				f.entry_point == ExportedFunction::Constructor && f.account_id == frame.account_id
+			}) {
+			Err(Error::<T>::DuplicateContract)
+		} else if executable.is_pvm() &&
+			let Err(err) = crate::vm::pvm::reset_caller_cache()
+		{
+			log::error!(target: LOG_TARGET, "failed to reset the interpreter cache: {err}");
+			Err(Error::<T>::ExecutionFailed)
 		} else {
-			Ok(None)
+			self.frames.try_push(frame).map_err(|_| Error::<T>::MaxCallDepthReached)
+		};
+		if let Err(err) = pushed {
+			if ed_charged_to_caller {
+				Self::refund_ed_to_caller(&mut top_frame_mut!(self).frame_meter);
+			}
+			return Err(err.into());
 		}
+		Ok(Some(executable))
 	}
 
 	/// Run the current (top) frame.
 	///
 	/// This can be either a call or an instantiate.
+	///
+	/// As for a contract, the pallet holds a provider and a consumer reference on the account of
+	/// a pre-compile with a contract info. A frame that runs such a pre-compile, other than through
+	/// a delegate call, takes them when no contract info is stored for the pre-compile yet, which
+	/// is when [`Self::new_frame`] creates a new one. The contract info is stored when the frame
+	/// succeeds, and the references are taken in the same storage transaction, so both stay or
+	/// neither does. Pre-compiles that match an address prefix have no contract info, so this
+	/// happens once per pre-compile.
 	fn run(
 		&mut self,
 		executable: ExecutableOrPrecompile<T, E, Self>,
@@ -1322,7 +1598,8 @@ where
 			tracer.enter_child_span(
 				from,
 				to,
-				frame.delegate.as_ref().map(|delegate| delegate.callee),
+				(frame.code_address != to).then_some(frame.code_address),
+				frame.delegate.is_some(),
 				frame.read_only,
 				frame.value_transferred,
 				&input_data,
@@ -1348,13 +1625,18 @@ where
 		// The output of the caller frame will be replaced by the output of this run.
 		// It is also not accessible from nested frames.
 		// Hence we drop it early to save the memory.
+		let mocked_call_refunds_ed =
+			mock_answer.is_some() && mem::take(&mut top_frame_mut!(self).ed_charged_to_caller);
 		let frames_len = self.frames.len();
 		if let Some(caller_frame) = match frames_len {
 			0 => None,
-			1 => Some(&mut self.first_frame.last_frame_output),
-			_ => self.frames.get_mut(frames_len - 2).map(|frame| &mut frame.last_frame_output),
+			1 => Some(&mut self.first_frame),
+			_ => self.frames.get_mut(frames_len - 2),
 		} {
-			*caller_frame = Default::default();
+			caller_frame.last_frame_output = Default::default();
+			if mocked_call_refunds_ed {
+				Self::refund_ed_to_caller(&mut caller_frame.frame_meter);
+			}
 		}
 
 		self.with_transient_storage_mut(|transient_storage| {
@@ -1385,15 +1667,13 @@ where
 			// We need to make sure that the contract's account exists before calling its
 			// constructor.
 			if entry_point == ExportedFunction::Constructor {
-				if !frame_system::Pallet::<T>::account_exists(&account_id) {
+				let is_new = !<System<T>>::account_exists(account_id);
+				<System<T>>::inc_providers(account_id);
+				<System<T>>::inc_consumers(account_id)?;
+				if is_new {
 					T::Deposit::init_contract(account_id)?;
 				}
-
-				// A consumer is added at account creation and removed it on termination, otherwise
-				// the runtime could remove the account. As long as a contract exists its
-				// account must exist. With the consumer, a correct runtime cannot remove the
-				// account.
-				<System<T>>::inc_consumers(account_id)?;
+				frame.contracts_created.insert(account_id.clone(), CreatedAccount { is_new });
 
 				// Contracts nonce starts at 1
 				<System<T>>::inc_account_nonce(account_id);
@@ -1414,36 +1694,26 @@ where
 				}
 			}
 
+			if frame.precompile_info_is_new && frame.delegate.is_none() {
+				<System<T>>::inc_providers(account_id);
+				<System<T>>::inc_consumers(account_id)?;
+			}
+
 			// Every non delegate call or instantiate also optionally transfers the balance.
 			// If it is a delegate call, then we've already transferred tokens in the
 			// last non-delegate frame.
-			if frame.delegate.is_none() {
+			if frame.delegate.is_none() &&
 				Self::transfer_from_origin(
 					&self.origin,
 					&caller,
 					account_id,
 					frame.value_transferred,
-					&mut frame.frame_meter,
+					(!frame.ed_charged_to_caller).then_some(&mut frame.frame_meter),
 					self.exec_config,
-				)?;
-			}
-
-			// We need to make sure that the pre-compiles contract exist before executing it.
-			// A few more conditionals:
-			// 	- Only contracts with extended API (has_contract_info) are guaranteed to have an
-			//    account.
-			//  - Only when not delegate calling we are executing in the context of the pre-compile.
-			//    Pre-compiles itself cannot delegate call.
-			if let Some(precompile) = executable.as_precompile() &&
-				precompile.has_contract_info() &&
-				frame.delegate.is_none() &&
-				!<System<T>>::account_exists(account_id)
-			{
-				// prefix matching pre-compiles cannot have a contract info
-				// hence we only mint once per pre-compile
-				T::Currency::mint_into(account_id, T::Currency::minimum_balance())?;
-				// make sure the pre-compile does not destroy its account by accident
-				<System<T>>::inc_consumers(account_id)?;
+					is_first_frame && entry_point == ExportedFunction::Call,
+					entry_point == ExportedFunction::Constructor,
+				)? {
+				frame.ed_paid_by_origin.insert(account_id.clone());
 			}
 
 			let mut code_deposit = executable
@@ -1508,7 +1778,18 @@ where
 							)?
 						},
 					};
-					module.store_code(&self.exec_config, &mut frame.frame_meter)?;
+
+					if module.store_code(&self.exec_config, &mut frame.frame_meter)?.is_some() {
+						// New code is in the storage overlay, so its entries can be warmed.
+						let warmth =
+							self.access_list.warm(access_list::CodeLoadItems::with_info_op(
+								*module.code_hash(),
+								StorageOp::Write,
+							));
+						frame.frame_meter.charge_weight_token(
+							RuntimeCosts::AccessListRegistration(warmth.summary()),
+						)?;
+					}
 					code_deposit = module.code_info().deposit();
 
 					let code_hash = *module.code_hash();
@@ -1516,7 +1797,14 @@ where
 					<CodeInfo<T>>::increment_refcount(code_hash)?;
 				}
 
-				let deposit = frame.contract_info().update_base_deposit(code_deposit);
+				// Root pays no storage deposit, so a base deposit recorded here would never be
+				// held. It stays zero, as storage refunds are bounded by the deposit held above it.
+				let deposit = match &self.origin {
+					Origin::Signed(_) => frame
+						.contract_info()
+						.update_base_deposit(code_deposit, ContractInfo::<T>::account_deposit()),
+					Origin::Root => Zero::zero(),
+				};
 				frame.frame_meter.charge_contract_deposit_and_transfer(
 					frame.account_id.clone(),
 					StorageDeposit::Charge(deposit),
@@ -1533,6 +1821,12 @@ where
 			frame
 				.frame_meter
 				.finalize(contract)
+				.map_err(|e| ExecError { error: e, origin: ErrorOrigin::Callee })?;
+
+			// A log that did not fit the receipt fails the frame it was emitted in, also when the
+			// runtime mirrored it or a precompile did not propagate the error, unless the storage
+			// layer that recorded the overflow was rolled back inside the frame.
+			block_storage::ensure_receipt_within_limit::<T>()
 				.map_err(|e| ExecError { error: e, origin: ErrorOrigin::Callee })?;
 
 			Ok(output)
@@ -1623,6 +1917,8 @@ where
 		// checkpoint. Nested frames commit or roll back the checkpoint they opened.
 		if is_first_frame {
 			let m = self.access_list.metrics();
+			#[cfg(test)]
+			crate::tests::LastAccessListMetrics::set(Some(m));
 			log::trace!(
 				target: LOG_TARGET,
 				"access list metrics: size={size} cold={cold} hot={hot}",
@@ -1633,9 +1929,8 @@ where
 		} else {
 			self.access_list.rollback_frame();
 		}
-		debug_assert_eq!(
-			self.access_list.frame_depth(),
-			access_list_checkpoints_len,
+		defensive_assert!(
+			self.access_list.frame_depth() == access_list_checkpoints_len,
 			"this frame closed exactly the checkpoint it opened",
 		);
 		log::trace!(target: LOG_TARGET, "frame finished with: {output:?}");
@@ -1685,6 +1980,9 @@ where
 
 			// Only weight counter changes are persisted in case of a failure.
 			if !persist {
+				if frame.ed_charged_to_caller {
+					Self::refund_ed_to_caller(&mut prev.frame_meter);
+				}
 				prev.frame_meter.absorb_weight_meter_only(frame.frame_meter);
 				return;
 			}
@@ -1700,9 +1998,8 @@ where
 
 			// only on success inherit the created and to be destroyed contracts
 			prev.contracts_created.extend(frame.contracts_created);
-			for (account, args) in frame.contracts_to_be_destroyed {
-				prev.schedule_termination(account, args);
-			}
+			prev.ed_paid_by_origin.extend(frame.ed_paid_by_origin);
+			prev.contracts_to_be_destroyed.extend(frame.contracts_to_be_destroyed);
 
 			if let Some(contract) = contract {
 				// Persist the info and invalidate the first stale cache we find.
@@ -1740,17 +2037,20 @@ where
 			}
 			// End of the callstack: destroy scheduled contracts in line with EVM semantics.
 			let contracts_created = mem::take(&mut self.first_frame.contracts_created);
+			let mut ed_paid_by_origin = mem::take(&mut self.first_frame.ed_paid_by_origin);
 			let contracts_to_destroy = mem::take(&mut self.first_frame.contracts_to_be_destroyed);
-			for (contract_account, args) in contracts_to_destroy {
-				if args.only_if_same_tx && !contracts_created.contains(&contract_account) {
+			for (contract_account, beneficiary) in contracts_to_destroy {
+				let Some(created) = contracts_created.get(&contract_account).copied() else {
 					continue;
-				}
+				};
 				Self::do_terminate(
 					&mut self.transaction_meter,
 					self.exec_config,
 					&contract_account,
 					&self.origin,
-					&args,
+					&beneficiary,
+					created,
+					&mut ed_paid_by_origin,
 				);
 			}
 		}
@@ -1760,122 +2060,274 @@ where
 	///
 	/// This is a no-op for zero `value`, avoiding events to be emitted for zero balance transfers.
 	///
-	/// If the destination account does not exist, it is pulled into existence by transferring the
-	/// ED from `origin` to the new account. The total amount transferred to `to` will be ED +
-	/// `value`. This makes the ED fully transparent for contracts.
-	/// The same top-up applies to an account that exists but whose free balance plus the native
-	/// part of `value` would stay below the ED, which is exactly when the currency would refuse
-	/// the plain transfer. Such an account can exist when a runtime keeps it alive with its own
-	/// provider reference after it was emptied (Quip keeps every account that has signed), with
-	/// or without held funds. Free balance decides, as it does in the currency. Only the native
-	/// part of `value` counts; its sub-plank dust is credited to revive's dust record, not to the
-	/// free balance. An existing account whose free balance plus `value` reaches the ED gets no
-	/// top-up, even if it held nothing before.
+	/// If [`Self::needs_ed_from_origin`] holds for `to` and `value`, the existential deposit (ED)
+	/// is transferred from `origin` to the destination on top of `value`. This makes the ED fully
+	/// transparent for contracts.
+	///
 	/// The ED transfer is executed atomically with the actual transfer, avoiding the possibility of
-	/// the ED transfer succeeding but the actual transfer failing. In other words, if the `to` does
-	/// not exist, the transfer does fail and nothing will be sent to `to` if either `origin` can
+	/// the ED transfer succeeding but the actual transfer failing. In other words, if the ED is
+	/// needed, the transfer does fail and nothing will be sent to `to` if either `origin` can
 	/// not provide the ED or transferring `value` from `from` to `to` fails.
-	/// Note: This will also fail if `origin` is root.
+	///
+	/// The ED is paid by [`Self::pay_ed`]. It is metered on `meter` as a storage deposit, after
+	/// the transfer succeeded. `meter` is `None` for the value transfer of a frame whose calling
+	/// frame [`Self::new_frame`] charged for the ED already, see [`Frame::ed_charged_to_caller`].
+	/// The transfer runs in the storage transaction of that frame, so the ED is paid only if the
+	/// frame completes.
+	///
+	/// If `charge_top_up_weight` is set, the weight of paying the ED
+	/// ([`RuntimeCosts::ExistentialDepositTopUp`]) is charged on `meter` before the ED is paid.
+	/// A first frame that calls sets it, and so does the termination of a contract for the
+	/// balance it sends right away: no other weight they pay covers the ED. Instantiation weights
+	/// contain the ED, and so does `seal_terminate_logic` for the balance sent at the end of the
+	/// call stack. If the charge fails, nothing is paid and nothing is transferred. A value call
+	/// from a frame pays this weight before the call, see [`Ext::transfer_needs_ed`].
+	///
+	/// Returns whether the origin paid the ED of `to`. The caller records it in
+	/// [`Frame::ed_paid_by_origin`] when the transfer is made by or for a frame.
 	fn transfer<S: State>(
 		origin: &Origin<T>,
 		from: &T::AccountId,
 		to: &T::AccountId,
 		value: U256,
 		preservation: Preservation,
-		meter: &mut ResourceMeter<T, S>,
+		meter: Option<&mut ResourceMeter<T, S>>,
 		exec_config: &ExecConfig<T>,
-	) -> DispatchResult {
+		charge_top_up_weight: bool,
+	) -> Result<bool, DispatchError> {
+		Self::transfer_classified(
+			origin,
+			from,
+			to,
+			value,
+			preservation,
+			meter,
+			exec_config,
+			charge_top_up_weight,
+			false,
+		)
+	}
+
+	/// [`Self::transfer`], where `to_created` says that `to` was created in this transaction by a
+	/// constructor frame (see [`Self::ed_follows_frame_lifecycle`]).
+	fn transfer_classified<S: State>(
+		origin: &Origin<T>,
+		from: &T::AccountId,
+		to: &T::AccountId,
+		value: U256,
+		preservation: Preservation,
+		mut meter: Option<&mut ResourceMeter<T, S>>,
+		exec_config: &ExecConfig<T>,
+		charge_top_up_weight: bool,
+		to_created: bool,
+	) -> Result<bool, DispatchError> {
 		let value = BalanceWithDust::<BalanceOf<T>>::from_value::<T>(value)
 			.map_err(|_| Error::<T>::BalanceConversionFailed)?;
 		if value.is_zero() {
-			return Ok(());
+			return Ok(false);
 		}
 
-		if <System<T>>::account_exists(to) {
-			let (native, _dust) = value.deconstruct();
-			if T::Currency::balance(to).saturating_add(native) >=
-				<T as Config>::Currency::minimum_balance()
-			{
-				return transfer_with_dust::<T>(from, to, value, preservation);
-			}
+		let (native, _dust) = value.deconstruct();
+		if !Self::needs_ed_from_origin(to, native, to_created) {
+			return transfer_with_dust::<T>(from, to, value, preservation).map(|()| false);
 		}
 
-		let origin = origin.account_id()?;
+		if charge_top_up_weight && let Some(meter) = meter.as_deref_mut() {
+			let (_, dust) = value.deconstruct();
+			meter.charge_weight_token(RuntimeCosts::ExistentialDepositTopUp { dust: dust != 0 })?;
+		}
+
 		let ed = <T as Config>::Currency::minimum_balance();
-		let is_eth_tx = exec_config.collect_deposit_from_hold.is_some();
-		with_transaction(|| -> TransactionOutcome<DispatchResult> {
-			// Meter the ED deposit only after the transfer succeeds: the meter is not rolled
-			// back, so metering earlier would count an ED for an account never created.
-			match Ok::<(), DispatchError>(())
-				.and_then(|_| {
-					if is_eth_tx {
-						let credit = T::FeeInfo::withdraw_txfee(ed)
-							.ok_or(Error::<T>::StorageDepositNotEnoughFunds)?;
-						T::Currency::resolve(to, credit)
-							.map_err(|_| Error::<T>::StorageDepositNotEnoughFunds)?;
-						Ok(())
-					} else {
-						T::Currency::transfer(origin, to, ed, Preservation::Preserve)
-							.map(|_| ())
-							.map_err(|_| Error::<T>::StorageDepositNotEnoughFunds.into())
-					}
-				})
-				.and_then(|_| transfer_with_dust::<T>(from, to, value, preservation))
-				.and_then(|_| meter.charge_deposit(&StorageDeposit::Charge(ed)))
-			{
-				Ok(_) => TransactionOutcome::Commit(Ok(())),
+		with_transaction(|| -> TransactionOutcome<Result<bool, DispatchError>> {
+			match Self::pay_ed(origin, to, exec_config)
+				.and_then(|()| transfer_with_dust::<T>(from, to, value, preservation))
+				.and_then(|()| {
+					meter.map_or(Ok(()), |meter| meter.charge_deposit(&StorageDeposit::Charge(ed)))
+				}) {
+				Ok(()) => TransactionOutcome::Commit(Ok(true)),
 				Err(err) => TransactionOutcome::Rollback(Err(err)),
 			}
 		})
 	}
 
+	/// Returns whether a transfer whose native part is `native` to `to` needs the existential
+	/// deposit (ED) from the origin. `to_created` says that a constructor frame created `to` in
+	/// this transaction.
+	///
+	/// For an account revive's frame lifecycle provides for (see
+	/// [`Self::ed_follows_frame_lifecycle`]) it does if `to` cannot have a free balance yet: a
+	/// provider reference keeps it alive while its free balance is below the ED. That is the state
+	/// of a contract account that never held native currency, or that moved its ED away.
+	///
+	/// For any other account, QUI-2810's rule: it does unless `to` exists and its free balance
+	/// plus `native` reaches the ED, which is exactly when the currency would accept the plain
+	/// transfer. So the ED is paid for an account that does not exist, and for one that exists but
+	/// would stay below the ED: one a runtime keeps alive with its own provider reference after it
+	/// was emptied (Quip keeps every account that has signed), with or without held funds, and one
+	/// that exists on sufficient references alone. Free balance decides, as in the currency, and
+	/// only the native part of the value counts. An existing account whose free balance plus
+	/// `native` reaches the ED gets no top-up, even if it held nothing before.
+	///
+	/// At step A the rule never met a contract account: the account did not exist yet when its
+	/// constructor's value arrived. stable2612 gives the account its provider first, so the rule
+	/// is scoped to the accounts it was written for (step B, C1).
+	///
+	/// The ED top-up in [`Self::transfer`], the charge in [`Self::new_frame`] (see
+	/// [`Frame::ed_charged_to_caller`]) and the weight of a value transfer (see
+	/// [`Ext::transfer_needs_ed`]) all decide by this.
+	fn needs_ed_from_origin(to: &T::AccountId, native: BalanceOf<T>, to_created: bool) -> bool {
+		let ed = <T as Config>::Currency::minimum_balance();
+		if Self::ed_follows_frame_lifecycle(to, to_created) {
+			if T::Currency::balance(to) >= ed {
+				return false;
+			}
+			let account = frame_system::Account::<T>::get(to);
+			return account.providers > 0 || account.sufficients == 0;
+		}
+		!(<System<T>>::account_exists(to) && T::Currency::balance(to).saturating_add(native) >= ed)
+	}
+
+	/// Whether revive's frame lifecycle gives `to` its provider reference: an existing contract
+	/// (a contract terminated earlier in this transaction stays one until the transaction ends),
+	/// a contract created in this transaction (`to_created`, the constructor frame before its own
+	/// value transfer included), or a precompile account. Their ED follows stable2612's
+	/// predicate in [`Self::needs_ed_from_origin`].
+	fn ed_follows_frame_lifecycle(to: &T::AccountId, to_created: bool) -> bool {
+		if to_created {
+			return true;
+		}
+		let address = T::AddressMapper::to_address(to);
+		AccountInfo::<T>::is_contract(&address) || is_precompile::<T, E>(&address)
+	}
+
+	/// Whether a frame of this call stack created `account` as a contract in this transaction.
+	fn created_in_transaction(&self, account: &T::AccountId) -> bool {
+		self.frames().any(|frame| frame.contracts_created.contains_key(account))
+	}
+
+	/// The native part of `value`, or zero if it does not convert (the transfer itself then
+	/// fails with `BalanceConversionFailed`).
+	fn native_part(value: U256) -> BalanceOf<T> {
+		BalanceWithDust::<BalanceOf<T>>::from_value::<T>(value)
+			.map(|value| value.deconstruct().0)
+			.unwrap_or_default()
+	}
+
+	/// Refunds `meter` the charge for an existential deposit that [`Self::new_frame`] made on it,
+	/// see [`Frame::ed_charged_to_caller`].
+	fn refund_ed_to_caller<S: State>(meter: &mut ResourceMeter<T, S>) {
+		let refunded = meter
+			.charge_deposit(&StorageDeposit::Refund(<T as Config>::Currency::minimum_balance()));
+		defensive_assert!(refunded.is_ok(), "a refund only raises the resources left");
+	}
+
+	/// Pays the existential deposit (ED) of `to` for `origin`.
+	///
+	/// The ED comes from the account that pays for `origin` (see [`Self::deposit_account`]), so
+	/// the pallet account provides it if `origin` is root, or out of the prepaid fee of an
+	/// Ethereum transaction. The caller meters it as a storage deposit.
+	fn pay_ed(
+		origin: &Origin<T>,
+		to: &T::AccountId,
+		exec_config: &ExecConfig<T>,
+	) -> DispatchResult {
+		let ed = <T as Config>::Currency::minimum_balance();
+		let payer = Self::deposit_account(origin);
+		let paid = match exec_config.funds(&payer) {
+			Funds::TxFee(_) => T::FeeInfo::withdraw_txfee(ed)
+				.and_then(|credit| T::Currency::resolve(to, credit).ok())
+				.is_some(),
+			Funds::Balance(payer) => {
+				T::Currency::transfer(payer, to, ed, Preservation::Preserve).is_ok()
+			},
+		};
+		ensure!(paid, Error::<T>::StorageDepositNotEnoughFunds);
+		Ok(())
+	}
+
 	/// Same as `transfer` but `from` is an `Origin`.
+	///
+	/// Returns whether the origin paid the ED of `to`, see [`Self::transfer`].
 	fn transfer_from_origin<S: State>(
 		origin: &Origin<T>,
 		from: &Origin<T>,
 		to: &T::AccountId,
 		value: U256,
-		meter: &mut ResourceMeter<T, S>,
+		meter: Option<&mut ResourceMeter<T, S>>,
 		exec_config: &ExecConfig<T>,
-	) -> ExecResult {
+		charge_top_up_weight: bool,
+		to_created: bool,
+	) -> Result<bool, ExecError> {
 		// If the from address is root there is no account to transfer from, and therefore we can't
 		// take any `value` other than 0.
 		let from = match from {
 			Origin::Signed(caller) => caller,
-			Origin::Root if value.is_zero() => return Ok(Default::default()),
+			Origin::Root if value.is_zero() => return Ok(false),
 			Origin::Root => return Err(DispatchError::RootNotAllowed.into()),
 		};
-		Self::transfer(origin, from, to, value, Preservation::Preserve, meter, exec_config)
-			.map(|_| Default::default())
-			.map_err(Into::into)
+		Self::transfer_classified(
+			origin,
+			from,
+			to,
+			value,
+			Preservation::Preserve,
+			meter,
+			exec_config,
+			charge_top_up_weight,
+			to_created,
+		)
+		.map_err(Into::into)
 	}
 
 	/// Performs the actual deletion of a contract at the end of a call stack.
 	///
-	/// The contract that asked for the termination is no longer on the call stack, so an error
-	/// here cannot be reported to it. Every balance step is therefore best effort: if it fails it
-	/// is rolled back and the teardown carries on. The contract itself is always deleted.
+	/// The contract is always deleted. The contract that asked for the termination is no longer
+	/// on the call stack, so an error here cannot be reported to it. Every balance step is
+	/// therefore best effort: if it fails it is rolled back and the teardown carries on.
+	///
+	/// The steps, in order:
+	/// - The storage deposit is refunded to the account that pays for `origin`, as far as the
+	///   freezes on the account allow. A freeze can keep part of it on hold. That part stays on the
+	///   account.
+	/// - The pallet takes back the consumer and then the provider reference it holds on the
+	///   account. The system pallet keeps the provider reference while consumer references of other
+	///   pallets are left on the account and nothing else provides for it. The provider reference
+	///   then stays on the account, which stays in place as a plain account.
+	/// - The balance that arrived after the termination was scheduled goes to `beneficiary`. If the
+	///   origin pays the ED of `beneficiary` for it, `beneficiary` is added to `ed_paid_by_origin`,
+	///   so that a beneficiary deleted later at the end of the same call stack gets that ED
+	///   refunded.
+	/// - The existential deposit (ED) goes back to where the origin paid it from, if
+	///   `ed_paid_by_origin` holds the account (see [`Frame::ed_paid_by_origin`]), the account
+	///   holds nothing besides it (no other balance, no hold, no dust) and no consumer reference is
+	///   left on the account. The account is then reaped. Otherwise the ED stays, and so does the
+	///   account as a plain account. A contract deployed to the same address later takes it over.
+	///   The refund is reported to the meter, which charged the ED when the origin paid it.
+	/// - The deposit backend state is torn down on an account that this call stack brought into
+	///   existence and that holds no native balance.
+	/// - The code reference, the contract info and the immutable data are released, and the child
+	///   trie is queued for deletion.
 	fn do_terminate(
 		transaction_meter: &mut TransactionMeter<T>,
 		exec_config: &ExecConfig<T>,
 		contract_account: &T::AccountId,
 		origin: &Origin<T>,
-		args: &TerminateArgs<T>,
+		beneficiary: &T::AccountId,
+		created: CreatedAccount,
+		ed_paid_by_origin: &mut BTreeSet<T::AccountId>,
 	) {
 		let contract_address = T::AddressMapper::to_address(contract_account);
 		// Every scheduled contract has its info stored by now: popping its frame wrote it.
 		let account_info = AccountInfoOf::<T>::get(contract_address).unwrap_or_default();
 
-		// `System.terminate` refunded the deposit when it was called, as far as the freeze on
-		// the account allowed. This refunds what is still held. A freeze can keep part of it on
-		// hold. That part stays on the account.
 		let refund = Self::best_effort(&contract_address, "refund the storage deposit", || {
 			Self::refund_on_terminate(exec_config, contract_account, origin)
 		})
 		.unwrap_or_default();
-
-		// we added this consumer manually when instantiating
-		System::<T>::dec_consumers(contract_account);
+		<System<T>>::dec_consumers(contract_account);
+		Self::best_effort(&contract_address, "release the provider reference", || {
+			<System<T>>::dec_providers(contract_account)
+		});
 
 		// Send the balance that arrived after the termination was scheduled. `Preserve` leaves
 		// the ED and anything a lock, freeze or hold pins on the account. The beneficiary
@@ -1886,45 +2338,74 @@ where
 		//
 		// If the contract named itself as the beneficiary, the sweep is a no-op and the balance
 		// stays on the account, as in EIP-8246.
-		let origin = Self::termination_origin(origin);
 		let balance = <Contracts<T>>::convert_native_to_evm(
 			account_info.balance(contract_account, Preservation::Preserve),
 		);
-		Self::best_effort(&contract_address, "send the remaining balance", || {
-			Self::transfer(
-				&origin,
-				contract_account,
-				&args.beneficiary,
-				balance,
-				Preservation::Preserve,
-				transaction_meter,
-				exec_config,
-			)
-		});
+		let beneficiary_ed_paid =
+			Self::best_effort(&contract_address, "send the remaining balance", || {
+				Self::transfer(
+					origin,
+					contract_account,
+					beneficiary,
+					balance,
+					Preservation::Preserve,
+					Some(&mut *transaction_meter),
+					exec_config,
+					false,
+				)
+			});
+		if beneficiary_ed_paid == Some(true) {
+			ed_paid_by_origin.insert(beneficiary.clone());
+		}
 
 		// A sweep to another beneficiary moves the dust, so it is read only now.
 		let dust = AccountInfoOf::<T>::get(contract_address)
 			.map(|info| info.dust)
 			.unwrap_or_default();
 
-		// ED was minted when the account was brought into existence. Burn it only if the account
-		// holds nothing besides it: no other balance and no dust. Otherwise the ED is kept and
-		// the account stays in place as a plain account, so the balance left on it does not
-		// change. A contract deployed to the same address later takes it over. A hold counts
-		// towards the total balance, and while the account has no other provider its free
-		// balance cannot drop below the ED, so a hold normally skips the burn. A lock or freeze
-		// rolls the burn back, and so does a consumer another pallet placed while the account
-		// has no other provider. A provider or sufficient reference another pallet placed does
-		// not roll it back: the burn goes through and the account stays alive on that reference.
-		if dust == 0 &&
-			T::Currency::total_balance(contract_account) == T::Currency::minimum_balance()
+		let ed = T::Currency::minimum_balance();
+		let ed_refund = if ed_paid_by_origin.contains(contract_account) &&
+			dust == 0 && T::Currency::total_balance(contract_account) == ed &&
+			<System<T>>::consumers(contract_account) == 0
 		{
-			Self::best_effort(&contract_address, "burn the existential deposit", || {
+			Self::best_effort(&contract_address, "refund the existential deposit", || {
+				let payer = Self::deposit_account(origin);
+				match exec_config.funds(&payer) {
+					Funds::TxFee(_) => {
+						let credit = T::Currency::withdraw(
+							contract_account,
+							ed,
+							Precision::Exact,
+							Preservation::Expendable,
+							Fortitude::Polite,
+						)?;
+						T::FeeInfo::deposit_txfee(credit);
+					},
+					Funds::Balance(payer) => {
+						T::Currency::transfer(
+							contract_account,
+							payer,
+							ed,
+							Preservation::Expendable,
+						)?;
+					},
+				}
+				Ok(ed)
+			})
+			.unwrap_or_default()
+		} else {
+			Zero::zero()
+		};
+
+		// The deposit backend set up its own state on an account this transaction brought into
+		// existence. It is torn down if no native balance keeps the account in use.
+		if created.is_new && dust == 0 && T::Currency::total_balance(contract_account).is_zero() {
+			Self::best_effort(&contract_address, "tear down the deposit backend state", || {
 				T::Deposit::destroy_contract(contract_account)
 			});
 		}
 
-		if let AccountType::Contract(info) = account_info.account_type {
+		if let Some(info) = account_info.account_type.contract_info() {
 			// this deletes the code if refcount drops to zero
 			Self::best_effort(&contract_address, "release the code", || {
 				CodeInfo::<T>::decrement_refcount(info.code_hash)
@@ -1940,34 +2421,33 @@ where
 		);
 		ImmutableDataOf::<T>::remove(contract_address);
 
-		// the meter needs to discard all deposits interacting with the terminated contract
-		transaction_meter.terminate(contract_account.clone(), args.refunded.saturating_add(refund));
+		// The meter needs to discard all deposits interacting with the terminated contract. The
+		// ED was metered as a charge when the origin paid it, so its refund is reported here as
+		// well.
+		transaction_meter.terminate(contract_account.clone(), refund.saturating_add(ed_refund));
 
 		log::trace!(target: LOG_TARGET, "Terminated {contract_address:?}");
 	}
 
-	/// The origin that receives the refunds of a terminated contract.
+	/// The account that pays the existential deposits a call stack needs, and that receives the
+	/// refunds of a terminated contract.
 	///
-	/// If root created the contract we need to use the pallet account_id because root has no
-	/// account.
-	fn termination_origin(origin: &Origin<T>) -> Origin<T> {
+	/// Root has no account, so the pallet account stands in for it.
+	fn deposit_account(origin: &Origin<T>) -> T::AccountId {
 		match origin {
-			Origin::Signed(o) => Origin::Signed(o.clone()),
-			Origin::Root => Origin::from_account_id(crate::Pallet::<T>::account_id()),
+			Origin::Signed(account) => account.clone(),
+			Origin::Root => crate::Pallet::<T>::account_id(),
 		}
 	}
 
-	/// The storage deposit refund that `System.terminate` does when it is called.
-	///
-	/// Refunds the deposit held on `contract_account` to the termination origin, as far as the
-	/// freezes on the account allow, and returns the amount refunded.
+	/// Refunds the storage deposit held on `contract_account` to the account that pays for
+	/// `origin`, as far as the freezes on the account allow, and returns the amount refunded.
 	fn refund_on_terminate(
 		exec_config: &ExecConfig<T>,
 		contract_account: &T::AccountId,
 		origin: &Origin<T>,
 	) -> Result<BalanceOf<T>, DispatchError> {
-		let origin = Self::termination_origin(origin);
-		T::Deposit::refund_all(contract_account, exec_config.funds(origin.account_id()?))
+		T::Deposit::refund_all(contract_account, exec_config.funds(&Self::deposit_account(origin)))
 	}
 
 	/// Runs `f` in its own storage transaction.
@@ -2057,6 +2537,11 @@ where
 		self.block_number = block_number;
 	}
 
+	#[cfg(test)]
+	pub fn access_list_metrics(&self) -> crate::access_list::AccessListMetrics {
+		self.access_list.metrics()
+	}
+
 	fn block_hash(&self, block_number: U256) -> Option<H256> {
 		let Ok(block_number) = BlockNumberFor::<T>::try_from(block_number) else {
 			return None;
@@ -2109,6 +2594,46 @@ where
 			f(&self.transient_storage)
 		}
 	}
+
+	/// Resolves where the code reported for `address` comes from, with a single
+	/// `AccountInfoOf` read.
+	///
+	/// Single source of truth for `code_hash`, `code_size` and `copy_code_slice`, which
+	/// must all resolve code from the same sources in the same priority order.
+	fn code_source(&self, address: &H160) -> Option<CodeSource<'_>> {
+		if let Some(code) = <AllPrecompiles<T>>::code(address.as_fixed_bytes()).or_else(|| {
+			self.exec_config
+				.mock_handler
+				.as_ref()
+				.and_then(|handler| handler.mocked_code(*address))
+		}) {
+			return Some(CodeSource::Virtual(code));
+		}
+
+		let (contract, target) = <AccountInfo<T>>::load_contract_with_delegation(address);
+
+		// EIP-7702: delegated EOAs return `0xef0100 || target` as their code.
+		//
+		// PVM caveat: resolc lowers CODESIZE to the `code_size` host function, so inside
+		// a delegated EOA's execution CODESIZE reports 23 instead of the size of the
+		// target's PVM blob. Fixing that needs a separate host function and a matching
+		// resolc change; tracked as a follow-up.
+		if let Some(target) = target {
+			return Some(CodeSource::Indicator(<AccountInfo<T>>::delegation_indicator(&target)));
+		}
+
+		contract.map(|contract| CodeSource::Contract(contract.code_hash))
+	}
+}
+
+/// Where the code reported for an address comes from.
+enum CodeSource<'a> {
+	/// A precompile's code stub or mocked code. Never stored in `PristineCode`.
+	Virtual(&'a [u8]),
+	/// The EIP-7702 delegation indicator `0xef0100 || target`.
+	Indicator([u8; 23]),
+	/// The code hash of a deployed contract whose code is stored in `PristineCode`.
+	Contract(H256),
 }
 
 impl<'a, T, E> Ext for Stack<'a, T, E>
@@ -2121,6 +2646,7 @@ where
 		call_resources: &CallResources<T>,
 		address: H160,
 		input_data: Vec<u8>,
+		call_protections: CallProtections,
 	) -> Result<(), ExecError> {
 		// We reset the return data now, so it is cleared out even if no new frame was executed.
 		// This is for example the case for unknown code hashes or creating the frame fails.
@@ -2145,7 +2671,7 @@ where
 			},
 			value,
 			call_resources,
-			self.is_read_only(),
+			call_protections.inherit(self.top_frame()),
 			&input_data,
 		)? {
 			self.run(executable, input_data)
@@ -2170,27 +2696,29 @@ where
 				crate::Pallet::<T>::evm_balance(&addr),
 			);
 		});
+		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
+		// A beneficiary still in its constructor is not a stored contract yet (step B, C1).
+		let beneficiary_created = self.created_in_transaction(&beneficiary);
 		let frame = top_frame_mut!(self);
 		let contract_address = T::AddressMapper::to_address(&frame.account_id);
-		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
 
 		// balance transfer is immediate
-		Self::transfer(
+		if Self::transfer_classified(
 			&self.origin,
 			&frame.account_id,
 			&beneficiary,
 			<Contracts<T>>::evm_balance(&contract_address),
 			Preservation::Preserve,
-			&mut frame.frame_meter,
+			Some(&mut frame.frame_meter),
 			self.exec_config,
-		)?;
+			true,
+			beneficiary_created,
+		)? {
+			frame.ed_paid_by_origin.insert(beneficiary.clone());
+		}
 
 		// schedule for delayed deletion
-		let account_id = frame.account_id.clone();
-		self.top_frame_mut().schedule_termination(
-			account_id,
-			TerminateArgs { beneficiary, only_if_same_tx: true, refunded: Zero::zero() },
-		);
+		frame.contracts_to_be_destroyed.insert(frame.account_id.clone(), beneficiary);
 		Ok(CodeRemoved::Yes)
 	}
 
@@ -2199,7 +2727,12 @@ where
 	}
 
 	fn immutable_data_len(&mut self) -> u32 {
-		self.top_frame_mut().contract_info().immutable_data_len()
+		let frame = self.top_frame_mut();
+		if frame.code_address == T::AddressMapper::to_address(&frame.account_id) {
+			frame.contract_info().immutable_data_len()
+		} else {
+			limits::IMMUTABLE_BYTES
+		}
 	}
 
 	fn get_immutable_data(&mut self) -> Result<ImmutableData, DispatchError> {
@@ -2207,13 +2740,9 @@ where
 			return Err(Error::<T>::InvalidImmutableAccess.into());
 		}
 
-		// Immutable is read from contract code being executed
-		let address = self
-			.top_frame()
-			.delegate
-			.as_ref()
-			.map(|d| d.callee)
-			.unwrap_or(T::AddressMapper::to_address(self.account_id()));
+		// Immutable data is read from the address where the code originates.
+		// This handles regular contracts, delegated accounts (EIP-7702), and delegate_call.
+		let address = self.top_frame().code_address;
 		Ok(<ImmutableDataOf<T>>::get(address).ok_or_else(|| Error::<T>::InvalidImmutableAccess)?)
 	}
 
@@ -2225,6 +2754,29 @@ where
 		frame.contract_info().set_immutable_data_len(data.len() as u32);
 		<ImmutableDataOf<T>>::insert(T::AddressMapper::to_address(&frame.account_id), &data);
 		Ok(())
+	}
+
+	fn transfer_needs_ed(&self, address: &H160, value: U256) -> bool {
+		let account = account_id_of::<T, E>(address);
+		Self::needs_ed_from_origin(
+			&account,
+			Self::native_part(value),
+			self.created_in_transaction(&account),
+		)
+	}
+}
+
+impl<'a, T, E> BuiltinPrecompileExt for Stack<'a, T, E>
+where
+	T: Config,
+	E: Executable<T>,
+{
+	fn warm<A: Access>(&mut self, access: A) -> Summarized<A::Warmth> {
+		self.access_list.warm(access)
+	}
+
+	fn warmth_of<A: Access>(&self, access: A) -> Summarized<A::Warmth> {
+		self.access_list.warmth_of(access)
 	}
 }
 
@@ -2245,6 +2797,9 @@ where
 		// This is for example the case when creating the frame fails.
 		*self.last_frame_output_mut() = Default::default();
 
+		ensure!(!self.is_read_only(), Error::<T>::StateChangeDenied);
+		self.ensure_not_stipend_limited()?;
+
 		let sender = self.top_frame().account_id.clone();
 		let executable = {
 			let executable = match &mut code {
@@ -2258,7 +2813,11 @@ where
 					E::from_evm_init_code(initcode, sender.clone())?
 				},
 				Code::Existing(hash) => {
-					let executable = E::from_storage(*hash, self.frame_meter_mut())?;
+					let executable = Self::load_code(
+						&mut self.access_list,
+						&mut top_frame_mut!(self).frame_meter,
+						access_list::CodeLoadItems::with_info_op(*hash, StorageOp::Write),
+					)?;
 					ensure!(executable.code_info().is_pvm(), <Error<T>>::EvmConstructedFromHash);
 					executable
 				},
@@ -2272,7 +2831,7 @@ where
 				},
 				value,
 				call_resources,
-				self.is_read_only(),
+				CallProtections::none().inherit(self.top_frame()),
 				&input_data,
 			)?
 		};
@@ -2297,38 +2856,37 @@ where
 		dest_addr: &H160,
 		value: U256,
 		input_data: Vec<u8>,
-		allows_reentry: ReentrancyProtection,
-		read_only: bool,
+		call_protections: CallProtections,
 	) -> Result<(), ExecError> {
-		// Before pushing the new frame: Protect the caller contract against reentrancy attacks.
-		// It is important to do this before calling `allows_reentry` so that a direct recursion
-		// is caught by it.
-
-		if allows_reentry == ReentrancyProtection::Strict {
-			self.top_frame_mut().allows_reentry = false;
-		}
-
 		// We reset the return data now, so it is cleared out even if no new frame was executed.
 		// This is for example the case for balance transfers or when creating the frame fails.
 		*self.last_frame_output_mut() = Default::default();
 
-		let try_call = || {
-			// Enable read-only access if requested; cannot disable it if already set.
-			let is_read_only = read_only || self.is_read_only();
+		if !value.is_zero() {
+			ensure!(
+				!call_protections.read_only && !self.is_read_only(),
+				Error::<T>::StateChangeDenied
+			);
+			// Checks the caller's frame, not the callee's, so a `transfer` or `send` still
+			// moves value.
+			self.ensure_not_stipend_limited()?;
+		}
 
-			// We can skip the stateful lookup for pre-compiles.
-			let dest = if <AllPrecompiles<T>>::get::<Self>(dest_addr.as_fixed_bytes()).is_some() {
-				T::AddressMapper::to_fallback_account_id(dest_addr)
-			} else {
-				T::AddressMapper::to_account_id(dest_addr)
-			};
+		// Before pushing the new frame: Protect the caller contract against reentrancy attacks.
+		// It is important to do this before calling `allows_reentry` so that a direct recursion
+		// is caught by it.
+
+		if call_protections.reentrancy == ReentrancyProtection::Strict {
+			self.top_frame_mut().allows_reentry = false;
+		}
+
+		let try_call = || {
+			let call_protections = call_protections.inherit(self.top_frame());
+
+			let dest = account_id_of::<T, E>(dest_addr);
 
 			if !self.allows_reentry(&dest) {
 				return Err(<Error<T>>::ReentranceDenied.into());
-			}
-
-			if allows_reentry == ReentrancyProtection::AllowNext {
-				self.top_frame_mut().allows_reentry = false;
 			}
 
 			// We ignore instantiate frames in our search for a cached contract.
@@ -2354,7 +2912,7 @@ where
 				FrameArgs::Call { dest: dest.clone(), cached_info, delegated_call: None },
 				value,
 				call_resources,
-				is_read_only,
+				call_protections,
 				&input_data,
 			)? {
 				self.run(executable, input_data)
@@ -2364,7 +2922,8 @@ where
 						T::AddressMapper::to_address(self.account_id()),
 						T::AddressMapper::to_address(&dest),
 						None,
-						is_read_only,
+						false,
+						call_protections.read_only,
 						value,
 						&input_data,
 						Default::default(),
@@ -2379,21 +2938,28 @@ where
 					}) {
 					*self.last_frame_output_mut() = mock_answer.clone();
 					Ok(mock_answer)
-				} else if is_read_only && value.is_zero() {
+				} else if value.is_zero() {
 					Ok(Default::default())
-				} else if is_read_only {
-					Err(Error::<T>::StateChangeDenied.into())
 				} else {
 					let account_id = self.account_id().clone();
+					let dest_created = self.created_in_transaction(&dest);
 					let frame = top_frame_mut!(self);
 					Self::transfer_from_origin(
 						&self.origin,
 						&Origin::from_account_id(account_id),
 						&dest,
 						value,
-						&mut frame.frame_meter,
+						Some(&mut frame.frame_meter),
 						self.exec_config,
+						false,
+						dest_created,
 					)
+					.map(|ed_paid| {
+						if ed_paid {
+							frame.ed_paid_by_origin.insert(dest.clone());
+						}
+						Default::default()
+					})
 				};
 
 				if_tracing(|t| {
@@ -2442,6 +3008,7 @@ where
 		value: Option<Vec<u8>>,
 		take_old: bool,
 	) -> Result<WriteOutcome, DispatchError> {
+		ensure!(!self.is_read_only(), Error::<T>::StateChangeDenied);
 		let account_id = self.account_id().clone();
 		self.with_transient_storage_mut(|transient_storage| {
 			transient_storage.write(&account_id, key, value, take_old)
@@ -2488,39 +3055,26 @@ where
 	}
 
 	fn code_hash(&self, address: &H160) -> H256 {
-		if let Some(code) = <AllPrecompiles<T>>::code(address.as_fixed_bytes()).or_else(|| {
-			self.exec_config
-				.mock_handler
-				.as_ref()
-				.and_then(|handler| handler.mocked_code(*address))
-		}) {
-			return sp_io::hashing::keccak_256(code).into();
+		match self.code_source(address) {
+			Some(CodeSource::Virtual(code)) => sp_io::hashing::keccak_256(code).into(),
+			Some(CodeSource::Indicator(indicator)) => sp_io::hashing::keccak_256(&indicator).into(),
+			Some(CodeSource::Contract(code_hash)) => code_hash,
+			None if System::<T>::account_exists(&T::AddressMapper::to_account_id(address)) => {
+				EMPTY_CODE_HASH
+			},
+			None => H256::zero(),
 		}
-
-		<AccountInfo<T>>::load_contract(&address)
-			.map(|contract| contract.code_hash)
-			.unwrap_or_else(|| {
-				if System::<T>::account_exists(&T::AddressMapper::to_account_id(address)) {
-					return EMPTY_CODE_HASH;
-				}
-				H256::zero()
-			})
 	}
 
 	fn code_size(&self, address: &H160) -> u64 {
-		if let Some(code) = <AllPrecompiles<T>>::code(address.as_fixed_bytes()).or_else(|| {
-			self.exec_config
-				.mock_handler
-				.as_ref()
-				.and_then(|handler| handler.mocked_code(*address))
-		}) {
-			return code.len() as u64;
+		match self.code_source(address) {
+			Some(CodeSource::Virtual(code)) => code.len() as u64,
+			Some(CodeSource::Indicator(indicator)) => indicator.len() as u64,
+			Some(CodeSource::Contract(code_hash)) => {
+				CodeInfoOf::<T>::get(code_hash).map(|info| info.code_len()).unwrap_or_default()
+			},
+			None => 0,
 		}
-
-		<AccountInfo<T>>::load_contract(&address)
-			.and_then(|contract| CodeInfoOf::<T>::get(contract.code_hash))
-			.map(|info| info.code_len())
-			.unwrap_or_default()
 	}
 
 	fn caller_is_origin(&self, use_caller_of_caller: bool) -> bool {
@@ -2563,17 +3117,25 @@ where
 		crate::Pallet::<T>::convert_native_to_evm(min)
 	}
 
-	fn deposit_event(&mut self, topics: Vec<H256>, data: Vec<u8>) {
+	fn deposit_event(
+		&mut self,
+		topics: ContractLogTopics,
+		data: Vec<u8>,
+	) -> Result<(), DispatchError> {
 		let contract = T::AddressMapper::to_address(self.account_id());
+		block_storage::capture_frame_log::<T>(&contract, &data, &topics)?;
+
 		if_tracing(|tracer| {
 			let log_index = frame_system::Pallet::<Self::T>::event_count();
 			tracer.log_event(contract, &topics, &data, log_index);
 		});
 
-		// Capture the log only if it is generated by an Ethereum transaction.
-		block_storage::capture_ethereum_log(&contract, &data, &topics);
-
-		Contracts::<Self::T>::deposit_event(Event::ContractEmitted { contract, data, topics });
+		Contracts::<Self::T>::deposit_event(Event::ContractEmitted {
+			contract,
+			data,
+			topics: topics.into_inner(),
+		});
+		Ok(())
 	}
 
 	fn block_number(&self) -> U256 {
@@ -2646,6 +3208,11 @@ where
 		self.top_frame().read_only
 	}
 
+	fn ensure_not_stipend_limited(&self) -> Result<(), DispatchError> {
+		ensure!(!self.top_frame().stipend_limited, Error::<T>::OutOfGas);
+		Ok(())
+	}
+
 	fn is_delegate_call(&self) -> bool {
 		self.top_frame().delegate.is_some()
 	}
@@ -2659,55 +3226,81 @@ where
 	}
 
 	fn copy_code_slice(&mut self, buf: &mut [u8], address: &H160, code_offset: usize) {
-		let len = buf.len();
-		if len == 0 {
+		fn copy_padded(buf: &mut [u8], code: &[u8], code_offset: usize) {
+			let code = code.get(code_offset..).unwrap_or_default();
+			let len = buf.len().min(code.len());
+			buf[..len].copy_from_slice(&code[..len]);
+			buf[len..].fill(0);
+		}
+
+		if buf.is_empty() {
 			return;
 		}
 
-		let code_hash = self.code_hash(address);
-		let code = crate::PristineCode::<T>::get(&code_hash).unwrap_or_default();
-
-		let len = len.min(code.len().saturating_sub(code_offset));
-		if len > 0 {
-			buf[..len].copy_from_slice(&code[code_offset..code_offset + len]);
+		match self.code_source(address) {
+			Some(CodeSource::Virtual(code)) => copy_padded(buf, code, code_offset),
+			Some(CodeSource::Indicator(indicator)) => copy_padded(buf, &indicator, code_offset),
+			Some(CodeSource::Contract(code_hash)) => copy_padded(
+				buf,
+				&crate::PristineCode::<T>::get(&code_hash).unwrap_or_default(),
+				code_offset,
+			),
+			None => buf.fill(0),
 		}
-
-		buf[len..].fill(0);
 	}
 
 	fn terminate_caller(&mut self, beneficiary: &H160) -> Result<(), DispatchError> {
 		ensure!(self.top_frame().delegate.is_none(), Error::<T>::PrecompileDelegateDenied);
+		ensure!(!self.is_read_only(), Error::<T>::StateChangeDenied);
+		self.ensure_not_stipend_limited()?;
 		let parent = self.frames_mut().nth(1).ok_or_else(|| Error::<T>::ContractNotFound)?;
 		ensure!(parent.entry_point == ExportedFunction::Call, Error::<T>::TerminatedInConstructor);
 		ensure!(parent.delegate.is_none(), Error::<T>::PrecompileDelegateDenied);
 
 		let contract_address = T::AddressMapper::to_address(&parent.account_id);
+
+		// EIP-7702: delegated EOAs cannot be destroyed via the system precompile.
+		ensure!(
+			!AccountInfo::<T>::is_delegated(&contract_address),
+			Error::<T>::CannotTerminateDelegatedAccount,
+		);
+
 		let beneficiary = T::AddressMapper::to_account_id(beneficiary);
 
 		let parent_account_id = parent.account_id.clone();
-
-		// Refund the storage deposit before the payout. The hold counts towards any freeze on
-		// the account, so after the payout it would be needed to cover the freeze. Released now,
-		// it is paid back as far as the freeze allows, and only the remainder stays on hold.
-		let refunded =
-			Self::refund_on_terminate(&self.exec_config, &parent_account_id, &self.origin)?;
+		// A beneficiary still in its constructor is not a stored contract yet (step B, C1).
+		let beneficiary_created = self.created_in_transaction(&beneficiary);
 
 		// balance transfer is immediate
-		Self::transfer(
+		let frame = top_frame_mut!(self);
+		if Self::transfer_classified(
 			&self.origin,
 			&parent_account_id,
 			&beneficiary,
 			<Contracts<T>>::evm_balance(&contract_address),
 			Preservation::Preserve,
-			&mut top_frame_mut!(self).frame_meter,
+			Some(&mut frame.frame_meter),
 			&self.exec_config,
-		)?;
+			true,
+			beneficiary_created,
+		)? {
+			frame.ed_paid_by_origin.insert(beneficiary.clone());
+		}
 
 		// schedule for delayed deletion
-		let args = TerminateArgs { beneficiary, only_if_same_tx: false, refunded };
-		self.top_frame_mut().schedule_termination(parent_account_id, args);
+		frame.contracts_to_be_destroyed.insert(parent_account_id, beneficiary);
 
 		Ok(())
+	}
+
+	fn burn_from_caller(&mut self, value: U256) -> Result<(), DispatchError> {
+		ensure!(self.top_frame().delegate.is_none(), Error::<T>::PrecompileDelegateDenied);
+		self.ensure_not_stipend_limited()?;
+		let caller = self.caller();
+		let from = caller.account_id()?;
+		let value = BalanceWithDust::<BalanceOf<T>>::from_value::<T>(value)
+			.map_err(|_| Error::<T>::BalanceConversionFailed)?;
+		burn_with_dust::<T>(from, value, BurnKind::Issuance)
 	}
 
 	fn effective_gas_price(&self) -> U256 {
@@ -2739,37 +3332,14 @@ where
 		take_old: bool,
 	) -> Result<WriteOutcome, DispatchError> {
 		assert!(self.has_contract_info());
+		ensure!(!self.is_read_only(), Error::<T>::StateChangeDenied);
+		self.ensure_not_stipend_limited()?;
 		let frame = self.top_frame_mut();
 		frame.contract_info.get(&frame.account_id).write(
 			key.into(),
 			value,
 			Some(&mut frame.frame_meter),
 			take_old,
-		)
-	}
-
-	fn touch_storage_access(
-		&mut self,
-		transient: bool,
-		key: &Key,
-		op: StorageOp,
-	) -> StorageAccessKind {
-		if transient {
-			return StorageAccessKind::Transient;
-		}
-		let address = self.address();
-		StorageAccessKind::Persistent(
-			self.access_list.touch(AccessEntry { address, slot: key.into() }, op),
-		)
-	}
-
-	fn peek_storage_access(&self, transient: bool, key: &Key) -> StorageAccessKind {
-		if transient {
-			return StorageAccessKind::Transient;
-		}
-		let address = self.address();
-		StorageAccessKind::Persistent(
-			self.access_list.peek(&AccessEntry { address, slot: key.into() }),
 		)
 	}
 
@@ -2784,32 +3354,37 @@ pub fn is_precompile<T: Config, E: Executable<T>>(address: &H160) -> bool {
 	<AllPrecompiles<T>>::get::<Stack<'_, T, E>>(address.as_fixed_bytes()).is_some()
 }
 
-/// Runs the balance work of a termination: the storage deposit refund that `System.terminate`
-/// does when it is called, followed by the teardown at the end of the call stack. `SELFDESTRUCT`
-/// (`only_if_same_tx`) does not refund when it is called, so the refund is skipped for it.
+/// Returns the account id of `address`.
+fn account_id_of<T: Config, E: Executable<T>>(address: &H160) -> T::AccountId {
+	// We can skip the stateful lookup for pre-compiles.
+	if is_precompile::<T, E>(address) {
+		T::AddressMapper::to_fallback_account_id(address)
+	} else {
+		T::AddressMapper::to_account_id(address)
+	}
+}
+
+/// Runs the teardown of a terminated contract at the end of the call stack.
+///
+/// The contract is treated as created in this transaction at an account that did not exist, with
+/// the existential deposit paid by the origin. This runs every step of the teardown.
 #[cfg(feature = "runtime-benchmarks")]
 pub fn bench_do_terminate<T: Config>(
 	transaction_meter: &mut TransactionMeter<T>,
 	exec_config: &ExecConfig<T>,
 	contract_account: &T::AccountId,
 	origin: &Origin<T>,
-	beneficiary: T::AccountId,
-	only_if_same_tx: bool,
-) -> Result<(), DispatchError> {
-	type BenchStack<'a, T> = Stack<'a, T, crate::ContractBlob<T>>;
-	let refunded = if only_if_same_tx {
-		Zero::zero()
-	} else {
-		BenchStack::<T>::refund_on_terminate(exec_config, contract_account, origin)?
-	};
-	BenchStack::<T>::do_terminate(
+	beneficiary: &T::AccountId,
+) {
+	Stack::<T, crate::ContractBlob<T>>::do_terminate(
 		transaction_meter,
 		exec_config,
 		contract_account,
 		origin,
-		&TerminateArgs { beneficiary, only_if_same_tx, refunded },
+		beneficiary,
+		CreatedAccount { is_new: true },
+		&mut BTreeSet::from([contract_account.clone()]),
 	);
-	Ok(())
 }
 
 mod sealing {

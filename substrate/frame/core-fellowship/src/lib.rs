@@ -37,9 +37,9 @@
 //!   `bump` to demote the candidate by one rank.
 //! - If a candidate fails to be promoted to a member within the `offboard_timeout` period, then
 //!   anyone may call `bump` to remove the account's candidacy.
-//! - Pre-existing members may call `import_member` on themselves (formerly `import`) to have their
-//!   rank recognised and be inducted into this pallet (to gain a salary and allow for eventual
-//!   promotion).
+//! - Pre-existing members may be inducted into this pallet by anyone calling `import_member`
+//!   (formerly the self-service `import`) to have their rank recognised (to gain a salary and allow
+//!   for eventual promotion).
 //! - If, externally to this pallet, a member or candidate has their rank removed completely, then
 //!   `offboard` may be called to remove them entirely from this pallet.
 //!
@@ -369,7 +369,7 @@ pub mod pallet {
 				params.offboard_timeout
 			} else {
 				let rank_index = Self::rank_to_index(rank).ok_or(Error::<T, I>::InvalidRank)?;
-				params.demotion_period[rank_index]
+				*params.demotion_period.get(rank_index).ok_or(Error::<T, I>::InvalidRank)?
 			};
 
 			if demotion_period.is_zero() {
@@ -519,7 +519,8 @@ pub mod pallet {
 
 			let params = Params::<T, I>::get();
 			let rank_index = Self::rank_to_index(to_rank).ok_or(Error::<T, I>::InvalidRank)?;
-			let min_period = params.min_promotion_period[rank_index];
+			let min_period =
+				*params.min_promotion_period.get(rank_index).ok_or(Error::<T, I>::InvalidRank)?;
 			// Ensure enough time has passed.
 			ensure!(
 				member.last_promotion.saturating_add(min_period) <= now,
@@ -643,9 +644,9 @@ pub mod pallet {
 		/// This resets `last_proof` to the current block and `last_promotion` will be set to zero,
 		/// thereby delaying any automatic demotion but allowing immediate promotion.
 		///
-		/// - `origin`: A signed origin of a ranked, but not tracked, account.
-		/// - `who`: The account ID of the collective member to be inducted.
-		#[pallet::weight(T::WeightInfo::set_partial_params())]
+		/// - `origin`: Any signed account.
+		/// - `who`: The ranked, but not tracked, collective member to be inducted.
+		#[pallet::weight(T::WeightInfo::import_member())]
 		#[pallet::call_index(11)]
 		pub fn import_member(
 			origin: OriginFor<T>,
@@ -747,6 +748,18 @@ pub mod pallet {
 		}
 	}
 
+	#[pallet::hooks]
+	impl<T: Config<I>, I: 'static> Hooks<frame_system::pallet_prelude::BlockNumberFor<T>>
+		for Pallet<T, I>
+	{
+		#[cfg(feature = "try-runtime")]
+		fn try_state(
+			_n: frame_system::pallet_prelude::BlockNumberFor<T>,
+		) -> Result<(), sp_runtime::TryRuntimeError> {
+			Self::do_try_state()
+		}
+	}
+
 	impl<T: Config<I>, I: 'static> GetSalary<RankOf<T, I>, T::AccountId, T::Balance> for Pallet<T, I> {
 		fn get_salary(rank: RankOf<T, I>, who: &T::AccountId) -> T::Balance {
 			let index = match Self::rank_to_index(rank) {
@@ -760,8 +773,51 @@ pub mod pallet {
 			let params = Params::<T, I>::get();
 			let salary =
 				if member.is_active { params.active_salary } else { params.passive_salary };
-			salary[index]
+			// `GetSalary::get_salary` returns `T::Balance` directly, not a `Result`, so an
+			// out-of-range rank can't be rejected here the way `bump`/`promote` reject it; fall
+			// back to zero, consistent with the early returns above.
+			salary.get(index).copied().unwrap_or_default()
 		}
+	}
+}
+
+#[cfg(any(feature = "try-runtime", test))]
+impl<T: Config<I>, I: 'static> Pallet<T, I> {
+	/// Ensure the correctness of the state of this pallet.
+	///
+	/// This should be valid before or after each state transition of this pallet.
+	pub(crate) fn do_try_state() -> Result<(), sp_runtime::TryRuntimeError> {
+		Self::try_state_members()?;
+		Self::try_state_member_evidence()?;
+		Ok(())
+	}
+
+	/// # Invariants
+	///
+	/// * Every account in [`Member`] must also be ranked in the underlying `T::Members` collective.
+	fn try_state_members() -> Result<(), sp_runtime::TryRuntimeError> {
+		Member::<T, I>::iter().try_for_each(|(who, _)| -> Result<(), sp_runtime::TryRuntimeError> {
+			ensure!(
+				T::Members::rank_of(&who).is_some(),
+				"Account in `Member` is not ranked in the underlying collective"
+			);
+			Ok(())
+		})
+	}
+
+	/// # Invariants
+	///
+	/// * Every account in [`MemberEvidence`] must also exist in [`Member`].
+	fn try_state_member_evidence() -> Result<(), sp_runtime::TryRuntimeError> {
+		MemberEvidence::<T, I>::iter().try_for_each(
+			|(who, _)| -> Result<(), sp_runtime::TryRuntimeError> {
+				ensure!(
+					Member::<T, I>::contains_key(&who),
+					"Account in `MemberEvidence` is not tracked in `Member`"
+				);
+				Ok(())
+			},
+		)
 	}
 }
 

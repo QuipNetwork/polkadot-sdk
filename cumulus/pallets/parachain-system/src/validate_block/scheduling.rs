@@ -7,13 +7,10 @@
 //! Validates the header chain from scheduling_parent to internal_scheduling_parent,
 //! and verifies relay_parent is at or before internal_scheduling_parent.
 
-use alloc::vec::Vec;
-use codec::{Decode, Encode};
 use cumulus_primitives_core::{
-	relay_chain::{ApprovedPeerId, Header as RelayChainHeader, Slot, UMPSignal, UMP_SEPARATOR},
-	ClaimQueueOffset, CoreSelector, SchedulingProof, SignedSchedulingInfo,
+	relay_chain::{Header as RelayChainHeader, Slot},
+	SchedulingProof, SignedSchedulingInfo,
 };
-use frame_support::{traits::Get, BoundedVec};
 use polkadot_parachain_primitives::primitives::ValidationParamsExtension;
 use sp_consensus_babe::digests::CompatibleDigestItem as BabeDigestItem;
 use sp_runtime::traits::Header as HeaderT;
@@ -109,8 +106,10 @@ pub fn validate_v3_scheduling(
 		},
 		(true, Some(ValidationParamsExtension::V3 { relay_parent, scheduling_parent })) => {
 			// V3 enabled and extension present: validate scheduling
-			let scheduling_proof = scheduling_proof
-				.expect("V3 candidates require ParachainBlockData::V2 with scheduling_proof");
+			let scheduling_proof = scheduling_proof.expect(
+				"V3 scheduling requires a `ParachainBlockData` that carries a scheduling proof \
+				(V2, or V3 with `scheduling_proof: Some`)",
+			);
 
 			match check_scheduling(
 				scheduling_proof,
@@ -223,105 +222,10 @@ pub fn check_scheduling(
 	Ok(internal_scheduling_parent)
 }
 
-/// The UMP signal tail a candidate emits to the relay chain, parachain-side mirror of
-/// [`polkadot_primitives::vstaging::CandidateUMPSignals`].
-///
-/// The relay decoder (`CandidateCommitments::ump_signals`) is the contract we build for: it
-/// rejects a second occurrence of either variant (`DuplicateUMPSignal`) and any third signal
-/// (`TooManyUMPSignals`), and parses only the run after the *first* `UMP_SEPARATOR`. We panic
-/// rather than emit a tail it would reject — a violation here is our own runtime's bug, not
-/// adversarial input.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SchedulingSignals {
-	select_core: Option<(CoreSelector, ClaimQueueOffset)>,
-	approved_peer: Option<ApprovedPeerId>,
-}
-
-impl SchedulingSignals {
-	/// Parse the encoded `UMPSignal`s a PoV's blocks emitted after the in-block `UMP_SEPARATOR`
-	/// and push the canonical scheduling tail into `upward_messages` via [`Self::emit`].
-	///
-	/// Panics on a repeated variant *even when values match*: the relay decoder counts
-	/// occurrences, not distinct values, so a duplicate is a bug regardless. All parsing and
-	/// duplicate-detection panics fire before [`Self::emit`] pushes anything, so a panic never
-	/// leaves `upward_messages` half-written.
-	pub fn from_block_signals<S: Get<u32>>(
-		raw: &[Vec<u8>],
-		upward_messages: &mut BoundedVec<Vec<u8>, S>,
-	) {
-		let mut signals = Self::default();
-		for bytes in raw {
-			// NOTE: this match is intentionally exhaustive (no `_` arm). Adding a new
-			// `UMPSignal` variant must fail to compile here, forcing a deliberate decision:
-			// new non-scheduling signal classes (e.g. the speculative-messaging
-			// `Requires`/`Provides` commitments) must be handled explicitly — either passed
-			// through untouched or routed to their own override path — and must NOT be
-			// silently dropped. Such classes may also have different cardinality rules; the
-			// per-variant singleton check below applies only to the scheduling signals.
-			match UMPSignal::decode(&mut &bytes[..]).expect("Failed to decode `UMPSignal`") {
-				UMPSignal::SelectCore(selector, offset) => {
-					if signals.select_core.replace((selector, offset)).is_some() {
-						panic!("Parachain emitted more than one `SelectCore` UMP signal");
-					}
-				},
-				UMPSignal::ApprovedPeer(peer_id) => {
-					if signals.approved_peer.replace(peer_id).is_some() {
-						panic!("Parachain emitted more than one `ApprovedPeer` UMP signal");
-					}
-				},
-			}
-		}
-		signals.emit(upward_messages);
-	}
-
-	/// Build the tail from a verified `SignedSchedulingInfo`, which wholesale replaces the
-	/// block's emitted signals (the signer signed all three fields), and push it into
-	/// `upward_messages` via [`Self::emit`].
-	pub fn from_scheduling_info<S: Get<u32>>(
-		signed_info: &SignedSchedulingInfo,
-		upward_messages: &mut BoundedVec<Vec<u8>, S>,
-	) {
-		let payload = &signed_info.payload;
-		let signals = Self {
-			select_core: Some((
-				payload.core_selector,
-				ClaimQueueOffset(payload.claim_queue_offset),
-			)),
-			approved_peer: Some(payload.peer_id.clone()),
-		};
-		signals.emit(upward_messages);
-	}
-
-	fn is_empty(&self) -> bool {
-		self.select_core.is_none() && self.approved_peer.is_none()
-	}
-
-	/// Order is `SelectCore` then `ApprovedPeer`, matching
-	/// `pallet_parachain_system::send_ump_signals`. Emits nothing — not even a separator — when
-	/// empty, since the relay decoder keys off the first `UMP_SEPARATOR`.
-	fn emit<S: Get<u32>>(self, upward_messages: &mut BoundedVec<Vec<u8>, S>) {
-		if self.is_empty() {
-			return;
-		}
-		upward_messages
-			.try_push(UMP_SEPARATOR)
-			.expect("UMPSignals does not fit in UMPMessages");
-		if let Some((selector, offset)) = self.select_core {
-			upward_messages
-				.try_push(UMPSignal::SelectCore(selector, offset).encode())
-				.expect("UMPSignals does not fit in UMPMessages");
-		}
-		if let Some(peer_id) = self.approved_peer {
-			upward_messages
-				.try_push(UMPSignal::ApprovedPeer(peer_id).encode())
-				.expect("UMPSignals does not fit in UMPMessages");
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use alloc::vec::Vec;
 	use cumulus_primitives_core::{
 		CoreSelector, SchedulingInfoPayload, SchedulingProof, SignedSchedulingInfo,
 	};
@@ -725,7 +629,9 @@ mod tests {
 	}
 
 	#[test]
-	#[should_panic(expected = "V3 candidates require ParachainBlockData::V2 with scheduling_proof")]
+	#[should_panic(
+		expected = "V3 scheduling requires a `ParachainBlockData` that carries a scheduling proof"
+	)]
 	fn v3_enabled_missing_scheduling_proof_panics() {
 		let (ext, _, _) = make_v3_initial_submission(3);
 		// Pass None as scheduling_proof to simulate a V0/V1 POV
@@ -941,156 +847,5 @@ mod tests {
 			resubmission_proof_with_offset(TEST_MAX_CQ_OFFSET);
 		check_scheduling(&proof, relay_parent, scheduling_parent, 0, TEST_MAX_CQ_OFFSET)
 			.expect("offset at cap is valid");
-	}
-
-	// =========================================================================
-	// SchedulingSignals tests
-	// =========================================================================
-
-	fn signed_with(
-		core_selector: CoreSelector,
-		claim_queue_offset: u8,
-		peer_id: ApprovedPeerId,
-	) -> SignedSchedulingInfo {
-		SignedSchedulingInfo {
-			payload: SchedulingInfoPayload::new(
-				core_selector,
-				claim_queue_offset,
-				peer_id,
-				Default::default(),
-			),
-			signature: [0u8; 64],
-		}
-	}
-
-	fn peer(byte: u8) -> ApprovedPeerId {
-		ApprovedPeerId::try_from(vec![byte; 4]).expect("4 bytes fits the bound; qed")
-	}
-
-	/// A `BoundedVec` with the same shape as `validate_block`'s `upward_messages`, for
-	/// exercising `SchedulingSignals::emit`.
-	type TestUpwardMessages = BoundedVec<Vec<u8>, frame_support::traits::ConstU32<1024>>;
-
-	#[test]
-	fn from_block_signals_roundtrips_select_core_and_approved_peer() {
-		// Both signals present: parsed into the canonical tail, then emitted as
-		// [SEPARATOR, SelectCore, ApprovedPeer] in that exact order.
-		let raw = vec![
-			UMPSignal::SelectCore(CoreSelector(7), ClaimQueueOffset(1)).encode(),
-			UMPSignal::ApprovedPeer(peer(0xAA)).encode(),
-		];
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_block_signals(&raw, &mut out);
-		assert_eq!(
-			out.into_inner(),
-			vec![
-				UMP_SEPARATOR,
-				UMPSignal::SelectCore(CoreSelector(7), ClaimQueueOffset(1)).encode(),
-				UMPSignal::ApprovedPeer(peer(0xAA)).encode(),
-			]
-		);
-	}
-
-	#[test]
-	fn from_block_signals_select_core_only() {
-		// Block emitted only a `SelectCore`: no `ApprovedPeer` field, one signal emitted.
-		let raw = vec![UMPSignal::SelectCore(CoreSelector(3), ClaimQueueOffset(0)).encode()];
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_block_signals(&raw, &mut out);
-		assert_eq!(
-			out.into_inner(),
-			vec![
-				UMP_SEPARATOR,
-				UMPSignal::SelectCore(CoreSelector(3), ClaimQueueOffset(0)).encode()
-			]
-		);
-	}
-
-	#[test]
-	#[should_panic(expected = "more than one `SelectCore`")]
-	fn from_block_signals_panics_on_duplicate_select_core_same_value() {
-		// Two identical `SelectCore` signals: still an error. The relay decoder counts
-		// occurrences, not distinct values, so matching duplicates would be rejected too.
-		let raw = vec![
-			UMPSignal::SelectCore(CoreSelector(1), ClaimQueueOffset(0)).encode(),
-			UMPSignal::SelectCore(CoreSelector(1), ClaimQueueOffset(0)).encode(),
-		];
-		SchedulingSignals::from_block_signals(&raw, &mut TestUpwardMessages::default());
-	}
-
-	#[test]
-	#[should_panic(expected = "more than one `SelectCore`")]
-	fn from_block_signals_panics_on_duplicate_select_core_different_value() {
-		let raw = vec![
-			UMPSignal::SelectCore(CoreSelector(1), ClaimQueueOffset(0)).encode(),
-			UMPSignal::SelectCore(CoreSelector(2), ClaimQueueOffset(0)).encode(),
-		];
-		SchedulingSignals::from_block_signals(&raw, &mut TestUpwardMessages::default());
-	}
-
-	#[test]
-	#[should_panic(expected = "more than one `ApprovedPeer`")]
-	fn from_block_signals_panics_on_duplicate_approved_peer() {
-		let raw = vec![
-			UMPSignal::ApprovedPeer(peer(0xAA)).encode(),
-			UMPSignal::ApprovedPeer(peer(0xBB)).encode(),
-		];
-		SchedulingSignals::from_block_signals(&raw, &mut TestUpwardMessages::default());
-	}
-
-	#[test]
-	fn from_block_signals_empty_emits_nothing() {
-		// No signals in, nothing out — not even a separator.
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_block_signals(&[], &mut out);
-		assert!(out.is_empty());
-	}
-
-	#[test]
-	fn from_scheduling_info_sources_all_fields() {
-		// All three values — `core_selector`, `claim_queue_offset`, `peer_id` — are signed
-		// by the resubmitting collator, so the override sources every field from the signed
-		// payload. Distinct values ensure no field is sourced from the wrong place.
-		let signed = signed_with(CoreSelector(7), 3, peer(0xAA));
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_scheduling_info(&signed, &mut out);
-		assert_eq!(
-			out.into_inner(),
-			vec![
-				UMP_SEPARATOR,
-				UMPSignal::SelectCore(CoreSelector(7), ClaimQueueOffset(3)).encode(),
-				UMPSignal::ApprovedPeer(peer(0xAA)).encode(),
-			]
-		);
-	}
-
-	#[test]
-	fn from_scheduling_info_emits_peer_verbatim_even_if_empty() {
-		// The payload `peer_id` is a plain (non-`Option`) type → always-override. An empty
-		// peer is emitted verbatim as `ApprovedPeer([])`, NOT omitted and NOT replaced by the
-		// block's peer. Empty/invalid peers are the resubmitter's own reputation loss and are
-		// handled gracefully downstream; the PVF forwards exactly what was signed.
-		let signed = signed_with(CoreSelector(5), 1, ApprovedPeerId::default());
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_scheduling_info(&signed, &mut out);
-		assert_eq!(
-			out.into_inner(),
-			vec![
-				UMP_SEPARATOR,
-				UMPSignal::SelectCore(CoreSelector(5), ClaimQueueOffset(1)).encode(),
-				UMPSignal::ApprovedPeer(ApprovedPeerId::default()).encode(),
-			]
-		);
-	}
-
-	#[test]
-	fn from_scheduling_info_emits_even_when_block_emitted_nothing() {
-		// The override is authoritative and independent of what the block emitted: a
-		// resubmission always produces its tail. (At the call site this is what decouples
-		// the override from the old `!upward_message_signals.is_empty()` guard.)
-		let signed = signed_with(CoreSelector(0), 0, peer(0xCC));
-		let mut out = TestUpwardMessages::default();
-		SchedulingSignals::from_scheduling_info(&signed, &mut out);
-		assert!(!out.is_empty());
 	}
 }

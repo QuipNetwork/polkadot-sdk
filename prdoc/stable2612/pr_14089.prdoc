@@ -1,0 +1,10 @@
+title: 'frame-support: name the missing pub use pallet::* in the runtime macro error'
+doc:
+- audience: Runtime Dev
+  description: |-
+    Using a pallet in a runtime when its crate does not contain `pub use pallet::*;` now also
+    reports an unresolved import whose name points at the missing re-export, in addition to the
+    error about `tt_default_parts_v2`.
+crates:
+- name: frame-support-procedural
+  bump: patch

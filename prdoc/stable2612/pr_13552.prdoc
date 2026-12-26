@@ -1,0 +1,26 @@
+title: 'xcm-executor: pay for the end-of-message refund and stop buying back refunds'
+doc:
+- audience: Runtime Dev
+  description: |-
+    The executor refunds unused weight at the end of every paid message and traps what is left
+    in its registers, and this work was free. The benchmarks of `BuyExecution` and `PayFees` now
+    also run that end-of-message processing, so every message that pays for execution pays for
+    it too. Runtimes get this when they regenerate their XCM weights. The `BuyExecution`
+    benchmark buys a fixed weight when `worst_case_for_trader` gives no limit, where it used to
+    buy nothing.
+
+    A refund is no longer sold back to the trader when holding has no room for it. The trader
+    is now not asked for a refund when holding has no free slot, and keeps it. Leftover fees that
+    holding has no room for stay in the fees register and are trapped on their own at the end of
+    the message, so they can be claimed. Before, they were lost. `RefundSurplus` succeeds either
+    way. Holding only gets that full when a message fills it on purpose, so this keeps the code
+    simple and does not try to do more for that case.
+- audience: Runtime User
+  description: |-
+    `BuyExecution` and `PayFees` cost slightly more, as they now also pay for the refund of
+    unused weight and the trapping of leftover assets at the end of the message.
+crates:
+- name: staging-xcm-executor
+  bump: patch
+- name: pallet-xcm-benchmarks
+  bump: patch

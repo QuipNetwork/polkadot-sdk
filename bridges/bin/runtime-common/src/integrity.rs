@@ -354,12 +354,21 @@ pub fn check_message_lane_weights<
 		C::maximal_incoming_message_dispatch_weight(),
 	);
 
+	// The maximal extrinsic weight bounds everything booked for a transaction before dispatch, so
+	// what is left for its call is that weight without the base weight for its size.
+	let max_call_weight = |transaction_size: u32| {
+		C::max_extrinsic_weight().saturating_sub(frame_system::Pallet::<T>::base_extrinsic_weight(
+			frame_support::dispatch::DispatchClass::Normal,
+			transaction_size as usize,
+		))
+	};
+
 	// check that weights allow us to receive messages
 	let max_incoming_message_proof_size =
 		bridged_chain_extra_storage_proof_size.saturating_add(C::maximal_incoming_message_size());
 	pallet_bridge_messages::ensure_able_to_receive_message::<Weights<T, MessagesPalletInstance>>(
 		C::max_extrinsic_size(),
-		C::max_extrinsic_weight(),
+		max_call_weight(max_incoming_message_proof_size),
 		max_incoming_message_proof_size,
 		C::maximal_incoming_message_dispatch_weight(),
 	);
@@ -372,7 +381,7 @@ pub fn check_message_lane_weights<
 	);
 	pallet_bridge_messages::ensure_able_to_receive_confirmation::<Weights<T, MessagesPalletInstance>>(
 		C::max_extrinsic_size(),
-		C::max_extrinsic_weight(),
+		max_call_weight(max_incoming_inbound_lane_data_proof_size),
 		max_incoming_inbound_lane_data_proof_size,
 		this_chain_max_unrewarded_relayers,
 		this_chain_max_unconfirmed_messages,

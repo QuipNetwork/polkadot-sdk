@@ -1,0 +1,11 @@
+title: 'AHMv2: HRMP: warn instead of defensive when migrated deposit is short'
+doc:
+- audience: Runtime Dev
+  description: |-
+    On Polkadot some HRMP deposits are short: the hold a migration hands them over from cannot
+    cover them whole. `pallet-hrmp-para` no longer triggers a defensive failure for it in
+    `ReceiveMigratedDeposits::receive_deposit`, instead it logs a warning.
+
+crates:
+- name: pallet-hrmp-para
+  bump: patch

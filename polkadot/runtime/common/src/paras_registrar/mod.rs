@@ -24,11 +24,12 @@
 pub mod migration;
 
 use alloc::vec::Vec;
-use core::result;
+use core::{matches, result};
 use frame_support::{
 	dispatch::DispatchResult,
 	ensure,
 	pallet_prelude::Weight,
+	storage::with_storage_layer,
 	traits::{Currency, Get, ReservableCurrency},
 };
 use frame_system::{self, ensure_root, ensure_signed, pallet_prelude::BlockNumberFor};
@@ -206,6 +207,8 @@ pub mod pallet {
 		/// Cannot perform a parachain slot / lifecycle swap. Check that the state of both paras
 		/// are correct for the swap to work.
 		CannotSwap,
+		/// The operation is scaffolded but not implemented yet.
+		NotImplemented,
 	}
 
 	/// Pending swap operations.
@@ -218,6 +221,11 @@ pub mod pallet {
 	/// only do so if it isn't yet registered. (After that, it's up to governance to do so.)
 	#[pallet::storage]
 	pub type Paras<T: Config> =
+		StorageMap<_, Twox64Concat, ParaId, ParaInfo<T::AccountId, BalanceOf<T>>>;
+
+	/// Deposits of deregistered paras, returned by `deregister` once they are offboarded.
+	#[pallet::storage]
+	pub type PendingRefunds<T: Config> =
 		StorageMap<_, Twox64Concat, ParaId, ParaInfo<T::AccountId, BalanceOf<T>>>;
 
 	/// The next free `ParaId`.
@@ -288,6 +296,9 @@ pub mod pallet {
 		///
 		/// The deposit taken can be specified for this registration. Any `ParaId`
 		/// can be registered, including sub-1000 IDs which are System Parachains.
+		///
+		/// Deprecated where registration runs through `pallet-registrar-para`: use its
+		/// `force_register` there, since a para registered here is unknown to that pallet.
 		#[pallet::call_index(1)]
 		#[pallet::weight(<T as Config>::WeightInfo::force_register())]
 		pub fn force_register(
@@ -305,10 +316,24 @@ pub mod pallet {
 		/// Deregister a Para Id, freeing all data and returning any deposit.
 		///
 		/// The caller must be Root, the `para` owner, or the `para` itself. The para must be an
-		/// on-demand parachain.
+		/// on-demand parachain. It is scheduled for offboarding and the deposit is only returned
+		/// when Root or the manager calls this again once the para is offboarded, even if the para
+		/// is locked.
 		#[pallet::call_index(2)]
 		#[pallet::weight(<T as Config>::WeightInfo::deregister())]
 		pub fn deregister(origin: OriginFor<T>, id: ParaId) -> DispatchResult {
+			if let Some(info) = PendingRefunds::<T>::get(id) {
+				if ensure_signed(origin.clone()).map_or(true, |who| who != info.manager) {
+					ensure_root(origin)?;
+				}
+				ensure!(!paras::Pallet::<T>::is_offboarding(id), Error::<T>::CannotDeregister);
+
+				PendingRefunds::<T>::remove(id);
+				<T as Config>::Currency::unreserve(&info.manager, info.deposit);
+				Self::deposit_event(Event::<T>::Deregistered { para_id: id });
+				return Ok(());
+			}
+
 			Self::ensure_root_para_or_owner(origin, id)?;
 			Self::do_deregister(id)
 		}
@@ -464,6 +489,12 @@ pub mod pallet {
 			new_head: HeadData,
 		) -> DispatchResult {
 			Self::ensure_root_para_or_owner(origin, para)?;
+			ensure!(paras::Pallet::<T>::is_valid_para(para), Error::<T>::NotRegistered);
+			ensure!(
+				new_head.0.len() <=
+					configuration::ActiveConfig::<T>::get().max_head_data_size as usize,
+				Error::<T>::HeadDataTooLarge
+			);
 			polkadot_runtime_parachains::set_current_head::<T>(para, new_head);
 			Ok(())
 		}
@@ -609,6 +640,114 @@ impl<T: Config> registrar_primitives::ParachainRegistrar for Pallet<T> {
 			false,
 		)
 	}
+
+	// No origin, manager or lock check: the parachain registrar does those before asking.
+	fn deregister(para_id: u32) -> DispatchResult {
+		let id = ParaId::from(para_id);
+		// Rolls back if `schedule_para_cleanup` fails after earlier writes.
+		with_storage_layer(|| {
+			// A retry after a lost answer: cleanup is already scheduled.
+			if matches!(
+				paras::Pallet::<T>::lifecycle(id),
+				Some(ParaLifecycle::OffboardingParathread) |
+					Some(ParaLifecycle::OffboardingParachain)
+			) {
+				return Ok(());
+			}
+			Self::do_deregister(id)
+		})
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn setup_worst_case_deregister(para_id: u32) -> DispatchResult {
+		use frame_system::RawOrigin;
+		use polkadot_runtime_parachains::shared;
+
+		// The sample size the paras pallet's own benchmarks assume for per-para lists.
+		const OTHER_PARAS: u32 = 1024;
+
+		<Self as registrar_primitives::ParachainRegistrar>::setup_worst_case_code_upgrade(para_id)?;
+
+		// A pending upgrade makes offboarding scan the active PVF votes. Its code is trusted so it
+		// gets no vote of its own, which would make offboarding fail.
+		let now = frame_system::Pallet::<T>::block_number();
+		let upgrade = ValidationCode(alloc::vec![1u8; MIN_CODE_SIZE as usize]);
+		paras::Pallet::<T>::add_trusted_validation_code(RawOrigin::Root.into(), upgrade.clone())?;
+		paras::Pallet::<T>::force_schedule_code_upgrade(
+			RawOrigin::Root.into(),
+			ParaId::from(para_id),
+			upgrade,
+			now,
+		)?;
+
+		let others: Vec<ParaId> =
+			(1..=OTHER_PARAS).map(|i| ParaId::from(para_id.saturating_add(i))).collect();
+		for other in &others {
+			// Unknown code, so each upgrade opens a vote of its own.
+			let mut code = alloc::vec![0u8; MIN_CODE_SIZE as usize];
+			code[..4].copy_from_slice(&u32::from(*other).to_le_bytes());
+			paras::Pallet::<T>::force_schedule_code_upgrade(
+				RawOrigin::Root.into(),
+				*other,
+				ValidationCode(code),
+				now,
+			)?;
+		}
+		paras::ActionsQueue::<T>::insert(shared::Pallet::<T>::scheduled_session(), others);
+		Ok(())
+	}
+
+	fn check_head_data(head_len: u32) -> Result<(), ()> {
+		let max = configuration::ActiveConfig::<T>::get().max_head_data_size;
+		if head_len <= max {
+			Ok(())
+		} else {
+			Err(())
+		}
+	}
+
+	fn set_current_head(para_id: u32, head: Vec<u8>) {
+		polkadot_runtime_parachains::set_current_head::<T>(ParaId::from(para_id), HeadData(head));
+	}
+
+	fn check_code_upgrade(para_id: u32, code_len: u32) -> Result<(), ()> {
+		let id = ParaId::from(para_id);
+		let max = configuration::ActiveConfig::<T>::get().max_code_size as u32;
+		// `paras` would still schedule an upgrade while onboarding, where a rejected genesis PVF
+		// leaves it behind, or while offboarding.
+		if !paras::Pallet::<T>::is_valid_para(id) ||
+			!polkadot_runtime_parachains::can_upgrade_validation_code::<T>(id) ||
+			code_len > max ||
+			code_len < MIN_CODE_SIZE
+		{
+			return Err(());
+		}
+		Ok(())
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn setup_worst_case_code_upgrade(para_id: u32) -> DispatchResult {
+		use frame_system::RawOrigin;
+
+		let code = Self::worst_validation_code();
+		<Self as registrar_primitives::ParachainRegistrar>::register(
+			frame_benchmarking::account("manager", 0, 0),
+			para_id,
+			Self::worst_head_data().0,
+			code.0.clone(),
+		)?;
+		paras::Pallet::<T>::add_trusted_validation_code(RawOrigin::Root.into(), code)?;
+		Self::execute_pending_transitions();
+		Ok(())
+	}
+
+	fn schedule_code_upgrade(para_id: u32, validation_code: Vec<u8>) -> DispatchResult {
+		polkadot_runtime_parachains::schedule_code_upgrade::<T>(
+			ParaId::from(para_id),
+			ValidationCode(validation_code),
+			UpgradeStrategy::ApplyAtExpectedBlock,
+		)
+	}
 }
 
 impl<T: Config> Pallet<T> {
@@ -702,17 +841,25 @@ impl<T: Config> Pallet<T> {
 	}
 
 	/// Deregister a Para Id, freeing all data returning any deposit.
+	///
+	/// An on-demand parachain is only scheduled for offboarding and its deposit is moved to
+	/// [`PendingRefunds`] until it is offboarded.
 	fn do_deregister(id: ParaId) -> DispatchResult {
 		match paras::Pallet::<T>::lifecycle(id) {
-			// Para must be a parathread (on-demand parachain), or not exist at all.
-			Some(ParaLifecycle::Parathread) | None => {},
+			Some(ParaLifecycle::Parathread) => {
+				polkadot_runtime_parachains::schedule_para_cleanup::<T>(id)
+					.map_err(|_| Error::<T>::CannotDeregister)?;
+				// Taken out of `Paras`, so the manager can not register the ID again.
+				if let Some(info) = Paras::<T>::take(&id).filter(|info| !info.deposit.is_zero()) {
+					PendingRefunds::<T>::insert(id, info);
+				}
+			},
+			None => {
+				if let Some(info) = Paras::<T>::take(&id) {
+					<T as Config>::Currency::unreserve(&info.manager, info.deposit);
+				}
+			},
 			_ => return Err(Error::<T>::NotParathread.into()),
-		}
-		polkadot_runtime_parachains::schedule_para_cleanup::<T>(id)
-			.map_err(|_| Error::<T>::CannotDeregister)?;
-
-		if let Some(info) = Paras::<T>::take(&id) {
-			<T as Config>::Currency::unreserve(&info.manager, info.deposit);
 		}
 
 		PendingSwap::<T>::remove(id);

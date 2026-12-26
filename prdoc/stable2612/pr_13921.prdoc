@@ -1,0 +1,10 @@
+title: 'fatxpool: make revalidation resubmit linear instead of quadratic'
+doc:
+- audience: Node Dev
+  description: |-
+    Closes #8120
+
+    `ValidatedPool::resubmit` drained its `IndexMap` by taking the first key and calling `shift_remove`, which moves every remaining entry on each call, so applying a view revalidation result was quadratic in the number of transactions.
+crates:
+- name: sc-transaction-pool
+  bump: patch

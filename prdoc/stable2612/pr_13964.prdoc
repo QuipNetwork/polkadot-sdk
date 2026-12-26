@@ -1,0 +1,14 @@
+title: 'xcm: fee traders handle a zero fee or refund'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `FixedRateOfFungible::refund_weight` panicked in debug builds for a refund worth less than one
+    unit and put a 0 entry into holding in release builds. It now returns `None`, and
+    `quote_weight` returns a 0 quote without panicking. `UsingComponents` and
+    `TakeFirstAssetTrader` return the payment untouched on a 0 fee, and
+    `TakeFirstAssetTrader::quote_weight` returns a 0 quote instead of panicking in debug builds.
+crates:
+- name: staging-xcm-builder
+  bump: patch
+- name: cumulus-primitives-utility
+  bump: patch

@@ -52,14 +52,18 @@ interface ISystem {
 	/// Returns the code hash of the caller.
 	function ownCodeHash() external view returns (bytes32);
 
-	/// Returns the amount of `Weight` left.
+	/// Returns the amount of `Weight` left, without the part the calling contract keeps under the
+	/// EIP-150 63/64 rule.
 	function weightLeft() external view returns (uint64 refTime, uint64 proofSize);
 
 	/// Terminate the calling contract of this function and send balance to `beneficiary`.
+	/// The contract is only deleted if it was created in the same transaction (EIP-6780).
 	/// This will revert if:
 	/// - called from constructor
 	/// - called from static context
 	/// - called from delegate context
+	/// - called by the callee of a `transfer`, `send` or any call with that shape, or by a
+	///   contract that callee calls
 	function terminate(address beneficiary) external;
 
 	/// Verify a sr25519 signature
@@ -78,4 +82,16 @@ interface ISystem {
 	///
 	/// - `publicKey`: The public key bytes.
 	function ecdsaToEthAddress(uint8[33] calldata publicKey) external view returns (bytes20);
+
+	/// Burn `amount` of the native token from the spendable balance of the calling contract or
+	/// account and remove it from the total issuance. `amount` has EVM decimals. The existential
+	/// deposit cannot be burned.
+	/// This will revert if:
+	/// - the spendable balance of the caller is lower than `amount`
+	/// - `amount` is larger than the balance type of the chain can hold
+	/// - `msg.value` is not zero
+	/// - the pre-compile is reached through a delegate call
+	/// Called from static context, by the callee of a `transfer`, `send` or any call with that
+	/// shape, or by a contract that callee calls, it fails without revert data.
+	function burn(uint256 amount) external;
 }

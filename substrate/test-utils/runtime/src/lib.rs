@@ -25,6 +25,7 @@ extern crate alloc;
 pub mod extrinsic;
 #[cfg(feature = "std")]
 pub mod genesismap;
+pub mod inherent_upgrade_pallet;
 pub mod substrate_test_pallet;
 
 #[cfg(not(feature = "std"))]
@@ -94,6 +95,12 @@ pub mod wasm_binary_logging_disabled {
 	include!(concat!(env!("OUT_DIR"), "/wasm_binary_logging_disabled.rs"));
 }
 
+/// The runtime without [`inherent_upgrade_pallet`] and with `spec_version` 1.
+#[cfg(feature = "std")]
+pub mod wasm_binary_without_inherent_upgrade_pallet {
+	include!(concat!(env!("OUT_DIR"), "/wasm_binary_without_inherent_upgrade_pallet.rs"));
+}
+
 /// Wasm binary unwrapped. If built with `SKIP_WASM_BUILD`, the function panics.
 #[cfg(feature = "std")]
 pub fn wasm_binary_unwrap() -> &'static [u8] {
@@ -112,7 +119,23 @@ pub fn wasm_binary_logging_disabled_unwrap() -> &'static [u8] {
 	)
 }
 
+// The `runtime_version` macro operates on the AST, so the `spec_version` can not be set using
+// `cfg` inside of the declaration.
+#[cfg(without_inherent_upgrade_pallet)]
+#[sp_version::runtime_version]
+pub const VERSION: RuntimeVersion = RuntimeVersion {
+	spec_name: alloc::borrow::Cow::Borrowed("test"),
+	impl_name: alloc::borrow::Cow::Borrowed("parity-test"),
+	authoring_version: 1,
+	spec_version: 1,
+	impl_version: 2,
+	apis: RUNTIME_API_VERSIONS,
+	transaction_version: 1,
+	system_version: 1,
+};
+
 /// Test runtime version.
+#[cfg(not(without_inherent_upgrade_pallet))]
 #[sp_version::runtime_version]
 pub const VERSION: RuntimeVersion = RuntimeVersion {
 	spec_name: alloc::borrow::Cow::Borrowed("test"),
@@ -254,6 +277,8 @@ decl_runtime_apis! {
 		fn verify_ed25519(sig: ed25519::Signature, public: ed25519::Public, message: Vec<u8>) -> bool;
 		/// Write the given `value` under the given `key` into the storage and then optional panic.
 		fn write_key_value(key: Vec<u8>, value: Vec<u8>, panic: bool);
+		/// Spin in an infinite loop (for execution-timeout tests).
+		fn spin();
 	}
 }
 
@@ -267,12 +292,6 @@ pub type Executive = frame_executive::Executive<
 
 #[derive(Copy, Clone, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo)]
 pub struct CheckSubstrateCall;
-
-impl sp_runtime::traits::Printable for CheckSubstrateCall {
-	fn print(&self) {
-		"CheckSubstrateCall".print()
-	}
-}
 
 impl sp_runtime::traits::RefundWeight for CheckSubstrateCall {
 	fn refund(&mut self, _weight: frame_support::weights::Weight) {}
@@ -328,6 +347,21 @@ impl sp_runtime::traits::TransactionExtension<RuntimeCall> for CheckSubstrateCal
 	}
 }
 
+// `construct_runtime!` only supports `feature` and `test` predicates in `cfg` attributes.
+#[cfg(not(without_inherent_upgrade_pallet))]
+construct_runtime!(
+	pub enum Runtime
+	{
+		System: frame_system,
+		Babe: pallet_babe,
+		SubstrateTest: substrate_test_pallet::pallet,
+		Utility: pallet_utility,
+		Balances: pallet_balances,
+		InherentUpgrade: inherent_upgrade_pallet,
+	}
+);
+
+#[cfg(without_inherent_upgrade_pallet)]
 construct_runtime!(
 	pub enum Runtime
 	{
@@ -415,8 +449,6 @@ impl pallet_balances::Config for Runtime {
 	type ExistentialDeposit = ExistentialDeposit;
 	type AccountStore = System;
 	type WeightInfo = pallet_balances::weights::SubstrateWeight<Runtime>;
-	type FreezeIdentifier = ();
-	type MaxFreezes = ();
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type RuntimeFreezeReason = RuntimeFreezeReason;
 	type DoneSlashHandler = ();
@@ -430,6 +462,8 @@ impl pallet_utility::Config for Runtime {
 }
 
 impl substrate_test_pallet::Config for Runtime {}
+
+impl inherent_upgrade_pallet::Config for Runtime {}
 
 // Required for `pallet_babe::Config`.
 impl pallet_timestamp::Config for Runtime {
@@ -557,8 +591,8 @@ impl_runtime_apis! {
 			vec![]
 		}
 
-		fn check_inherents(_block: <Block as BlockT>::LazyBlock, _data: InherentData) -> CheckInherentsResult {
-			CheckInherentsResult::new()
+		fn check_inherents(block: <Block as BlockT>::LazyBlock, data: InherentData) -> CheckInherentsResult {
+			data.check_extrinsics(&block)
 		}
 	}
 
@@ -670,6 +704,13 @@ impl_runtime_apis! {
 
 			if panic {
 				panic!("I'm just following my master");
+			}
+		}
+
+		fn spin() {
+			let mut i = 0u64;
+			loop {
+				i = core::hint::black_box(i).wrapping_add(1);
 			}
 		}
 	}
@@ -786,6 +827,7 @@ impl_runtime_apis! {
 		fn get_preset(name: &Option<PresetId>) -> Option<Vec<u8>> {
 			get_preset::<RuntimeGenesisConfig>(name, |name| {
 				 let patch = match name.as_ref() {
+					"invalid_json" => return Some("invalid json preset".as_bytes().to_vec()),
 					"staging" => {
 						let endowed_accounts: Vec<AccountId> = vec![
 							Sr25519Keyring::Bob.public().into(),
@@ -947,11 +989,12 @@ fn test_witness(proof: StorageProof, root: crate::Hash) {
 		&backend,
 		#[cfg(feature = "std")]
 		None,
+		crate::VERSION.state_version(),
 	);
 	assert!(ext.storage(b"value3").is_some());
-	assert!(ext.storage_root(Default::default()).as_slice() == &root[..]);
+	assert!(ext.storage_root().as_slice() == &root[..]);
 	ext.place_storage(vec![0], Some(vec![1]));
-	assert!(ext.storage_root(Default::default()).as_slice() != &root[..]);
+	assert!(ext.storage_root().as_slice() != &root[..]);
 }
 
 /// Some tests require the hashed keys of the storage. As the values of hashed keys are not trivial
@@ -995,6 +1038,7 @@ pub mod storage_key_generator {
 			vec![b"Babe", b"SegmentIndex"],
 			vec![b"Balances", b":__STORAGE_VERSION__:"],
 			vec![b"Balances", b"TotalIssuance"],
+			vec![b"InherentUpgrade", b":__STORAGE_VERSION__:"],
 			vec![b"SubstrateTest", b":__STORAGE_VERSION__:"],
 			vec![b"SubstrateTest", b"Authorities"],
 			vec![b"System", b":__STORAGE_VERSION__:"],
@@ -1123,6 +1167,8 @@ pub mod storage_key_generator {
 			"c2261276cc9d1f8598ea4b6a74b15c2f4e7b9012096b41c4eb3aaf947f6ea429",
 			// Balances|TotalIssuance
 			"c2261276cc9d1f8598ea4b6a74b15c2f57c875e4cff74148e4628f264b974c80",
+			// InherentUpgrade|:__STORAGE_VERSION__:
+			"c26e597d69ec005c13c426dbafc97b574e7b9012096b41c4eb3aaf947f6ea429",
 			//Utility|:__STORAGE_VERSION__:
 			"d5e1a2fa16732ce6906189438c0a82c64e7b9012096b41c4eb3aaf947f6ea429",
 		];
@@ -1417,6 +1463,8 @@ mod tests {
 				"00771836bebdd29870ff246d305c578c4e7b9012096b41c4eb3aaf947f6ea429",
 				//Utility|:__STORAGE_VERSION__:
 				"d5e1a2fa16732ce6906189438c0a82c64e7b9012096b41c4eb3aaf947f6ea429",
+				//InherentUpgrade|:__STORAGE_VERSION__:
+				"c26e597d69ec005c13c426dbafc97b574e7b9012096b41c4eb3aaf947f6ea429",
 				].into_iter().map(String::from).collect::<Vec<_>>();
 			expected.sort();
 

@@ -17,7 +17,9 @@
 
 use crate::*;
 
-use crate::parachain_consensus::run_parachain_consensus;
+use crate::parachain_consensus::{
+	decode_best_heads, finalized_head_stream_worker, run_parachain_consensus,
+};
 use async_trait::async_trait;
 use codec::Encode;
 use cumulus_client_pov_recovery::RecoveryKind;
@@ -463,6 +465,29 @@ fn build_and_import_block(mut client: Arc<Client>, import_as_best: bool) -> Bloc
 	)
 }
 
+async fn best_headers(relay_chain: Relaychain) -> impl Stream<Item = Header> + Send {
+	let best_heads = cumulus_relay_chain_streams::new_best_heads(relay_chain, 100.into())
+		.await
+		.expect("mock stream");
+	decode_best_heads::<Block>(best_heads)
+}
+
+#[test]
+fn undecodable_best_heads_are_skipped() {
+	let header = Header::new(
+		1,
+		Default::default(),
+		Default::default(),
+		Default::default(),
+		Default::default(),
+	);
+	let best_heads = futures::stream::iter([vec![0xff], header.encode()]);
+
+	let decoded = block_on(decode_best_heads::<Block>(best_heads).collect::<Vec<_>>());
+
+	assert_eq!(decoded, vec![header]);
+}
+
 #[tokio::test]
 async fn follow_new_best_works() {
 	sp_tracing::try_init_simple();
@@ -475,11 +500,10 @@ async fn follow_new_best_works() {
 
 	let (_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		None,
 	);
 
@@ -515,11 +539,10 @@ async fn follow_new_best_with_dummy_recovery_works() {
 
 	let (_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		Some(recovery_chan_tx),
 	);
 
@@ -581,11 +604,10 @@ async fn follow_finalized_works() {
 
 	let (mock_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		None,
 	);
 
@@ -632,11 +654,10 @@ async fn follow_finalized_does_not_stop_on_unknown_block() {
 
 	let (mock_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		None,
 	);
 
@@ -692,11 +713,10 @@ async fn follow_new_best_sets_best_after_it_is_imported() {
 
 	let (_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		None,
 	);
 
@@ -773,11 +793,10 @@ async fn do_not_set_best_block_to_older_block() {
 
 	let (_finalized_sender, finalized_receiver) = futures::channel::mpsc::unbounded();
 	let consensus = run_parachain_consensus(
-		100.into(),
 		client.clone(),
-		relay_chain,
 		Arc::new(|_, _| {}),
-		Box::new(finalized_receiver),
+		best_headers(relay_chain).await,
+		finalized_receiver,
 		None,
 	);
 
@@ -799,6 +818,22 @@ async fn do_not_set_best_block_to_older_block() {
 
 	// Build and import a new best block.
 	build_and_import_block(client, true);
+}
+
+#[test]
+fn finalized_head_stream_worker_stops_when_stream_ends() {
+	let (header_sender, _header_receiver) = mpsc::unbounded::<Header>();
+	let (stopped_sender, stopped_receiver) = std::sync::mpsc::channel();
+
+	// A worker that keeps polling an ended stream never yields, so it gets a thread of its own.
+	std::thread::spawn(move || {
+		block_on(finalized_head_stream_worker::<Block>(header_sender, futures::stream::empty()));
+		let _ = stopped_sender.send(());
+	});
+
+	stopped_receiver
+		.recv_timeout(Duration::from_secs(10))
+		.expect("Worker stops once the finalized heads stream ends");
 }
 
 #[test]
@@ -1050,6 +1085,8 @@ fn find_best_parent_unknown_included_returns_none() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap();
 
@@ -1103,6 +1140,8 @@ fn find_best_parent_unknown_pending_returns_none() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap();
 
@@ -1158,6 +1197,8 @@ fn find_best_parent_with_pending() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1170,6 +1211,8 @@ fn find_best_parent_with_pending() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1211,6 +1254,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1223,6 +1268,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1254,6 +1301,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1270,6 +1319,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1284,6 +1335,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1295,6 +1348,8 @@ fn find_best_parent_in_allowed_ancestry() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1425,6 +1480,8 @@ fn find_best_parent_with_forks_returns_deepest() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1437,6 +1494,8 @@ fn find_best_parent_with_forks_returns_deepest() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1511,6 +1570,8 @@ fn find_best_parent_returns_deepest_block() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
@@ -1526,10 +1587,239 @@ fn find_best_parent_returns_deepest_block() {
 		&*backend,
 		ParaId::from(100),
 		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
 	))
 	.unwrap()
 	.expect("Should find a parent");
 	assert_eq!(result.best_parent_header.hash(), last_block.hash());
 	assert_eq!(&result.best_parent_header, last_block.header());
 	assert_eq!(&result.included_at_scheduling, included_block.header());
+}
+
+#[test]
+fn find_parent_computes_resubmittable_segment() {
+	sp_tracing::try_init_simple();
+
+	let backend = Arc::new(Backend::new_test(1000, 1));
+	let client = Arc::new(TestClientBuilder::with_backend(backend.clone()).build());
+	let mut para_import = ParachainBlockImport::new(client.clone(), backend.clone());
+
+	// Included head, then two unincluded children A -> B on distinct relay parents.
+	let included_block = build_and_import_block_ext(
+		&client,
+		BlockOrigin::Own,
+		true,
+		&mut para_import,
+		None,
+		None,
+		Some(relay_hash_from_block_num(10)),
+	);
+	let block_a = build_and_import_block_ext(
+		&client,
+		BlockOrigin::Own,
+		true,
+		&mut para_import,
+		Some(included_block.header().hash()),
+		None,
+		Some(relay_hash_from_block_num(11)),
+	);
+	let block_b = build_and_import_block_ext(
+		&client,
+		BlockOrigin::Own,
+		true,
+		&mut para_import,
+		Some(block_a.header().hash()),
+		None,
+		Some(relay_hash_from_block_num(12)),
+	);
+
+	let mut relay_chain = Relaychain::new();
+	let search_relay_parent = relay_hash_from_block_num(15);
+	relay_chain
+		.inner
+		.lock()
+		.unwrap()
+		.included_pvd_header_at
+		.insert(search_relay_parent, included_block.header().clone());
+	// V3 accepts A's and B's relay parents as ancestors of the scheduling parent.
+	relay_chain
+		.allowed_relay_parents_at
+		.entry(search_relay_parent)
+		.or_default()
+		.extend([relay_hash_from_block_num(11), relay_hash_from_block_num(12)]);
+
+	// V3: best parent is B, and the resubmittable segment is [A, B] — the unincluded chain above
+	// the included head, oldest first, exclusive of the start (included) block.
+	relay_chain.scheduling_lookahead = Some(3);
+	let result = block_on(find_parent_for_building(
+		&relay_chain,
+		&*backend,
+		ParaId::from(100),
+		ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+		|_| true,
+		|_| true,
+	))
+	.unwrap()
+	.expect("Should find a parent");
+	assert_eq!(result.best_parent_header.hash(), block_b.hash());
+	let segment: Vec<_> = result.resubmittable_segment.iter().map(|h| h.hash()).collect();
+	assert_eq!(segment, vec![block_a.hash(), block_b.hash()]);
+
+	// V2 never carries a resubmittable segment.
+	let result = block_on(find_parent_for_building(
+		&relay_chain,
+		&*backend,
+		ParaId::from(100),
+		ParentSearchParams::V2 { scheduling_parent: search_relay_parent },
+		|_| false,
+		|_| true,
+	))
+	.unwrap()
+	.expect("Should find a parent");
+	assert!(result.resubmittable_segment.is_empty());
+}
+
+#[test]
+fn find_parent_judges_blocks_by_executing_runtime() {
+	sp_tracing::try_init_simple();
+
+	// I -> U (V2-executed upgrade block) -> C1 -> C2 (V3-executed), searched with V3 params at
+	// relay 20 with a V2 window of relays 18..=20; V3 accepts the relay parents in `allowed`.
+	// Returns (I, C1, C2, best, segment, runtime queries).
+	let run = |rps: [u32; 3], allowed: &[u32]| {
+		let backend = Arc::new(Backend::new_test(1000, 1));
+		let client = Arc::new(TestClientBuilder::with_backend(backend.clone()).build());
+		let para_import = ParachainBlockImport::new(client.clone(), backend.clone());
+		let build = |parent: Option<Hash>, rp: u32, upgrade: bool| {
+			let sproof = match parent {
+				None => sproof_with_best_parent(&client),
+				Some(at) => sproof_with_parent_by_hash(&client, at),
+			};
+			let rp = Some(relay_hash_from_block_num(rp));
+			let (mut header, body) = build_block(&*client, sproof, parent, None, rp).deconstruct();
+			// Post digests skip the runtime's digest check, so the upgrade digest goes there too.
+			let relay_parent_digest = header.digest.pop().expect("pushed by `build_block`; qed");
+			let mut params = BlockImportParams::new(BlockOrigin::Own, header);
+			params.fork_choice = Some(ForkChoiceStrategy::Custom(true));
+			params.body = Some(body);
+			params.post_digests.push(relay_parent_digest);
+			if upgrade {
+				params.post_digests.push(sp_runtime::DigestItem::RuntimeEnvironmentUpdated);
+			}
+			let header = params.post_header();
+			block_on(para_import.import_block(params)).unwrap();
+			header
+		};
+		let i = build(None, 10, false);
+		let u = build(Some(i.hash()), rps[0], true);
+		let c1 = build(Some(u.hash()), rps[1], false);
+		let c2 = build(Some(c1.hash()), rps[2], false);
+
+		let mut relay_chain = Relaychain::new();
+		let search_relay_parent = relay_hash_from_block_num(20);
+		relay_chain
+			.inner
+			.lock()
+			.unwrap()
+			.included_pvd_header_at
+			.insert(search_relay_parent, i.clone());
+		relay_chain
+			.allowed_relay_parents_at
+			.entry(search_relay_parent)
+			.or_default()
+			.extend(allowed.iter().map(|rp| relay_hash_from_block_num(*rp)));
+		relay_chain.scheduling_lookahead = Some(3);
+
+		let i_hash = i.hash();
+		let queries = std::cell::Cell::new(0);
+		let result = block_on(find_parent_for_building(
+			&relay_chain,
+			&*backend,
+			ParaId::from(100),
+			ParentSearchParams::V3 { scheduling_parent: search_relay_parent },
+			|at| {
+				queries.set(queries.get() + 1);
+				at != i_hash
+			},
+			|_| true,
+		))
+		.unwrap()
+		.expect("Should find a parent");
+		let segment: Vec<_> = result.resubmittable_segment.iter().map(|h| h.hash()).collect();
+		let best = result.best_parent_header.hash();
+		(i.hash(), c1.hash(), c2.hash(), best, segment, queries.get())
+	};
+
+	// U's relay parent (15) is outside the V2 window, so U and its descendants are not buildable.
+	let (i, _c1, _c2, best, segment, _) = run([15, 18, 19], &[15, 18, 19]);
+	assert_eq!(best, i);
+	assert!(segment.is_empty());
+
+	// U is inside the V2 window: build on C2, but never resubmit the V2-executed U. The runtime is
+	// only queried at I and at the digest-carrying U; C2 inherits from C1.
+	let (_i, c1, c2, best, segment, queries) = run([18, 19, 20], &[18, 19]);
+	assert_eq!(best, c2);
+	assert_eq!(segment, vec![c1, c2]);
+	assert_eq!(queries, 2);
+
+	// C2's relay parent is in the V2 window but V3 rejects it, so C2 is judged by V3 rules.
+	let (_i, c1, _c2, best, segment, _) = run([18, 18, 19], &[18]);
+	assert_eq!(best, c1);
+	assert_eq!(segment, vec![c1]);
+}
+
+#[test]
+fn trim_best_parent_walks_an_incomplete_trailing_bundle_back() {
+	// included <- a <- b <- c, segment [a, b, c]. `b` is a bundle-ender, `c` is mid-bundle: the
+	// filter accepts everything except `c`, so the trim pops `c` and stops at `b`.
+	let header = |number, parent| {
+		Header::new(number, Default::default(), Default::default(), parent, Default::default())
+	};
+	let included = header(0, Default::default());
+	let a = header(1, included.hash());
+	let b = header(2, a.hash());
+	let c = header(3, b.hash());
+
+	let headers = vec![included.clone(), a.clone(), b.clone(), c.clone()];
+	let result = crate::parent_search::trim_best_parent_to_filter(
+		ParentSearchResult::<Block> {
+			included_at_scheduling: included.clone(),
+			best_parent_header: c.clone(),
+			resubmittable_segment: vec![a.clone(), b.clone(), c.clone()],
+		},
+		|h| headers.iter().find(|x| x.hash() == h).cloned(),
+		|h| h.hash() != c.hash(),
+	);
+
+	assert_eq!(result.best_parent_header.hash(), b.hash());
+	let segment: Vec<_> = result.resubmittable_segment.iter().map(|h| h.hash()).collect();
+	assert_eq!(segment, vec![a.hash(), b.hash()]);
+}
+
+#[test]
+fn trim_best_parent_falls_back_to_included_when_nothing_passes() {
+	// A candidate is pending, so the segment sits on `pending`, above `included`. When nothing
+	// passes, walking the real chain steps past `pending` and lands on `included`.
+	let header = |number, parent| {
+		Header::new(number, Default::default(), Default::default(), parent, Default::default())
+	};
+	let included = header(0, Default::default());
+	let pending = header(1, included.hash());
+	let a = header(2, pending.hash());
+	let b = header(3, a.hash());
+
+	let headers = vec![included.clone(), pending.clone(), a.clone(), b.clone()];
+	let result = crate::parent_search::trim_best_parent_to_filter(
+		ParentSearchResult::<Block> {
+			included_at_scheduling: included.clone(),
+			best_parent_header: b.clone(),
+			resubmittable_segment: vec![a.clone(), b.clone()],
+		},
+		|h| headers.iter().find(|x| x.hash() == h).cloned(),
+		|_| false,
+	);
+
+	assert_eq!(result.best_parent_header.hash(), included.hash());
+	assert!(result.resubmittable_segment.is_empty());
 }

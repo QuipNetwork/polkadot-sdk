@@ -15,14 +15,17 @@
 // You should have received a copy of the GNU General Public License
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
-use super::{resubmission::resolve_session, CollatorMessage};
+use super::{
+	message::{CollationParts, CollatorMessage, CollatorMessageBuilder},
+	resubmission::resolve_session,
+};
 use crate::{
 	collator::{self as collator_util, BuildBlockAndImportParams, Collator, SlotClaim},
 	collators::{
 		check_validation_code_or_log,
 		slot_based::{
 			relay_chain_data_cache::RelayChainDataCache,
-			scheduling::SchedulingInfo,
+			scheduling::{SchedulingInfo, SchedulingProofBuilder},
 			slot_timer::{SlotInfo, SlotTimer},
 		},
 		BackingGroupConnectionHelper, RelayHash, RelayParentData,
@@ -33,15 +36,15 @@ use codec::{Codec, Encode};
 use cumulus_client_collator::service::ServiceInterface as CollatorServiceInterface;
 use cumulus_client_consensus_common::{
 	self as consensus_common, fetch_included_from_relay_chain, get_relay_slot,
-	ParachainBlockImportMarker, ParentSearchParams,
+	has_runtime_upgrade_digest, ParachainBlockImportMarker, ParentSearchParams,
 };
 use cumulus_client_proof_size_recording::prepare_proof_size_recording_aux_data;
 use cumulus_client_resubmission_store::prepare_resubmission_aux_data;
 use cumulus_primitives_aura::{AuraUnincludedSegmentApi, Slot};
 use cumulus_primitives_core::{
 	BlockBundleInfo, ClaimQueueOffset, CoreInfo, CoreSelector, CumulusDigestItem,
-	PersistedValidationData, RelayBlockIdentifier, RelayParentOffsetApi, SchedulingProof,
-	SchedulingV3EnabledApi, TargetBlockRate,
+	PersistedValidationData, RelayBlockIdentifier, RelayParentOffsetApi, SchedulingV3EnabledApi,
+	TargetBlockRate,
 };
 use cumulus_relay_chain_interface::RelayChainInterface;
 use futures::prelude::*;
@@ -69,7 +72,8 @@ use sp_trie::{
 	recorder::IgnoredNodes,
 };
 use std::{
-	collections::VecDeque,
+	collections::{HashMap, VecDeque},
+	marker::PhantomData,
 	sync::Arc,
 	time::{Duration, Instant},
 };
@@ -151,24 +155,38 @@ struct SchedulingParams {
 	relay_parent_offset: u32,
 }
 
-/// Read the [`SchedulingParams`] from the runtime that will execute the block.
-///
-/// Must be read at the parent we build on, not the best head: the two straddle a runtime upgrade
-/// whenever `find_parent` walks back into an unbackable segment.
-fn scheduling_params_at<Block: BlockT, Client>(
-	para_client: &Client,
-	at: Block::Hash,
-) -> SchedulingParams
+impl SchedulingParams {
+	/// Read the [`SchedulingParams`] from the runtime that will execute the block.
+	///
+	/// Must be read at the parent we build on, not the best head: the two straddle a runtime
+	/// upgrade whenever `find_parent` walks back into an unbackable segment.
+	fn at<Block: BlockT, Client>(para_client: &Client, at: Block::Hash) -> Self
+	where
+		Client: ProvideRuntimeApi<Block>,
+		Client::Api: SchedulingV3EnabledApi<Block> + RelayParentOffsetApi<Block> + ApiExt<Block>,
+	{
+		Self {
+			v3_enabled: v3_enabled_at(para_client, at),
+			relay_parent_offset: onchain_runtime_api(para_client)
+				.relay_parent_offset(at)
+				.unwrap_or_default(),
+		}
+	}
+}
+
+/// Whether the runtime at `at` has scheduling V3 enabled, i.e. whether its children run under V3.
+fn v3_enabled_at<Block: BlockT, Client>(para_client: &Client, at: Block::Hash) -> bool
 where
 	Client: ProvideRuntimeApi<Block>,
-	Client::Api: SchedulingV3EnabledApi<Block> + RelayParentOffsetApi<Block> + ApiExt<Block>,
+	Client::Api: SchedulingV3EnabledApi<Block> + ApiExt<Block>,
 {
-	let api = onchain_runtime_api(para_client);
-
-	SchedulingParams {
-		v3_enabled: api.scheduling_v3_enabled(at).unwrap_or(false),
-		relay_parent_offset: api.relay_parent_offset(at).unwrap_or_default(),
-	}
+	onchain_runtime_api(para_client)
+		.scheduling_v3_enabled(at)
+		.unwrap_or_else(|error| {
+			tracing::debug!(target: LOG_TARGET, ?error, ?at, "Failed to read V3 status.");
+			// V2 is the conservative reading: the parent search never resubmits such blocks.
+			false
+		})
 }
 
 /// Everything the builder needs for one slot, all derived from a single [`SchedulingParams`].
@@ -181,8 +199,36 @@ struct BuildingPrerequisites<Block: BlockT> {
 	relay_parent_offset: u32,
 	/// The relay parent and the descendants linking it to the scheduling parent.
 	relay_parent_data: RelayParentData,
-	/// The parent to build on, plus the included header at the scheduling parent.
-	parent_search_result: consensus_common::ParentSearchResult<Block>,
+	/// The parent to build on. Settled by the parent search in the first phase, against the para
+	/// best head's parameters, and kept as-is when the second phase re-derives the context.
+	best_parent_header: Block::Header,
+	/// The parablocks above the relay-known head up to `best_parent_header`, oldest first: this
+	/// slot's resubmission candidates.
+	resubmittable_headers: Vec<Block::Header>,
+	/// The included header at the execution context, i.e. at `relay_parent_data`'s relay parent.
+	/// Follows whichever phase settled that context: the second one whenever the build parent's
+	/// `v3_enabled` or `relay_parent_offset` disagree with the para best head's, since the first
+	/// phase then took it at a scheduling parent we no longer build against.
+	included_header_at_execution: Block::Header,
+}
+
+/// Whether the parachain block `para_header` was built on `relay_parent`.
+///
+/// Returns `false` when the header carries no relay-parent digest, leaving callers to treat an
+/// unknown relay parent as "advanced".
+fn is_built_on_relay_parent<Header: HeaderT>(
+	relay_parent: &RelayHeader,
+	para_header: &Header,
+) -> bool {
+	match CumulusDigestItem::find_relay_block_identifier(para_header.digest()) {
+		Some(RelayBlockIdentifier::ByHash(hash)) => hash == relay_parent.hash(),
+		// `parachain-system` currently emits the storage root rather than the hash. The relay
+		// storage root identifies a block uniquely unless the relay author equivocated.
+		Some(RelayBlockIdentifier::ByStorageRoot { storage_root, block_number }) => {
+			storage_root == *relay_parent.state_root() && block_number == *relay_parent.number()
+		},
+		None => false,
+	}
 }
 
 /// The relay chain context `params` imply: the scheduling parent, whether V3 applies to it, and the
@@ -192,12 +238,13 @@ async fn derive_relay_context<RelayClient>(
 	relay_chain_data_cache: &mut RelayChainDataCache<RelayClient>,
 	scheduling_info: &mut SchedulingInfo<RelayClient>,
 	params: SchedulingParams,
+	slot: Slot,
 ) -> Option<(RelayHeader, bool, RelayParentData)>
 where
 	RelayClient: RelayChainInterface + 'static,
 {
 	let Some((scheduling_parent_header, v3_enabled)) = scheduling_info
-		.wait_for_scheduling_parent(relay_chain_data_cache, params.v3_enabled)
+		.wait_for_scheduling_parent(relay_chain_data_cache, params.v3_enabled, slot)
 		.await
 	else {
 		tracing::warn!(target: LOG_TARGET, "Unable to fetch the scheduling parent hash.");
@@ -227,85 +274,516 @@ where
 	Some((scheduling_parent_header, v3_enabled, relay_parent_data))
 }
 
-/// Derive the [`BuildingPrerequisites`] for the current slot. `None` means the slot is skipped.
-///
-/// The relay chain context follows the [`SchedulingParams`] of the runtime that executes the block,
-/// which is only known once the parent is settled. So the first phase derives the context from the
-/// para best head in order to run the parent search, and the second re-derives it from the chosen
-/// parent whenever the two disagree, keeping the parent the first phase settled on.
-async fn derive_building_prerequisites<Block, Client, Backend, RelayClient>(
-	para_client: &Client,
-	para_backend: &Backend,
-	relay_client: &RelayClient,
-	relay_chain_data_cache: &mut RelayChainDataCache<RelayClient>,
-	scheduling_info: &mut SchedulingInfo<RelayClient>,
+/// Environment shared by the block-builder phases; groups the clients, caches, and per-task
+/// state so phase helpers don't re-declare the task's generics.
+struct BuilderEnv<Block: BlockT, P, Client, Backend, RelayClient: RelayChainInterface + Clone> {
+	para_client: Arc<Client>,
+	para_backend: Arc<Backend>,
+	relay_client: RelayClient,
+	keystore: KeystorePtr,
 	para_id: ParaId,
-) -> Option<BuildingPrerequisites<Block>>
+	relay_chain_slot_duration: Duration,
+	slot_offset: Duration,
+	max_pov_percentage: Option<u32>,
+	slot_timer: SlotTimer,
+	relay_chain_data_cache: RelayChainDataCache<RelayClient>,
+	scheduling_info: SchedulingInfo<RelayClient>,
+	connection_helper: BackingGroupConnectionHelper,
+	_phantom: PhantomData<(Block, P)>,
+}
+
+/// Everything resolved for one slot iteration, up to a successful slot claim.
+struct SlotContext<Block: BlockT, Pub> {
+	v3_enabled: bool,
+	scheduling_parent_header: RelayHeader,
+	relay_parent_offset: u32,
+	relay_parent_data: RelayParentData,
+	resubmittable_headers: Vec<Block::Header>,
+	included_header_at_execution: Block::Header,
+	initial_parent_header: Block::Header,
+	para_slot_duration: SlotDuration,
+	para_slot: SlotInfo,
+	max_pov_size: u32,
+	allowed_pov_size: usize,
+	relay_slot: Slot,
+	slot_claim: SlotClaim<Pub>,
+}
+
+impl<Block: BlockT, Pub> SlotContext<Block, Pub> {
+	/// The relay parent header, borrowed from `relay_parent_data`.
+	fn relay_parent(&self) -> &RelayHeader {
+		self.relay_parent_data.relay_parent()
+	}
+}
+
+// Alias that explains what is stored in the hashmap.
+type PerSelectorResubmittableHeaders<Block> = HashMap<u32, Vec<<Block as BlockT>::Header>>;
+
+/// The core/blocks plan for one slot: scheduled cores, per-core block counts, and the per-core
+/// buckets of resubmittable headers.
+struct CorePlan<Block: BlockT> {
+	cores: Cores,
+	blocks_per_cores: Vec<u32>,
+	number_of_blocks: u32,
+	block_time: Duration,
+	resubmittable_headers: PerSelectorResubmittableHeaders<Block>,
+}
+
+impl<Block, P, Client, Backend, RelayClient> BuilderEnv<Block, P, Client, Backend, RelayClient>
 where
 	Block: BlockT,
-	Client: ProvideRuntimeApi<Block> + HeaderBackend<Block>,
-	Client::Api: SchedulingV3EnabledApi<Block> + RelayParentOffsetApi<Block> + ApiExt<Block>,
-	Backend: sc_client_api::Backend<Block>,
-	RelayClient: RelayChainInterface + 'static,
+	Client: ProvideRuntimeApi<Block>
+		+ UsageProvider<Block>
+		+ BlockOf
+		+ AuxStore
+		+ HeaderBackend<Block>
+		+ BlockBackend<Block>
+		+ Send
+		+ Sync
+		+ 'static,
+	Client::Api: AuraApi<Block, P::Public>
+		+ RelayParentOffsetApi<Block>
+		+ AuraUnincludedSegmentApi<Block>
+		+ TargetBlockRate<Block>
+		+ BlockBuilder<Block>
+		+ cumulus_primitives_core::KeyToIncludeInRelayProof<Block>
+		+ SchedulingV3EnabledApi<Block>,
+	Backend: sc_client_api::Backend<Block> + 'static,
+	RelayClient: RelayChainInterface + Clone + 'static,
+	P: Pair + Send + Sync + 'static,
+	P::Public: AppPublic + Member + Codec,
+	P::Signature: TryFrom<Vec<u8>> + Member + Codec,
 {
-	let best_hash = para_client.info().best_hash;
-	let best_params = scheduling_params_at(para_client, best_hash);
-
-	let (scheduling_parent_header, v3_enabled, relay_parent_data) =
-		derive_relay_context(relay_client, relay_chain_data_cache, scheduling_info, best_params)
-			.await?;
-
-	let parent_search_params = if v3_enabled {
-		ParentSearchParams::V3 { scheduling_parent: scheduling_parent_header.hash() }
-	} else {
-		ParentSearchParams::V2 { scheduling_parent: relay_parent_data.relay_parent().hash() }
-	};
-	let parent_search_result = crate::collators::find_parent(
-		relay_client,
-		para_backend,
-		para_id,
-		parent_search_params,
-		|parent| {
-			// We never want to build on any "middle block" that isn't the last block in
-			// a core.
-			// When the digest item doesn't exist, we are running in compatibility
-			// mode and all parents are valid.
-			CumulusDigestItem::is_last_block_in_core(parent.digest()).unwrap_or(true)
-		},
-	)
-	.await?;
-
-	let build_parent_hash = parent_search_result.best_parent_header.hash();
-	let build_params = scheduling_params_at(para_client, build_parent_hash);
-	if build_parent_hash == best_hash || build_params == best_params {
-		return Some(BuildingPrerequisites {
-			scheduling_parent_header,
-			v3_enabled,
-			relay_parent_offset: best_params.relay_parent_offset,
-			relay_parent_data,
-			parent_search_result,
-		});
+	/// Fetch the included header at the execution context, i.e. at `relay_parent_hash`.
+	///
+	/// The runtime does the matching unincluded-segment checks in the `set_validation_data`
+	/// inherent, using the same relay parent context.
+	///
+	/// Takes `&mut self` although nothing is mutated: a shared borrow held across the await
+	/// would require the whole env — including the best-block stream — to be `Sync`.
+	async fn included_header_at_execution(
+		&mut self,
+		relay_parent_hash: RelayHash,
+	) -> Option<Block::Header> {
+		match fetch_included_from_relay_chain(
+			&self.relay_client,
+			&*self.para_backend,
+			relay_parent_hash,
+			self.para_id,
+		)
+		.await
+		{
+			Ok(Some((header, _))) => Some(header),
+			Ok(None) => {
+				tracing::error!(
+					target: LOG_TARGET,
+					"Failed to fetch the included header at execution from the relay chain."
+				);
+				None
+			},
+			Err(error) => {
+				tracing::error!(
+					target: LOG_TARGET,
+					?error,
+					"Failed to fetch the included header at execution from the relay chain."
+				);
+				None
+			},
+		}
 	}
 
-	tracing::info!(
-		target: LOG_TARGET,
-		best = ?best_hash,
-		?build_parent_hash,
-		"Build parent's runtime disagrees with the para best's, re-deriving the relay chain \
-		context from the build parent.",
-	);
+	/// The claim-queue offset for this slot's lookup.
+	///
+	/// V3 looks up at the scheduling parent (fresh RC tip), so the offset is just
+	/// `max_claim_queue_offset`. V1/V2 look up at the relay parent, which is
+	/// `relay_parent_offset` blocks behind the tip, so the offset compensates for that.
+	/// `max_claim_queue_offset` defaults to 2 (V3) or 0 (V1/V2) for backwards compatibility
+	/// when the runtime API is not implemented.
+	fn claim_queue_offset(&self, cx: &SlotContext<Block, P::Public>) -> u32 {
+		let max_claim_queue_offset = onchain_runtime_api(&*self.para_client)
+			.max_claim_queue_offset(cx.initial_parent_header.hash())
+			.map(|offset| offset as u32);
+		if cx.v3_enabled {
+			max_claim_queue_offset.unwrap_or(2)
+		} else {
+			cx.relay_parent_offset + max_claim_queue_offset.unwrap_or(0)
+		}
+	}
 
-	let (scheduling_parent_header, v3_enabled, relay_parent_data) =
-		derive_relay_context(relay_client, relay_chain_data_cache, scheduling_info, build_params)
-			.await?;
+	/// The PoV size budget for a block: `max_pov_percentage` of the maximum, defaulting to 85%.
+	fn allowed_pov_size(&self, max_pov_size: u32) -> usize {
+		let allowed_pov_size = if let Some(max_pov_percentage) = self.max_pov_percentage {
+			max_pov_size * max_pov_percentage / 100
+		} else {
+			// Set the block limit to 85% of the maximum PoV size.
+			//
+			// Once https://github.com/paritytech/polkadot-sdk/issues/6020 issue is
+			// fixed, this should be removed.
+			max_pov_size * 85 / 100
+		};
+		allowed_pov_size as usize
+	}
 
-	Some(BuildingPrerequisites {
-		scheduling_parent_header,
-		v3_enabled,
-		relay_parent_offset: build_params.relay_parent_offset,
-		relay_parent_data,
-		parent_search_result,
-	})
+	/// Refresh the backing-group connections for the authorities at `parent`, logging on failure.
+	async fn update_backing_connections(&mut self, slot: Slot, parent: Block::Hash) {
+		match onchain_runtime_api(&*self.para_client).authorities(parent) {
+			Ok(authorities) => self.connection_helper.update::<P>(slot, &authorities).await,
+			Err(error) => tracing::warn!(
+				target: LOG_TARGET,
+				?error,
+				"Failed to fetch authorities for backing-group connections.",
+			),
+		}
+	}
+
+	/// Derive the [`BuildingPrerequisites`] for the current slot. `None` means the slot is skipped.
+	///
+	/// The relay chain context follows the [`SchedulingParams`] of the runtime that executes the
+	/// block, which is only known once the parent is settled. So the first phase derives the
+	/// context from the para best head in order to run the parent search, and the second
+	/// re-derives it from the chosen parent whenever the two disagree, keeping the parent the
+	/// first phase settled on.
+	async fn building_prerequisites(&mut self, slot: Slot) -> Option<BuildingPrerequisites<Block>> {
+		let best_hash = self.para_client.info().best_hash;
+		let best_params = SchedulingParams::at(&*self.para_client, best_hash);
+
+		let (scheduling_parent_header, v3_enabled, relay_parent_data) = derive_relay_context(
+			&self.relay_client,
+			&mut self.relay_chain_data_cache,
+			&mut self.scheduling_info,
+			best_params,
+			slot,
+		)
+		.await?;
+
+		let search_params = ParentSearchParams::new(
+			v3_enabled,
+			scheduling_parent_header.hash(),
+			relay_parent_data.relay_parent().hash(),
+		);
+		let parent_search_result = crate::collators::find_parent(
+			&self.relay_client,
+			&*self.para_backend,
+			self.para_id,
+			search_params,
+			// Per block from the para runtime: the relay enables the V3 node feature earlier.
+			|hash| v3_enabled_at(&*self.para_client, hash),
+			|parent| {
+				// Never build on a "middle block" that isn't the last block in a core. Without the
+				// digest we run in compatibility mode and all parents are valid.
+				CumulusDigestItem::is_last_block_in_core(parent.digest()).unwrap_or(true)
+			},
+		)
+		.await?;
+
+		let build_parent_hash = parent_search_result.best_parent_header.hash();
+		let build_params = SchedulingParams::at(&*self.para_client, build_parent_hash);
+		let build_parent_agrees = build_parent_hash == best_hash || build_params == best_params;
+
+		let (scheduling_parent_header, v3_enabled, relay_parent_offset, relay_parent_data) =
+			if build_parent_agrees {
+				(
+					scheduling_parent_header,
+					v3_enabled,
+					best_params.relay_parent_offset,
+					relay_parent_data,
+				)
+			} else {
+				tracing::info!(
+					target: LOG_TARGET,
+					best = ?best_hash,
+					?build_parent_hash,
+					"Build parent's runtime disagrees with the para best's, re-deriving the relay \
+					chain context from the build parent.",
+				);
+
+				let (scheduling_parent_header, v3_enabled, relay_parent_data) =
+					derive_relay_context(
+						&self.relay_client,
+						&mut self.relay_chain_data_cache,
+						&mut self.scheduling_info,
+						build_params,
+						slot,
+					)
+					.await?;
+
+				(
+					scheduling_parent_header,
+					v3_enabled,
+					build_params.relay_parent_offset,
+					relay_parent_data,
+				)
+			};
+
+		let best_parent_header = parent_search_result.best_parent_header;
+		// The whole resubmittable prefix is adopted here and later resubmitted under the tip's
+		// claimed author.
+		// TODO(https://github.com/paritytech/polkadot-sdk/issues/13631): across an aura authority-set
+		// change, a block built by the old set cannot be resubmitted by the new set, because its
+		// PVF checks the scheduling signature against the old authorities and the current slot.
+		let resubmittable_headers = parent_search_result.resubmittable_segment;
+
+		// Building on a parent that already sits on our relay parent would put two blocks on the
+		// same one, so the prerequisites are not met for this slot.
+		if is_built_on_relay_parent(relay_parent_data.relay_parent(), &best_parent_header) {
+			tracing::debug!(
+				target: LOG_TARGET,
+				relay_parent = ?relay_parent_data.relay_parent().hash(),
+				relay_parent_num = %relay_parent_data.relay_parent().number(),
+				parent = ?best_parent_header.hash(),
+				"Relay parent did not advance past the parent block's, skipping slot."
+			);
+			return None;
+		}
+
+		// The parent search's snapshot of the included head only holds while its own context
+		// survives, and only for V2, whose scheduling parent is the relay parent the block
+		// executes against. Otherwise take it at the settled relay parent.
+		let included_header_at_execution = if build_parent_agrees && !v3_enabled {
+			parent_search_result.included_at_scheduling
+		} else {
+			self.included_header_at_execution(relay_parent_data.relay_parent().hash())
+				.await?
+		};
+
+		Some(BuildingPrerequisites {
+			scheduling_parent_header,
+			v3_enabled,
+			relay_parent_offset,
+			relay_parent_data,
+			best_parent_header,
+			resubmittable_headers,
+			included_header_at_execution,
+		})
+	}
+
+	/// Resolve everything needed to author in the current slot, up to a successful slot claim.
+	/// Returns `None` when this slot should be skipped.
+	async fn prepare_slot(&mut self, slot: Slot) -> Option<SlotContext<Block, P::Public>> {
+		// The relay chain context and the parent to build on. Reads the scheduling parameters from
+		// the runtime that will execute the block, so unlike a plain read at the para best head
+		// this stays correct when a runtime upgrade rides in on an unincluded candidate.
+		let BuildingPrerequisites {
+			scheduling_parent_header,
+			v3_enabled,
+			relay_parent_offset,
+			relay_parent_data,
+			best_parent_header,
+			resubmittable_headers,
+			included_header_at_execution,
+		} = self.building_prerequisites(slot).await?;
+
+		// Set after the derive: a context re-derived from the build parent's runtime can flip
+		// `v3_enabled`, and the timer offset must follow the final value.
+		self.slot_timer.set_offset_by_scheduling_version(v3_enabled, self.slot_offset);
+
+		let relay_parent_header = relay_parent_data.relay_parent();
+		let relay_parent_hash = relay_parent_header.hash();
+
+		let initial_parent_hash = best_parent_header.hash();
+		let initial_parent_header = best_parent_header;
+		let unincluded_segment_len_at_execution = initial_parent_header
+			.number()
+			.saturating_sub(*included_header_at_execution.number());
+
+		let Ok(para_slot_duration) =
+			crate::slot_duration_at(&*self.para_client, initial_parent_hash)
+		else {
+			tracing::error!(target: LOG_TARGET, "Failed to fetch slot duration from runtime.");
+			return None;
+		};
+
+		// Use the slot calculated from the relay parent.
+		let para_slot = adjust_para_to_relay_parent_slot(
+			relay_parent_data.relay_parent(),
+			self.relay_chain_slot_duration,
+			para_slot_duration,
+		)?;
+
+		let max_pov_size = self
+			.relay_chain_data_cache
+			.get_by_hash(relay_parent_hash)
+			.await
+			.map(|d| d.max_pov_size)
+			.ok()?;
+
+		let allowed_pov_size = self.allowed_pov_size(max_pov_size);
+
+		let relay_slot = get_relay_slot(relay_parent_header)?;
+
+		let included_hash_at_execution = included_header_at_execution.hash();
+
+		self.update_backing_connections(para_slot.slot, initial_parent_hash).await;
+
+		let Some(slot_claim) = crate::collators::claim_slot::<_, _, P>(
+			para_slot.slot,
+			para_slot.timestamp,
+			initial_parent_hash,
+			&*self.para_client,
+			&self.keystore,
+		)
+		.await
+		else {
+			tracing::debug!(
+				target: LOG_TARGET,
+				?unincluded_segment_len_at_execution,
+				relay_parent = ?relay_parent_hash,
+				relay_parent_num = %relay_parent_header.number(),
+				?included_hash_at_execution,
+				included_num_at_execution = %included_header_at_execution.number(),
+				initial_parent = ?initial_parent_hash,
+				slot = ?para_slot.slot,
+				"Not eligible to claim slot."
+			);
+			return None;
+		};
+
+		tracing::debug!(
+			target: LOG_TARGET,
+			?unincluded_segment_len_at_execution,
+			relay_parent = ?relay_parent_hash,
+			relay_parent_num = %relay_parent_header.number(),
+			relay_parent_offset,
+			?included_hash_at_execution,
+			included_num_at_execution = %included_header_at_execution.number(),
+			initial_parent = ?initial_parent_hash,
+			slot = ?para_slot.slot,
+			"Claiming slot."
+		);
+
+		Some(SlotContext {
+			v3_enabled,
+			scheduling_parent_header,
+			relay_parent_offset,
+			relay_parent_data,
+			resubmittable_headers,
+			included_header_at_execution,
+			initial_parent_header,
+			para_slot_duration,
+			para_slot,
+			max_pov_size,
+			allowed_pov_size,
+			relay_slot,
+			slot_claim,
+		})
+	}
+
+	/// Resolve the claim queue and plan this slot's core usage: which cores, how many blocks per
+	/// core, and the per-core buckets of resubmittable headers. `Ok(None)` skips the
+	/// slot, `Err(())` is fatal.
+	async fn plan_cores(
+		&mut self,
+		cx: &SlotContext<Block, P::Public>,
+	) -> Result<Option<CorePlan<Block>>, ()> {
+		let initial_parent_hash = cx.initial_parent_header.hash();
+		let claim_queue_offset = self.claim_queue_offset(cx);
+		// V3 looks up at the scheduling parent (fresh RC tip); V1/V2 at the relay parent.
+		let claim_queue_relay_block =
+			if cx.v3_enabled { &cx.scheduling_parent_header } else { cx.relay_parent() };
+		let mut cores = match determine_cores(
+			&mut self.relay_chain_data_cache,
+			claim_queue_relay_block,
+			self.para_id,
+			claim_queue_offset,
+		)
+		.await
+		{
+			Ok(Some(core)) => core,
+			Ok(None) => {
+				tracing::debug!(
+					target: LOG_TARGET,
+					relay_parent = ?cx.relay_parent().hash(),
+					"No cores scheduled."
+				);
+				return Ok(None);
+			},
+			Err(()) => {
+				tracing::error!(
+					target: LOG_TARGET,
+					relay_parent = ?cx.relay_parent().hash(),
+					"Failed to determine cores."
+				);
+				return Err(());
+			},
+		};
+
+		let number_of_blocks =
+			match self.para_client.runtime_api().target_block_rate(initial_parent_hash) {
+				Ok(interval) => interval,
+				Err(error) => {
+					tracing::debug!(
+						target: LOG_TARGET,
+						block = ?initial_parent_hash,
+						?error,
+						"Failed to fetch `slot_schedule`, assuming one block per core"
+					);
+
+					// Backwards compatible we use the number of cores as number of blocks.
+					cores.total_cores()
+				},
+			};
+
+		// In total we want to have at max `number_of_blocks` cores to use.
+		cores.truncate_cores(number_of_blocks);
+		let raw_blocks_per_core = (number_of_blocks / cores.total_cores()).max(1);
+		let left_over_blocks = number_of_blocks % cores.total_cores();
+		let blocks_per_cores = (0..cores.total_cores())
+			.map(|i| {
+				// We distribute the left over blocks across the cores.
+				raw_blocks_per_core + u32::from(i < left_over_blocks)
+			})
+			.collect::<Vec<_>>();
+
+		let resubmittable_headers =
+			bucket_by_selector::<Block>(&cx.resubmittable_headers, cores.total_cores());
+		cores.visit_least_queued_first::<Block>(&resubmittable_headers);
+
+		tracing::debug!(
+			target: LOG_TARGET,
+			?blocks_per_cores,
+			visiting_order = ?cores.visiting_order(),
+			"Core configuration",
+		);
+
+		Ok(Some(CorePlan {
+			block_time: self.relay_chain_slot_duration / number_of_blocks,
+			cores,
+			blocks_per_cores,
+			number_of_blocks,
+			resubmittable_headers,
+		}))
+	}
+}
+
+/// Group resubmittable headers by build selector, keyed `selector % total_cores`.
+///
+/// Core affinity serves two purposes: spread resubmission work over the assigned cores instead of
+/// piling it on one, and keep each resubmittable block on a single core so it is not refetched by
+/// another. The second holds only while the assigned cores keep their order across slots; when it
+/// shifts, a duplicate refetch is possible if the block is re-advertised within ~4s.
+pub(super) fn bucket_by_selector<Block: BlockT>(
+	headers: &[Block::Header],
+	total_cores: u32,
+) -> PerSelectorResubmittableHeaders<Block> {
+	let mut buckets: PerSelectorResubmittableHeaders<Block> = HashMap::new();
+	if total_cores == 0 {
+		return buckets;
+	}
+	for header in headers {
+		let Some(core_info) = CumulusDigestItem::find_core_info(header.digest()) else {
+			tracing::warn!(
+				target: LOG_TARGET,
+				block_hash = ?header.hash(),
+				"Skipping resubmittable entry without CoreInfo digest.",
+			);
+			continue;
+		};
+		buckets
+			.entry((core_info.selector.0 as u32) % total_cores)
+			.or_default()
+			.push(header.clone());
+	}
+	buckets
 }
 
 /// Run block-builder.
@@ -362,7 +840,7 @@ where
 			max_pov_percentage,
 		} = params;
 
-		let mut slot_timer = SlotTimer::new_with_offset(slot_offset, relay_chain_slot_duration);
+		let slot_timer = SlotTimer::new_with_offset(slot_offset, relay_chain_slot_duration);
 
 		let mut collator = {
 			let params = collator_util::Params {
@@ -379,8 +857,7 @@ where
 			Collator::<Block, P, _, _, _, _, _>::new(params)
 		};
 
-		let mut relay_chain_data_cache = RelayChainDataCache::new(relay_client.clone(), para_id);
-		let mut connection_helper = BackingGroupConnectionHelper::new(
+		let connection_helper = BackingGroupConnectionHelper::new(
 			keystore.clone(),
 			relay_client
 				.overseer_handle()
@@ -388,323 +865,194 @@ where
 				// doesn't work either. So it is fine to panic here.
 				.expect("Relay chain interface must provide overseer handle."),
 		);
+		let mut env: BuilderEnv<Block, P, Client, Backend, RelayClient> = BuilderEnv {
+			relay_chain_data_cache: RelayChainDataCache::new(relay_client.clone(), para_id),
+			scheduling_info: SchedulingInfo::new(relay_chain_slot_duration, slot_offset),
+			connection_helper,
+			para_client,
+			para_backend,
+			relay_client,
+			keystore,
+			para_id,
+			relay_chain_slot_duration,
+			slot_offset,
+			max_pov_percentage,
+			slot_timer,
+			_phantom: PhantomData,
+		};
 
-		let mut scheduling_info = SchedulingInfo::new(relay_chain_slot_duration, slot_offset);
-		let maybe_best_relay_block_data = scheduling_info
-			.ensure_initialized(&relay_client, &mut relay_chain_data_cache)
-			.await;
-
-		let v3_enabled = SchedulingInfo::<RelayClient>::is_v3_enabled(
-			scheduling_params_at(&*para_client, para_client.info().best_hash).v3_enabled,
-			maybe_best_relay_block_data,
-		);
-		slot_timer.set_offset_by_scheduling_version(v3_enabled, slot_offset);
-
+		// The slot-timer offset is adjusted by `prepare_slot` from the second iteration on; only
+		// the very first wait runs with the constructor's offset.
 		loop {
-			let _ = scheduling_info
-				.ensure_initialized(&relay_client, &mut relay_chain_data_cache)
+			let _ = env
+				.scheduling_info
+				.ensure_initialized(&env.relay_client, &mut env.relay_chain_data_cache)
 				.await;
 
 			// We wait here until the next slot arrives.
-			let Ok(slot_time) = slot_timer.wait_until_next_slot().await else {
+			let Ok(slot_time) = env.slot_timer.wait_until_next_slot().await else {
 				tracing::error!(target: LOG_TARGET, "Unable to wait for next slot.");
 				return;
 			};
 
-			let Some(BuildingPrerequisites {
-				scheduling_parent_header,
-				v3_enabled,
-				relay_parent_offset,
-				relay_parent_data,
-				parent_search_result,
-			}) = derive_building_prerequisites(
-				&*para_client,
-				&*para_backend,
-				&relay_client,
-				&mut relay_chain_data_cache,
-				&mut scheduling_info,
-				para_id,
-			)
-			.await
-			else {
-				continue;
-			};
+			let Some(cx) = env.prepare_slot(slot_time.relay_slot()).await else { continue };
 
-			slot_timer.set_offset_by_scheduling_version(v3_enabled, slot_offset);
-
-			let relay_parent_header = relay_parent_data.relay_parent().clone();
-			let relay_parent_hash = relay_parent_header.hash();
-
-			// Do not build two blocks on top of the same relay parent.
-			if is_built_on_relay_parent(
-				&relay_parent_header,
-				&parent_search_result.best_parent_header,
-			) {
-				tracing::debug!(
-					target: LOG_TARGET,
-					relay_parent = ?relay_parent_hash,
-					relay_parent_num = %relay_parent_header.number(),
-					parent = ?parent_search_result.best_parent_header.hash(),
-					"Relay parent did not advance past the parent block's, skipping slot."
-				);
-				continue;
-			}
-
-			// For the logic that follows we need the included header at the relay parent since
-			// it will be used for checking the unincluded segment len.
-			// Corresponding checks related to the unincluded segment len are also done by the
-			// runtime in the `set_validation_data` inherent, using the relay parent context.
-			let included_header_at_execution = if v3_enabled {
-				match fetch_included_from_relay_chain(
-					&relay_client,
-					&*para_backend,
-					relay_parent_hash,
-					para_id,
-				)
-				.await
-				{
-					Ok(Some((header, _))) => header,
-					Ok(None) => {
-						tracing::error!(
-							target: LOG_TARGET,
-							"Failed to fetch the included header at execution \
-							from the relay chain."
-						);
-						continue;
-					},
-					Err(error) => {
-						tracing::error!(
-							target: LOG_TARGET,
-							?error,
-							"Failed to fetch the included header at execution \
-							from the relay chain."
-						);
-						continue;
-					},
-				}
-			} else {
-				parent_search_result.included_at_scheduling
-			};
-			let initial_parent_hash = parent_search_result.best_parent_header.hash();
-			let initial_parent_header = parent_search_result.best_parent_header;
-			let unincluded_segment_len_at_execution = initial_parent_header
-				.number()
-				.saturating_sub(*included_header_at_execution.number());
-
-			let Ok(para_slot_duration) =
-				crate::slot_duration_at(&*para_client, initial_parent_hash)
-			else {
-				tracing::error!(target: LOG_TARGET, "Failed to fetch slot duration from runtime.");
-				continue;
-			};
-
-			// Use the slot calculated from relay parent
-			let Some(para_slot) = adjust_para_to_relay_parent_slot(
-				relay_parent_data.relay_parent(),
-				relay_chain_slot_duration,
-				para_slot_duration,
-			) else {
-				continue;
-			};
-
-			let Ok(max_pov_size) = relay_chain_data_cache
-				.get_by_hash(relay_parent_hash)
-				.await
-				.map(|d| d.max_pov_size)
-			else {
-				continue;
-			};
-
-			let allowed_pov_size = if let Some(max_pov_percentage) = max_pov_percentage {
-				max_pov_size * max_pov_percentage / 100
-			} else {
-				// Set the block limit to 85% of the maximum PoV size.
-				//
-				// Once https://github.com/paritytech/polkadot-sdk/issues/6020 issue is
-				// fixed, this should be removed.
-				max_pov_size * 85 / 100
-			} as usize;
-
-			// We mainly call this to inform users at genesis if there is a mismatch with the
-			// on-chain data.
+			// Informational; warns at genesis on a mismatch with on-chain data.
 			collator
 				.collator_service()
-				.check_block_status(initial_parent_hash, &initial_parent_header);
+				.check_block_status(cx.initial_parent_header.hash(), &cx.initial_parent_header);
 
-			let Some(relay_slot) = get_relay_slot(&relay_parent_header) else { continue };
-
-			let included_hash_at_execution = included_header_at_execution.hash();
-
-			if let Ok(authorities) =
-				onchain_runtime_api(&*para_client).authorities(initial_parent_hash)
-			{
-				connection_helper.update::<P>(para_slot.slot, &authorities).await;
-			}
-
-			let Some(slot_claim) = crate::collators::claim_slot::<_, _, P>(
-				para_slot.slot,
-				para_slot.timestamp,
-				initial_parent_hash,
-				&*para_client,
-				&keystore,
-			)
-			.await
-			else {
-				tracing::debug!(
-					target: LOG_TARGET,
-					?unincluded_segment_len_at_execution,
-					relay_parent = ?relay_parent_hash,
-					relay_parent_num = %relay_parent_header.number(),
-					?included_hash_at_execution,
-					included_num_at_execution = %included_header_at_execution.number(),
-					initial_parent = ?initial_parent_hash,
-					slot = ?para_slot.slot,
-					"Not eligible to claim slot."
-				);
-				continue;
+			let plan = match env.plan_cores(&cx).await {
+				Ok(Some(plan)) => plan,
+				Ok(None) => continue,
+				Err(()) => break,
 			};
-
-			tracing::debug!(
-				target: LOG_TARGET,
-				?unincluded_segment_len_at_execution,
-				relay_parent = ?relay_parent_hash,
-				relay_parent_num = %relay_parent_header.number(),
-				relay_parent_offset,
-				?included_hash_at_execution,
-				included_num_at_execution = %included_header_at_execution.number(),
-				initial_parent = ?initial_parent_hash,
-				slot = ?para_slot.slot,
-				"Claiming slot."
-			);
-
-			// Determine claim queue lookup parameters.
-			//
-			// V3: look up at scheduling_parent (fresh RC tip), offset is just
-			// max_claim_queue_offset since the claim queue is already at the tip.
-			//
-			// V1/V2: look up at relay_parent which is relay_parent_offset blocks
-			// behind the tip, so the offset includes relay_parent_offset to
-			// compensate.
-			let maybe_max_claim_queue_offset = onchain_runtime_api(&*para_client)
-				.max_claim_queue_offset(initial_parent_hash)
-				.map(|offset| offset as u32);
-			let (claim_queue_relay_block, claim_queue_offset) = if v3_enabled {
-				// V3: look up at scheduling_parent (fresh tip)
-				(&scheduling_parent_header, maybe_max_claim_queue_offset.unwrap_or(2))
-			} else {
-				// V1/V2: look up at relay_parent, add relay_parent_offset
-				// For the `max_claim_queue_offset` we use a default of `0` for backwards
-				// compatibility when the runtime API is not implemented.
-				let total_offset = relay_parent_offset + maybe_max_claim_queue_offset.unwrap_or(0);
-				(&relay_parent_header, total_offset)
-			};
-			let mut cores = match determine_cores(
-				&mut relay_chain_data_cache,
-				claim_queue_relay_block,
-				para_id,
-				claim_queue_offset,
-			)
-			.await
-			{
-				Ok(Some(core)) => core,
-				Ok(None) => {
-					tracing::debug!(
-						target: LOG_TARGET,
-						relay_parent = ?relay_parent_hash,
-						"No cores scheduled."
-					);
-					continue;
-				},
-				Err(()) => {
-					tracing::error!(
-						target: LOG_TARGET,
-						relay_parent = ?relay_parent_hash,
-						"Failed to determine cores."
-					);
-
-					break;
-				},
-			};
-
-			let number_of_blocks =
-				match para_client.runtime_api().target_block_rate(initial_parent_hash) {
-					Ok(interval) => interval,
-					Err(error) => {
-						tracing::debug!(
-							target: LOG_TARGET,
-							block = ?initial_parent_hash,
-							?error,
-							"Failed to fetch `slot_schedule`, assuming one block per core"
-						);
-
-						// Backwards compatible we use the number of cores as number of blocks.
-						cores.total_cores()
-					},
-				};
-
-			// In total we want to have at max `number_of_blocks` cores to use.
-			cores.truncate_cores(number_of_blocks);
-			let raw_blocks_per_core = (number_of_blocks / cores.total_cores()).max(1);
-			let left_over_blocks = number_of_blocks % cores.total_cores();
-			let blocks_per_cores = (0..cores.total_cores())
-				.map(|i| {
-					// We distribute the left over blocks across the cores.
-					raw_blocks_per_core + u32::from(i < left_over_blocks)
-				})
-				.collect::<Vec<_>>();
-
-			tracing::debug!(
-				target: LOG_TARGET,
-				?blocks_per_cores,
-				core_indices = ?cores.core_indices(),
-				"Core configuration",
-			);
-
-			let mut pov_parent_header = initial_parent_header;
-			let mut pov_parent_hash = initial_parent_hash;
-			let block_time = relay_chain_slot_duration / number_of_blocks;
+			let CorePlan {
+				mut cores,
+				blocks_per_cores,
+				number_of_blocks,
+				block_time,
+				mut resubmittable_headers,
+			} = plan;
+			let total_cores = cores.total_cores();
+			let mut pov_parent_header = cx.initial_parent_header.clone();
+			let mut scheduling_changed = false;
 
 			for blocks_per_core in blocks_per_cores {
+				let core_info = cores.core_info();
+				let this_core_index = cores.core_index();
+				let bucket_idx = (core_info.selector.0 as u32) % total_cores;
 				let time_for_core = slot_time.time_left() / cores.cores_left();
 
-				match build_collation_for_core(BuildCollationParams {
-					pov_parent_header,
-					pov_parent_hash,
-					relay_parent_header: &relay_parent_header,
-					relay_parent_hash,
-					max_pov_size,
-					para_id,
-					relay_client: &relay_client,
-					code_hash_provider: &code_hash_provider,
-					slot_claim: &slot_claim,
-					collator_sender: &collator_sender,
-					collator: &mut collator,
-					allowed_pov_size,
-					core_info: cores.core_info(),
-					core_index: cores.core_index(),
-					block_time,
-					blocks_per_core,
-					time_for_core,
-					is_last_core_in_parachain_slot: cores.is_last_core() &&
-						slot_time.is_parachain_slot_ending(para_slot_duration.as_duration()),
+				// For V3, strip the relay-parent descendants (only needed for V2) so the block
+				// built below sees the V3-correct inherent, and keep them for the scheduling
+				// proof assembled after the build — if this core submits anything at all.
+				let mut rp_data = cx.relay_parent_data.clone();
+				let v3_descendants: Option<Vec<RelayHeader>> =
+					cx.v3_enabled.then(|| rp_data.take_descendants());
+
+				// Time the core build so we can pace after submitting (send early, then sleep).
+				let core_start = Instant::now();
+				// `cx` predates a scheduling-params change, so later cores only resubmit.
+				let maybe_parts = if scheduling_changed {
+					None
+				} else {
+					match build_collation_parts_for_core(BuildCollationParams {
+						pov_parent_header: pov_parent_header.clone(),
+						relay_parent_header: cx.relay_parent(),
+						max_pov_size: cx.max_pov_size,
+						para_id,
+						relay_client: &env.relay_client,
+						code_hash_provider: &code_hash_provider,
+						slot_claim: &cx.slot_claim,
+						collator: &mut collator,
+						allowed_pov_size: cx.allowed_pov_size,
+						core_info: core_info.clone(),
+						core_index: this_core_index,
+						block_time,
+						blocks_per_core,
+						time_for_core,
+						is_last_core_in_parachain_slot: cores.is_last_core() &&
+							slot_time
+								.is_parachain_slot_ending(cx.para_slot_duration.as_duration()),
+						collator_peer_id,
+						relay_parent_data: rp_data,
+						total_number_of_blocks: number_of_blocks,
+						included_hash_at_execution: cx.included_header_at_execution.hash(),
+						relay_slot: cx.relay_slot,
+						para_slot: cx.para_slot.slot,
+						para_client: &*env.para_client,
+					})
+					.await
+					{
+						Ok(maybe_parts) => maybe_parts,
+						Err(()) => return,
+					}
+				};
+
+				let has_fresh = maybe_parts.is_some();
+
+				// Chain the next core's PoV parent onto the freshly-built tip. No fresh block this
+				// slot (resubmit-only) is fine; built parts with no blocks are not — the builder
+				// never produces that, so treat it as a bug and skip the core.
+				if let Some(parts) = &maybe_parts {
+					let Some(tip_header) = parts.tip_header() else {
+						tracing::error!(
+							target: LOG_TARGET,
+							core_index = ?this_core_index,
+							"Built collation parts carry no blocks; skipping the core.",
+						);
+						break;
+					};
+					pov_parent_header = tip_header.clone();
+					// Bundle building stops after an upgrade, so only the tip can carry it. Only a
+					// change to the scheduling params invalidates `cx` for later cores.
+					scheduling_changed = has_runtime_upgrade_digest(tip_header) &&
+						SchedulingParams::at(&*env.para_client, tip_header.hash()) !=
+							SchedulingParams {
+								v3_enabled: cx.v3_enabled,
+								relay_parent_offset: cx.relay_parent_offset,
+							};
+				}
+
+				// Breaking here assumes the next cores will not be able to build a new block
+				// either, while the empty resubmittable headers map means there is nothing to
+				// resubmit for them too.
+				if !has_fresh && resubmittable_headers.is_empty() {
+					tracing::debug!(
+						target: LOG_TARGET,
+						core_index = ?this_core_index,
+						"No fresh block and no resubmittable headers for the remaining cores; stopping core iteration for this slot.",
+					);
+					break;
+				}
+
+				// V3: this core's resubmitted bucket plus the freshly-built bundle (or the bucket
+				// alone); V2: a single collation, only when a fresh block was built.
+				let resubmittable_headers_for_core =
+					resubmittable_headers.remove(&bucket_idx).unwrap_or_default();
+				let is_resubmitting = !resubmittable_headers_for_core.is_empty();
+				let mut builder = CollatorMessageBuilder::new(this_core_index)
+					.with_resubmittable_headers(resubmittable_headers_for_core);
+				if let Some(parts) = maybe_parts {
+					builder = builder.with_bundle(parts);
+				}
+
+				let submission = assemble_core_submission::<Block, P>(
+					builder,
+					v3_descendants,
+					is_resubmitting,
+					cx.relay_parent(),
+					&core_info,
 					collator_peer_id,
-					relay_parent_data: relay_parent_data.clone(),
-					total_number_of_blocks: number_of_blocks,
-					included_hash_at_execution,
-					relay_slot,
-					para_slot: para_slot.slot,
-					para_client: &*para_client,
-					v3_enabled,
-				})
-				.await
-				{
-					Ok(Some(header)) => {
-						pov_parent_header = header;
-						pov_parent_hash = pov_parent_header.hash();
+					cx.slot_claim.author_pub(),
+					&env.keystore,
+					this_core_index,
+				);
+
+				match submission {
+					Some(submission) => {
+						if collator_sender.unbounded_send(submission).is_err() {
+							tracing::error!(
+								target: LOG_TARGET,
+								"Unable to send collation to the collation task.",
+							);
+							return;
+						}
 					},
-					// Let's wait for the next slot
-					Ok(None) => break,
-					Err(()) => return,
+					None => tracing::debug!(
+						target: LOG_TARGET,
+						core_index = ?this_core_index,
+						has_fresh,
+						"Nothing to submit for this core.",
+					),
+				}
+
+				// Pace only when a fresh block was built (nothing to pace on resubmit-only).
+				if has_fresh {
+					if let Some(sleep) = time_for_core.checked_sub(core_start.elapsed()) {
+						tokio::time::sleep(sleep).await;
+					}
 				}
 
 				if !cores.advance() {
@@ -715,7 +1063,7 @@ where
 	}
 }
 
-/// Parameters for [`build_collation_for_core`].
+/// Parameters for [`build_collation_parts_for_core`].
 struct BuildCollationParams<
 	'a,
 	Block: BlockT,
@@ -729,15 +1077,12 @@ struct BuildCollationParams<
 	Client,
 > {
 	pov_parent_header: Block::Header,
-	pov_parent_hash: Block::Hash,
 	relay_parent_header: &'a RelayHeader,
-	relay_parent_hash: RelayHash,
 	max_pov_size: u32,
 	para_id: ParaId,
 	relay_client: &'a RelayClient,
 	code_hash_provider: &'a CHP,
 	slot_claim: &'a SlotClaim<P::Public>,
-	collator_sender: &'a sc_utils::mpsc::TracingUnboundedSender<CollatorMessage<Block>>,
 	collator: &'a mut Collator<Block, P, BI, CIDP, RelayClient, Proposer, CS>,
 	allowed_pov_size: usize,
 	core_info: CoreInfo,
@@ -754,13 +1099,76 @@ struct BuildCollationParams<
 	relay_slot: cumulus_primitives_aura::Slot,
 	para_slot: cumulus_primitives_aura::Slot,
 	para_client: &'a Client,
-	v3_enabled: bool,
 }
 
-/// Build a collation for one core.
+/// Attach the scheduling proof (V3) and build the core's submission message. `None` skips the core:
+/// nothing to submit, or (for a resubmission) the scheduling info could not be signed.
 ///
-/// One collation can be composed of multiple blocks.
-async fn build_collation_for_core<
+/// V2 carries no proof. V3 signs only for a resubmission — validators require the signature there,
+/// and reject an unsigned resubmission — while a fresh V3 submission goes out unsigned.
+fn assemble_core_submission<Block, P>(
+	builder: CollatorMessageBuilder<Block>,
+	v3_descendants: Option<Vec<RelayHeader>>,
+	is_resubmitting: bool,
+	relay_parent_header: &RelayHeader,
+	core_info: &CoreInfo,
+	collator_peer_id: PeerId,
+	author_pub: &P::Public,
+	keystore: &KeystorePtr,
+	core_index: CoreIndex,
+) -> Option<CollatorMessage<Block>>
+where
+	Block: BlockT,
+	P: Pair,
+	P::Public: AppPublic,
+{
+	let Some(descendants) = v3_descendants else {
+		// V2: no scheduling proof.
+		return builder.build();
+	};
+
+	let proof_builder = SchedulingProofBuilder::<P>::new(relay_parent_header.clone())
+		.descendants(descendants)
+		.for_core(core_info)
+		.crediting_peer(collator_peer_id)
+		.keystore(keystore);
+
+	let scheduling_proof = if is_resubmitting {
+		match proof_builder.build_with_signed_payload(author_pub) {
+			Ok(scheduling_proof) => scheduling_proof,
+			Err(err) => {
+				tracing::error!(
+					target: LOG_TARGET,
+					?err,
+					?core_index,
+					core_selector = ?core_info.selector,
+					"Could not sign the scheduling info; skipping the core.",
+				);
+
+				return None;
+			},
+		}
+	} else {
+		proof_builder.build()
+	};
+
+	tracing::debug!(
+		target: LOG_TARGET,
+		?core_index,
+		relay_parent = ?relay_parent_header.hash(),
+		scheduling_parent = ?scheduling_proof.scheduling_parent(),
+		header_chain_len = scheduling_proof.header_chain.len(),
+		"Submitting V3 segment with scheduling proof",
+	);
+
+	builder.with_scheduling_proof(scheduling_proof).build()
+}
+
+/// Build one core's collation (possibly multiple blocks) and return its [`CollationParts`].
+///
+/// The caller submits the message and chains the next core's PoV parent off
+/// [`tip_header`](CollationParts::tip_header).
+async fn build_collation_parts_for_core<
 	Block: BlockT,
 	P,
 	RelayClient,
@@ -773,15 +1181,12 @@ async fn build_collation_for_core<
 >(
 	BuildCollationParams {
 		pov_parent_header,
-		pov_parent_hash,
 		relay_parent_header,
-		relay_parent_hash,
 		max_pov_size,
 		para_id,
 		relay_client,
 		code_hash_provider,
 		slot_claim,
-		collator_sender,
 		collator,
 		allowed_pov_size,
 		core_info,
@@ -791,15 +1196,14 @@ async fn build_collation_for_core<
 		time_for_core: slot_time_for_core,
 		is_last_core_in_parachain_slot,
 		collator_peer_id,
-		mut relay_parent_data,
+		relay_parent_data,
 		total_number_of_blocks,
 		included_hash_at_execution,
 		relay_slot,
 		para_slot,
 		para_client,
-		v3_enabled,
 	}: BuildCollationParams<'_, Block, P, RelayClient, BI, CIDP, Proposer, CS, CHP, Client>,
-) -> Result<Option<Block::Header>, ()>
+) -> Result<Option<CollationParts<Block>>, ()>
 where
 	RelayClient: RelayChainInterface + 'static,
 	P: Pair,
@@ -818,40 +1222,15 @@ where
 {
 	let core_start = Instant::now();
 
+	let pov_parent_hash = pov_parent_header.hash();
+	let relay_parent_hash = relay_parent_header.hash();
+
 	let validation_data = PersistedValidationData {
 		parent_head: pov_parent_header.encode().into(),
 		relay_parent_number: *relay_parent_header.number(),
 		relay_parent_storage_root: *relay_parent_header.state_root(),
 		max_pov_size,
 	};
-
-	// Check if V3 scheduling is enabled and build scheduling proof if so.
-	let mut scheduling_proof = None;
-	if v3_enabled {
-		// The relay parent descendants are only needed for v2.
-		let descendants = relay_parent_data.take_descendants();
-		// The descendants are ordered from oldest to newest, so we need to reverse them.
-		let header_chain: Vec<_> = descendants.into_iter().rev().collect();
-		let scheduling_parent =
-			header_chain.first().map(|header| header.hash()).unwrap_or(relay_parent_hash);
-
-		tracing::debug!(
-			target: LOG_TARGET,
-			relay_parent = ?relay_parent_hash,
-			?scheduling_parent,
-			header_chain_len = header_chain.len(),
-			"Building V3 collation with scheduling proof",
-		);
-
-		scheduling_proof = Some(SchedulingProof {
-			header_chain,
-			// Initial submission: internal_scheduling_parent == relay_parent, so the
-			// internal scheduling parent header is the relay parent's header itself.
-			internal_scheduling_parent_header: relay_parent_header.clone(),
-			// Initial submission: no signature needed, core selection from UMP signals
-			signed_scheduling_info: None,
-		});
-	}
 
 	let Some(validation_code_hash) = code_hash_provider.code_hash_at(pov_parent_hash) else {
 		tracing::error!(
@@ -1029,6 +1408,7 @@ where
 				proof.clone(),
 				relay_parent_header.clone(),
 				relay_parent_session,
+				max_pov_size,
 			)
 			.for_each(|(k, v)| {
 				import_block.auxiliary.push((k, Some(v)));
@@ -1047,11 +1427,7 @@ where
 		proofs.push(Arc::unwrap_or_clone(proof));
 
 		let full_core_digest = CumulusDigestItem::contains_use_full_core(parent_header.digest());
-		let runtime_upgrade_digest = parent_header
-			.digest()
-			.logs
-			.iter()
-			.any(|it| matches!(it, sp_runtime::DigestItem::RuntimeEnvironmentUpdated));
+		let runtime_upgrade_digest = has_runtime_upgrade_digest(&parent_header);
 
 		if full_core_digest || runtime_upgrade_digest {
 			tracing::trace!(
@@ -1103,45 +1479,23 @@ where
 		"Sending out PoV"
 	);
 
-	if let Err(err) = collator_sender.unbounded_send(CollatorMessage {
+	// The session is resolved once, above, for the resubmission-store write; reuse it here so the
+	// collation task does not re-query. Without it the entry can't be resubmitted anyway, so skip
+	// the fresh collation for this slot.
+	let Some(relay_parent_session) = session else {
+		return Ok(None);
+	};
+
+	// Return the parts; the caller submits and paces the core.
+	Ok(Some(CollationParts {
 		relay_parent: relay_parent_hash,
-		scheduling_proof,
 		parent_header: pov_parent_header.clone(),
 		blocks,
 		proof,
 		validation_code_hash,
-		core_index,
 		validation_data,
-	}) {
-		tracing::error!(target: LOG_TARGET, ?err, "Unable to send block to collation task.");
-		Err(())
-	} else {
-		// Now let's sleep for the rest of the core.
-		if let Some(sleep) = slot_time_for_core.checked_sub(core_start.elapsed()) {
-			tokio::time::sleep(sleep).await;
-		}
-
-		Ok(Some(parent_header))
-	}
-}
-
-/// Whether the parachain block `para_header` was built on `relay_parent`.
-///
-/// Returns `false` when the header carries no relay-parent digest, leaving callers to treat an
-/// unknown relay parent as "advanced".
-fn is_built_on_relay_parent<Header: HeaderT>(
-	relay_parent: &RelayHeader,
-	para_header: &Header,
-) -> bool {
-	match CumulusDigestItem::find_relay_block_identifier(para_header.digest()) {
-		Some(RelayBlockIdentifier::ByHash(hash)) => hash == relay_parent.hash(),
-		// `parachain-system` currently emits the storage root rather than the hash. The relay
-		// storage root identifies a block uniquely unless the relay author equivocated.
-		Some(RelayBlockIdentifier::ByStorageRoot { storage_root, block_number }) => {
-			storage_root == *relay_parent.state_root() && block_number == *relay_parent.number()
-		},
-		None => false,
-	}
+		relay_parent_session,
+	}))
 }
 
 /// Translate the slot of the relay parent to the slot of the parachain.
@@ -1239,37 +1593,70 @@ where
 
 /// Return value of [`determine_cores`].
 pub struct Cores {
-	selector: CoreSelector,
+	order: Vec<u8>,
+	position: usize,
 	claim_queue_offset: ClaimQueueOffset,
 	core_indices: Vec<CoreIndex>,
 }
 
 impl Cores {
+	/// Visit `core_indices` in selector order.
+	pub(super) fn new(core_indices: Vec<CoreIndex>, claim_queue_offset: ClaimQueueOffset) -> Self {
+		let order = (0..core_indices.len()).map(|s| s as u8).collect();
+		Self { order, position: 0, claim_queue_offset, core_indices }
+	}
+
+	/// Visit the cores with the fewest queued candidates first, ties by selector.
+	///
+	/// Cores get room in the unincluded segment in visiting order. Always starting at selector 0
+	/// lets the first core keep extra queued candidates, which delay every later block for good.
+	/// Counting candidates (one per bundle) keeps the selector order while queues are level.
+	pub(super) fn visit_least_queued_first<Block: BlockT>(
+		&mut self,
+		queued: &PerSelectorResubmittableHeaders<Block>,
+	) {
+		let candidates = |selector: u8| {
+			queued.get(&(selector as u32)).map_or(0, |headers| {
+				headers
+					.iter()
+					.filter(|h| {
+						CumulusDigestItem::is_last_block_in_core(h.digest()).unwrap_or(true)
+					})
+					.count()
+			})
+		};
+		self.order.sort_by_key(|s| (candidates(*s), *s));
+	}
+
+	fn selector(&self) -> CoreSelector {
+		CoreSelector(self.order[self.position])
+	}
+
 	/// Returns the current [`CoreInfo`].
 	pub fn core_info(&self) -> CoreInfo {
 		CoreInfo {
-			selector: self.selector,
+			selector: self.selector(),
 			claim_queue_offset: self.claim_queue_offset,
 			number_of_cores: (self.core_indices.len() as u16).into(),
 		}
 	}
 
-	/// Returns the core indices.
-	fn core_indices(&self) -> &[CoreIndex] {
-		&self.core_indices
+	/// Core indices in visiting order.
+	fn visiting_order(&self) -> Vec<CoreIndex> {
+		self.order.iter().map(|s| self.core_indices[*s as usize]).collect()
 	}
 
 	/// Returns the current [`CoreIndex`].
 	pub fn core_index(&self) -> CoreIndex {
-		self.core_indices[self.selector.0 as usize]
+		self.core_indices[self.selector().0 as usize]
 	}
 
 	/// Advance to the next available core.
 	///
 	/// Returns `false` if there is no core left.
-	fn advance(&mut self) -> bool {
-		if self.selector.0 as usize + 1 < self.core_indices.len() {
-			self.selector.0 += 1;
+	pub(super) fn advance(&mut self) -> bool {
+		if self.position + 1 < self.order.len() {
+			self.position += 1;
 			true
 		} else {
 			false
@@ -1284,15 +1671,16 @@ impl Cores {
 	/// Truncate `cores` to `max_cores`.
 	pub fn truncate_cores(&mut self, max_cores: u32) {
 		self.core_indices.truncate(max_cores as usize);
+		self.order.retain(|s| (*s as usize) < self.core_indices.len());
 	}
 
 	/// Returns the number of cores left.
 	fn cores_left(&self) -> u32 {
-		self.total_cores() - self.selector.0 as u32
+		(self.order.len() - self.position) as u32
 	}
 
 	/// Returns if the current core is the last core.
-	fn is_last_core(&self) -> bool {
+	pub(super) fn is_last_core(&self) -> bool {
 		self.cores_left() == 1
 	}
 }
@@ -1445,15 +1833,8 @@ pub async fn determine_cores<RI: RelayChainInterface + 'static>(
 		.iter_claims_at_depth_for_para(relay_parent_offset as _, para_id)
 		.collect::<Vec<_>>();
 
-	Ok(if core_indices.is_empty() {
-		None
-	} else {
-		Some(Cores {
-			selector: CoreSelector(0),
-			claim_queue_offset: ClaimQueueOffset(relay_parent_offset as u8),
-			core_indices,
-		})
-	})
+	Ok((!core_indices.is_empty())
+		.then(|| Cores::new(core_indices, ClaimQueueOffset(relay_parent_offset as u8))))
 }
 
 #[cfg(test)]

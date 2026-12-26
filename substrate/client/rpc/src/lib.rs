@@ -26,7 +26,7 @@ pub use jsonrpsee::core::id_providers::{
 	RandomIntegerIdProvider as RandomIntegerSubscriptionId,
 	RandomStringIdProvider as RandomStringSubscriptionId,
 };
-pub use sc_rpc_api::DenyUnsafe;
+pub use sc_rpc_api::{DenyUnsafe, MaxResponseSize};
 
 pub mod author;
 pub mod chain;

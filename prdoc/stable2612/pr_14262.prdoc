@@ -1,0 +1,8 @@
+title: 'pallet-preimages: Deny re-upload of preimages'
+doc:
+- audience: Runtime Dev
+  description: |-
+    This changes pallet-preimages to deny already noted preimages.
+crates:
+- name: pallet-preimage
+  bump: patch

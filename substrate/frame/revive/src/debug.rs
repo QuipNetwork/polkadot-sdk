@@ -39,7 +39,7 @@ pub struct DebugSettings {
 	/// Whether to allow unlimited contract size.
 	allow_unlimited_contract_size: bool,
 	/// Whether to allow bypassing EIP-3607 (allowing transactions coming from contract or
-	/// precompile accounts).
+	/// precompile accounts). This also allows transactions coming from the zero address.
 	bypass_eip_3607: bool,
 	/// Whether to enable PolkaVM logs.
 	pvm_logs: bool,
@@ -73,7 +73,7 @@ impl DebugSettings {
 	}
 
 	/// Returns true if transactions coming from contract or precompile accounts are allowed
-	/// (bypassing EIP-3607)
+	/// (bypassing EIP-3607). The same applies to transactions coming from the zero address.
 	pub fn bypass_eip_3607<T: Config>() -> bool {
 		T::DebugEnabled::get() && DebugSettingsOf::<T>::get().bypass_eip_3607
 	}

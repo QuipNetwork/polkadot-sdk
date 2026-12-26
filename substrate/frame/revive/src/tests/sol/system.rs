@@ -18,22 +18,28 @@
 //! The pallet-revive shared VM integration test suite.
 
 use crate::{
-	Code, Config, ExecConfig, TransactionLimits, TransactionMeter, U256,
+	AddressMapper, BalanceOf, Code, Config, DebugSettings, ExecConfig, GenesisConfig, Origin,
+	TransactionLimits, TransactionMeter, U256,
 	evm::fees::InfoT,
 	test_utils::{ALICE, ALICE_ADDR, WEIGHT_LIMIT, builder::Contract, deposit_limit},
-	tests::{Contracts, ExtBuilder, RuntimeOrigin, Test, builder},
+	tests::{Contracts, DebugFlag, ExtBuilder, RuntimeCall, RuntimeOrigin, Test, builder},
 };
 
 use alloy_core::sol_types::{Revert, SolCall, SolConstructor, SolError};
-use frame_support::traits::fungible::{Balanced, Mutate};
+use frame_support::{
+	assert_err, assert_ok,
+	traits::fungible::{Balanced, Mutate},
+};
+use hex_literal::hex;
 use pallet_revive_fixtures::{
-	Callee, FixtureType, OriginIsRoot as OriginIsRootFixture, System as SystemFixture,
+	Callee, FixtureType, OriginIsRoot as OriginIsRootFixture, System as SystemFixture, ZeroOwner,
 	compile_module_with_type,
 };
-use pretty_assertions::assert_eq;
+use pretty_assertions::{assert_eq, assert_ne};
 use revm::primitives::Bytes;
-use sp_core::H160;
+use sp_core::{H160, ed25519};
 use sp_io::hashing::keccak_256;
+use sp_runtime::{AccountId32, DispatchError, MultiSignature, traits::Verify};
 use test_case::test_case;
 
 #[test_case(FixtureType::Solc)]
@@ -60,6 +66,8 @@ fn keccak_256_works(fixture_type: FixtureType) {
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn address_works(fixture_type: FixtureType) {
+	use crate::tests::eip7702::DelegationTestSetup;
+
 	let (code, _) = compile_module_with_type("System", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
@@ -73,6 +81,17 @@ fn address_works(fixture_type: FixtureType) {
 
 		let decoded = SystemFixture::addressFuncCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(addr, H160::from_slice(decoded.as_slice()));
+
+		// EIP-7702: ADDRESS in delegated code returns the EOA's address, not the contract's
+		let setup = DelegationTestSetup::default();
+		setup.authorize(addr);
+
+		let result = builder::bare_call(setup.signer.address)
+			.data(SystemFixture::addressFuncCall {}.abi_encode())
+			.build_and_unwrap_result();
+
+		let decoded = SystemFixture::addressFuncCall::abi_decode_returns(&result.data).unwrap();
+		assert_eq!(setup.signer.address, H160::from_slice(decoded.as_slice()));
 	});
 }
 
@@ -93,6 +112,169 @@ fn caller_works(fixture_type: FixtureType) {
 		let decoded = SystemFixture::callerCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(ALICE_ADDR, H160::from_slice(decoded.as_slice()));
 	});
+}
+
+/// Anyone can sign as an account whose id is an Ed25519 point of small order: the signature
+/// `(R = identity, s = 0)` verifies for every message. Such an account must not be able to call a
+/// contract as the zero address, which is the owner of every contract that renounced ownership.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn forgeable_accounts_are_not_the_zero_address(fixture_type: FixtureType) {
+	// Every encoding that decodes to an Ed25519 point of small order.
+	const SMALL_ORDER_KEYS: [[u8; 32]; 14] = [
+		hex!("0000000000000000000000000000000000000000000000000000000000000000"),
+		hex!("0000000000000000000000000000000000000000000000000000000000000080"),
+		hex!("0100000000000000000000000000000000000000000000000000000000000000"),
+		hex!("0100000000000000000000000000000000000000000000000000000000000080"),
+		hex!("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+		hex!("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+		hex!("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+		hex!("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+		hex!("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+		hex!("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+		hex!("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+		hex!("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+		hex!("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+		hex!("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+	];
+	const MESSAGE: &[u8] = b"any message";
+
+	// `R` is the identity point and `s` is zero.
+	let mut forged = [0u8; 64];
+	forged[0] = 1;
+	let forged = MultiSignature::Ed25519(ed25519::Signature::from_raw(forged));
+
+	let (code, _) = compile_module_with_type("ZeroOwner", fixture_type).unwrap();
+	ExtBuilder::default().build().execute_with(|| {
+		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+		let Contract { addr, .. } =
+			builder::bare_instantiate(Code::Upload(code)).build_and_unwrap_contract();
+
+		// The only account that maps to the zero address rejects the forged signature.
+		let zero_account = <Test as Config>::AddressMapper::to_account_id(&H160::zero());
+		assert_eq!(H160::zero(), <Test as Config>::AddressMapper::to_address(&zero_account));
+		assert!(!forged.verify(MESSAGE, &zero_account));
+
+		for key in SMALL_ORDER_KEYS {
+			let account = AccountId32::new(key);
+			// The test proves nothing unless the signature of the account can be forged.
+			assert!(forged.verify(MESSAGE, &account));
+
+			let _ = <Test as Config>::Currency::set_balance(&account, 100_000_000_000);
+			<Test as Config>::AddressMapper::map(&account).unwrap();
+			let caller = <Test as Config>::AddressMapper::to_address(&account);
+			assert_eq!(H160::from_slice(&keccak_256(&key)[12..]), caller);
+			assert_ne!(H160::zero(), caller);
+
+			let result = builder::bare_call(addr)
+				.origin(RuntimeOrigin::signed(account))
+				.data(ZeroOwner::ownerOnlyCall {}.abi_encode())
+				.build_and_unwrap_result();
+			assert!(result.did_revert());
+			assert_eq!(ZeroOwner::NotOwner { caller: caller.0.into() }.abi_encode(), result.data);
+		}
+
+		let result = builder::bare_call(addr)
+			.data(ZeroOwner::ownerCalledCall {}.abi_encode())
+			.build_and_unwrap_result();
+		assert!(!ZeroOwner::ownerCalledCall::abi_decode_returns(&result.data).unwrap());
+	});
+}
+
+/// No transaction can be sent from the zero address, no matter how its origin was authenticated.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn zero_address_cannot_send_transactions(fixture_type: FixtureType) {
+	let (code, code_hash) = compile_module_with_type("ZeroOwner", fixture_type).unwrap();
+	ExtBuilder::default().build().execute_with(|| {
+		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+		let Contract { addr, .. } =
+			builder::bare_instantiate(Code::Upload(code.clone())).build_and_unwrap_contract();
+
+		let zero_account = <Test as Config>::AddressMapper::to_account_id(&H160::zero());
+		let _ = <Test as Config>::Currency::set_balance(&zero_account, 100_000_000_000);
+		let signed = RuntimeOrigin::signed(zero_account.clone());
+		let eth_signed: RuntimeOrigin = Origin::EthTransaction(zero_account).into();
+		let owner_only = ZeroOwner::ownerOnlyCall {}.abi_encode();
+		let remark = Box::new(RuntimeCall::System(frame_system::Call::remark { remark: vec![] }));
+
+		assert_err!(
+			builder::call(addr).origin(signed.clone()).data(owner_only.clone()).build(),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			builder::eth_call(addr).origin(eth_signed.clone()).data(owner_only).build(),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			builder::instantiate(code_hash).origin(signed.clone()).build(),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			builder::instantiate_with_code(code.clone()).origin(signed.clone()).build(),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			builder::eth_instantiate_with_code(code.clone())
+				.origin(eth_signed.clone())
+				.build(),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			Contracts::upload_code(signed.clone(), code, <BalanceOf<Test>>::MAX),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(Contracts::map_account(signed.clone()), DispatchError::BadOrigin);
+		assert_err!(
+			Contracts::dispatch_as_fallback_account(signed, Box::new((*remark.clone()).into())),
+			DispatchError::BadOrigin,
+		);
+		assert_err!(
+			Contracts::eth_substrate_call(eth_signed, Box::new((*remark).into()), vec![]),
+			DispatchError::BadOrigin,
+		);
+
+		let result = builder::bare_call(addr)
+			.data(ZeroOwner::ownerCalledCall {}.abi_encode())
+			.build_and_unwrap_result();
+		assert!(!ZeroOwner::ownerCalledCall::abi_decode_returns(&result.data).unwrap());
+	});
+}
+
+/// The debug setting that lifts EIP-3607 allows a development chain to impersonate any address.
+/// This includes the zero address.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn zero_address_can_send_transactions_with_debug_setting(fixture_type: FixtureType) {
+	let (code, _) = compile_module_with_type("ZeroOwner", fixture_type).unwrap();
+	let genesis_config = GenesisConfig::<Test> {
+		debug_settings: Some(DebugSettings::default().set_bypass_eip_3607(true)),
+		..Default::default()
+	};
+	ExtBuilder::default()
+		.genesis_config(Some(genesis_config))
+		.build()
+		.execute_with(|| {
+			DebugFlag::set(true);
+			let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+			let Contract { addr, .. } =
+				builder::bare_instantiate(Code::Upload(code)).build_and_unwrap_contract();
+
+			let zero_account = <Test as Config>::AddressMapper::to_account_id(&H160::zero());
+			let _ = <Test as Config>::Currency::set_balance(&zero_account, 100_000_000_000);
+
+			assert_ok!(
+				builder::call(addr)
+					.origin(RuntimeOrigin::signed(zero_account))
+					.data(ZeroOwner::ownerOnlyCall {}.abi_encode())
+					.build()
+			);
+
+			let result = builder::bare_call(addr)
+				.data(ZeroOwner::ownerCalledCall {}.abi_encode())
+				.build_and_unwrap_result();
+			assert!(ZeroOwner::ownerCalledCall::abi_decode_returns(&result.data).unwrap());
+		});
 }
 
 #[test_case(FixtureType::Solc)]

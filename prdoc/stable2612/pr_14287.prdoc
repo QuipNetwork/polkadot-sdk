@@ -1,0 +1,9 @@
+title: 'child-bounties: Remove old fee before adding new one'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `propose_curator` now removes the old curator fee of the child bounty from `ChildrenCuratorFees`
+    before adding the new one. Before, every propose/unassign cycle increased `ChildrenCuratorFees`.
+crates:
+- name: pallet-child-bounties
+  bump: patch

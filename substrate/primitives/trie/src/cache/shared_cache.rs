@@ -19,7 +19,8 @@
 /// ! that combines both caches and is exported to the outside.
 use super::{
 	metrics::Metrics, CacheSize, LocalNodeCacheConfig, LocalNodeCacheLimiter,
-	LocalValueCacheConfig, LocalValueCacheLimiter, NodeCached, TrieHitStats, TrieHitStatsSnapshot,
+	LocalValueCacheConfig, LocalValueCacheLimiter, NodeCacheEntry, NodeCacheKey, NodeCached,
+	TrieHitStats, TrieHitStatsSnapshot,
 };
 use crate::cache::LOG_TARGET;
 use core::{hash::Hash, time::Duration};
@@ -34,7 +35,7 @@ use std::{
 	sync::{Arc, LazyLock},
 	time::Instant,
 };
-use trie_db::{node::NodeOwned, CachedValue};
+use trie_db::CachedValue;
 static RANDOM_STATE: LazyLock<ahash::RandomState> = LazyLock::new(|| {
 	use rand::Rng;
 	let mut rng = rand::thread_rng();
@@ -66,11 +67,11 @@ pub struct SharedNodeCacheLimiter {
 	max_items_evicted: usize,
 }
 
-impl<H> schnellru::Limiter<H, NodeOwned<H>> for SharedNodeCacheLimiter
+impl<H> schnellru::Limiter<NodeCacheKey<H>, NodeCacheEntry<H>> for SharedNodeCacheLimiter
 where
-	H: AsRef<[u8]>,
+	H: PartialEq,
 {
-	type KeyToInsert<'a> = H;
+	type KeyToInsert<'a> = NodeCacheKey<H>;
 	type LinkType = u32;
 
 	#[inline]
@@ -86,9 +87,9 @@ where
 		&mut self,
 		_length: usize,
 		key: Self::KeyToInsert<'_>,
-		node: NodeOwned<H>,
-	) -> Option<(H, NodeOwned<H>)> {
-		let new_item_heap_size = node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>();
+		node: NodeCacheEntry<H>,
+	) -> Option<(NodeCacheKey<H>, NodeCacheEntry<H>)> {
+		let new_item_heap_size = node.heap_size();
 		if new_item_heap_size > self.max_heap_size {
 			// Item's too big to add even if the cache's empty; bail.
 			return None;
@@ -102,20 +103,20 @@ where
 	fn on_replace(
 		&mut self,
 		_length: usize,
-		_old_key: &mut H,
-		_new_key: H,
-		old_node: &mut NodeOwned<H>,
-		new_node: &mut NodeOwned<H>,
+		_old_key: &mut NodeCacheKey<H>,
+		_new_key: NodeCacheKey<H>,
+		old_node: &mut NodeCacheEntry<H>,
+		new_node: &mut NodeCacheEntry<H>,
 	) -> bool {
-		debug_assert_eq!(_old_key.as_ref(), _new_key.as_ref());
+		debug_assert!(*_old_key == _new_key);
 
-		let new_item_heap_size = new_node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>();
+		let new_item_heap_size = new_node.heap_size();
 		if new_item_heap_size > self.max_heap_size {
 			// Item's too big to add even if the cache's empty; bail.
 			return false;
 		}
 
-		let old_item_heap_size = old_node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>();
+		let old_item_heap_size = old_node.heap_size();
 		self.heap_size = self.heap_size - old_item_heap_size + new_item_heap_size;
 		true
 	}
@@ -126,8 +127,8 @@ where
 	}
 
 	#[inline]
-	fn on_removed(&mut self, _: &mut H, node: &mut NodeOwned<H>) {
-		self.heap_size -= node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>();
+	fn on_removed(&mut self, _: &mut NodeCacheKey<H>, node: &mut NodeCacheEntry<H>) {
+		self.heap_size -= node.heap_size();
 		self.items_evicted += 1;
 	}
 
@@ -243,7 +244,7 @@ where
 }
 
 type SharedNodeCacheMap<H> =
-	LruMap<H, NodeOwned<H>, SharedNodeCacheLimiter, schnellru::RandomState>;
+	LruMap<NodeCacheKey<H>, NodeCacheEntry<H>, SharedNodeCacheLimiter, schnellru::RandomState>;
 
 /// The shared node cache.
 ///
@@ -251,13 +252,13 @@ type SharedNodeCacheMap<H> =
 /// cache, that the cache stays within its allowed bounds.
 pub(super) struct SharedNodeCache<H>
 where
-	H: AsRef<[u8]>,
+	H: PartialEq,
 {
 	/// The cached nodes, ordered by least recently used.
 	pub(super) lru: SharedNodeCacheMap<H>,
 }
 
-impl<H: AsRef<[u8]> + Eq + std::hash::Hash> SharedNodeCache<H> {
+impl<H: Eq + std::hash::Hash> SharedNodeCache<H> {
 	/// Create a new instance.
 	fn new(max_inline_size: usize, max_heap_size: usize) -> Self {
 		Self {
@@ -274,7 +275,7 @@ impl<H: AsRef<[u8]> + Eq + std::hash::Hash> SharedNodeCache<H> {
 	/// Update the cache with the `list` of nodes which were either newly added or accessed.
 	pub fn update(
 		&mut self,
-		list: impl IntoIterator<Item = (H, NodeCached<H>)>,
+		list: impl IntoIterator<Item = (NodeCacheKey<H>, NodeCached<H>)>,
 		config: &LocalNodeCacheConfig,
 		metrics: &Option<Metrics>,
 	) {
@@ -299,7 +300,7 @@ impl<H: AsRef<[u8]> + Eq + std::hash::Hash> SharedNodeCache<H> {
 				}
 			}
 
-			self.lru.insert(key, cached_node.node);
+			self.lru.insert(key, cached_node.entry);
 			add_count += 1;
 
 			if self.lru.limiter().items_evicted > self.lru.limiter().max_items_evicted {
@@ -785,13 +786,13 @@ impl<H: Hasher> SharedTrieCache<H> {
 		}
 	}
 
-	/// Get a copy of the node for `key`.
+	/// Get a copy of the node cache entry for `key`.
 	///
 	/// This will temporarily lock the shared cache for reading.
 	///
 	/// This doesn't change the least recently order in the internal [`LruMap`].
 	#[inline]
-	pub fn peek_node(&self, key: &H::Out) -> Option<NodeOwned<H::Out>> {
+	pub(super) fn peek_entry(&self, key: &NodeCacheKey<H::Out>) -> Option<NodeCacheEntry<H::Out>> {
 		self.inner.read().node_cache.lru.peek(key).cloned()
 	}
 

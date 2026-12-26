@@ -1,0 +1,18 @@
+title: 'pallet-revive: charge precompile input decoding for cloned and forwarded input'
+doc:
+- audience:
+  - Runtime Dev
+  - Runtime User
+  description: |-
+    A call from PVM code to a precompile pays `PrecompileDecode` for the input it passes on.
+    The charge was taken when the input is read from the contract's memory. It is now also
+    taken when the input is cloned from the caller's own input (`CLONE_INPUT`) or forwarded
+    (`FORWARD_INPUT`), so all three ways of passing input to a precompile cost the same.
+
+    Such a call now costs more weight, by the length of the input it passes on. A contract or a
+    tool that sets a weight limit for it from an earlier estimate has to estimate again. Code
+    that resolc produces does not set these flags and is not affected. No migration is needed
+    and no interface changes.
+crates:
+- name: pallet-revive
+  bump: patch

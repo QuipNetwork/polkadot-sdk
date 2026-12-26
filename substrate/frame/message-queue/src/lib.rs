@@ -705,7 +705,7 @@ pub mod pallet {
 		}
 
 		/// Check all compile-time assumptions about [`crate::Config`].
-		#[cfg(test)]
+		#[cfg(any(feature = "std", test))]
 		fn integrity_test() {
 			Self::do_integrity_test().expect("Pallet config is valid; qed")
 		}
@@ -952,7 +952,7 @@ impl<T: Config> Pallet<T> {
 	/// Checks invariants of the pallet config.
 	///
 	/// The results of this can only be relied upon if the config values are set to constants.
-	#[cfg(test)]
+	#[cfg(any(feature = "std", test))]
 	fn do_integrity_test() -> Result<(), String> {
 		ensure!(!MaxMessageLenOf::<T>::get().is_zero(), "HeapSize too low");
 
@@ -1574,17 +1574,9 @@ impl<T: Config> Pallet<T> {
 					Ok(_) => TransactionOutcome::Commit(Ok(res)),
 					Err(_) => TransactionOutcome::Rollback(Ok(res)),
 				}
-			});
-
-		let transaction = match transaction {
-			Ok(result) => result,
-			_ => {
-				defensive!(
-					"Error occurred processing message, storage changes will be rolled back"
-				);
-				return MessageExecutionStatus::Unprocessable { permanent: true };
-			},
-		};
+			})
+			// The closure never returns an error, so this is the transactional layer limit.
+			.unwrap_or_else(|_: DispatchError| Err(StackLimitReached));
 
 		match transaction {
 			Err(Overweight(w)) if w.any_gt(overweight_limit) => {

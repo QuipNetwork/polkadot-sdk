@@ -29,6 +29,7 @@ use frame_support::{
 		tokens::{Fortitude, Precision, Preservation},
 	},
 };
+use sp_runtime::traits::Zero;
 
 /// Transfer balance between two accounts.
 fn transfer_balance<T: Config>(
@@ -130,10 +131,63 @@ pub(crate) fn transfer_with_dust<T: Config>(
 	Ok(())
 }
 
-/// Withdraw a balance with dust from an account and forward it to [`Config::OnBurn`].
+/// How [`burn_with_dust`] disposes of the burned balance.
+/// A unit converted into dust is always removed from the total issuance.
+pub enum BurnKind {
+	/// The balance is withdrawn and forwarded to [`Config::OnBurn`].
+	OnBurn,
+	/// The balance is removed from the total issuance.
+	Issuance,
+}
+
+/// Remove `value` from the balance of `from` as `kind` says.
+fn burn<T: Config>(from: &AccountIdOf<T>, value: BalanceOf<T>, kind: BurnKind) -> DispatchResult {
+	if value.is_zero() {
+		return Ok(());
+	}
+	match kind {
+		BurnKind::OnBurn => {
+			let credit = T::Currency::withdraw(
+				from,
+				value,
+				Precision::Exact,
+				Preservation::Preserve,
+				Fortitude::Polite,
+			)
+			.map_err(|err| {
+				log::debug!(
+					target: LOG_TARGET,
+					"Withdrawing {value:?} from {from:?} failed. Err: {err:?}"
+				);
+				Error::<T>::TransferFailed
+			})?;
+			T::OnBurn::on_unbalanced(credit);
+		},
+		BurnKind::Issuance => {
+			T::Currency::burn_from(
+				from,
+				value,
+				Preservation::Preserve,
+				Precision::Exact,
+				Fortitude::Polite,
+			)
+			.map_err(|err| {
+				log::debug!(
+					target: LOG_TARGET,
+					"Burning {value:?} from {from:?} failed. Err: {err:?}"
+				);
+				Error::<T>::TransferFailed
+			})?;
+		},
+	}
+	Ok(())
+}
+
+/// Withdraw a balance with dust from an account and dispose of it as [`BurnKind`] says.
 pub(crate) fn burn_with_dust<T: Config>(
 	from: &AccountIdOf<T>,
 	value: BalanceWithDust<BalanceOf<T>>,
+	kind: BurnKind,
 ) -> DispatchResult {
 	let from_addr = <T::AddressMapper as AddressMapper<T>>::to_address(from);
 	let mut from_info = AccountInfoOf::<T>::get(&from_addr).unwrap_or_default();
@@ -147,35 +201,11 @@ pub(crate) fn burn_with_dust<T: Config>(
 
 	let (value, dust) = value.deconstruct();
 	if dust == 0 {
-		// No dust to handle, just withdraw the balance.
-		let credit = T::Currency::withdraw(
-			from,
-			value,
-			Precision::Exact,
-			Preservation::Preserve,
-			Fortitude::Polite,
-		)
-		.map_err(|err| {
-			log::debug!(target: LOG_TARGET, "Withdrawing {value:?} from {from:?} failed. Err: {err:?}");
-			Error::<T>::TransferFailed
-		})?;
-		T::OnBurn::on_unbalanced(credit);
-		return Ok(());
+		return burn::<T>(from, value, kind);
 	}
 
 	ensure_sufficient_dust::<T>(from, &mut from_info, dust)?;
-	let credit = T::Currency::withdraw(
-		from,
-		value,
-		Precision::Exact,
-		Preservation::Preserve,
-		Fortitude::Polite,
-	)
-	.map_err(|err| {
-		log::debug!(target: LOG_TARGET, "Withdrawing {value:?} from {from:?} failed. Err: {err:?}");
-		Error::<T>::TransferFailed
-	})?;
-	T::OnBurn::on_unbalanced(credit);
+	burn::<T>(from, value, kind)?;
 
 	from_info.dust = from_info.dust.checked_sub(dust).ok_or_else(|| Error::<T>::TransferFailed)?;
 	AccountInfoOf::<T>::set(&from_addr, Some(from_info));
@@ -186,7 +216,7 @@ pub(crate) fn burn_with_dust<T: Config>(
 mod tests {
 	use super::*;
 	use crate::{
-		Config, Error, H160, Pallet,
+		Config, Error, H160, Pallet, U256,
 		test_utils::{ALICE, ALICE_ADDR, BOB_ADDR},
 		tests::{BurnDestination, ExtBuilder, Test, builder, test_utils::set_balance_with_dust},
 	};
@@ -470,7 +500,7 @@ mod tests {
 				let issuance_before = <Test as Config>::Currency::total_issuance();
 				let dest_before = <Test as Config>::Currency::balance(&burn_dest);
 
-				assert_ok!(burn_with_dust::<Test>(&ALICE, amount));
+				assert_ok!(burn_with_dust::<Test>(&ALICE, amount, BurnKind::OnBurn));
 
 				assert_eq!(
 					Pallet::<Test>::evm_balance(&ALICE_ADDR),
@@ -498,6 +528,56 @@ mod tests {
 	}
 
 	#[test]
+	fn burn_with_dust_removes_from_issuance() {
+		let plank: u32 = <Test as Config>::NativeToEthRatio::get();
+		let burn_dest = BurnDestination::get();
+
+		ExtBuilder::default().build().execute_with(|| {
+			set_balance_with_dust(&ALICE_ADDR, BalanceWithDust::new_unchecked::<Test>(100, 0));
+			let ed = <Test as Config>::Currency::minimum_balance();
+			<Test as Config>::Currency::set_balance(&burn_dest, ed);
+			let issuance_before = <Test as Config>::Currency::total_issuance();
+
+			assert_ok!(burn_with_dust::<Test>(
+				&ALICE,
+				BalanceWithDust::new_unchecked::<Test>(3, 10),
+				BurnKind::Issuance
+			));
+
+			assert_eq!(
+				Pallet::<Test>::evm_balance(&ALICE_ADDR),
+				Pallet::<Test>::convert_native_to_evm(BalanceWithDust::new_unchecked::<Test>(
+					96,
+					plank - 10
+				)),
+			);
+			assert_eq!(<Test as Config>::Currency::balance(&burn_dest), ed);
+			assert_eq!(issuance_before - <Test as Config>::Currency::total_issuance(), 4);
+		});
+	}
+
+	#[test]
+	fn burn_with_dust_keeps_existential_deposit() {
+		ExtBuilder::default().build().execute_with(|| {
+			set_balance_with_dust(&ALICE_ADDR, BalanceWithDust::new_unchecked::<Test>(1_000, 7));
+			let issuance_before = <Test as Config>::Currency::total_issuance();
+
+			assert_ok!(burn_with_dust::<Test>(
+				&ALICE,
+				AccountInfo::<Test>::balance_of(ALICE_ADDR.into()),
+				BurnKind::Issuance
+			));
+
+			assert_eq!(Pallet::<Test>::evm_balance(&ALICE_ADDR), U256::zero());
+			assert_eq!(
+				<Test as Config>::Currency::balance(&ALICE),
+				<Test as Config>::Currency::minimum_balance()
+			);
+			assert_eq!(issuance_before - <Test as Config>::Currency::total_issuance(), 1_000);
+		});
+	}
+
+	#[test]
 	fn burn_with_dust_fails_on_insufficient_balance() {
 		ExtBuilder::default().build().execute_with(|| {
 			// GIVEN Alice has 10 planks.
@@ -506,7 +586,11 @@ mod tests {
 			// WHEN trying to burn more than available.
 			// THEN it fails.
 			assert_err!(
-				burn_with_dust::<Test>(&ALICE, BalanceWithDust::new_unchecked::<Test>(20, 0),),
+				burn_with_dust::<Test>(
+					&ALICE,
+					BalanceWithDust::new_unchecked::<Test>(20, 0),
+					BurnKind::OnBurn
+				),
 				Error::<Test>::TransferFailed,
 			);
 

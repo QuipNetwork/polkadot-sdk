@@ -49,6 +49,8 @@ mod runtime {
 	pub type ForeignAssets = super::foreign_assets;
 	#[runtime::pallet_index(23)]
 	pub type Permit = super::permit;
+	#[runtime::pallet_index(24)]
+	pub type AssetsHolder = pallet_assets_holder;
 }
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -64,8 +66,6 @@ impl pallet_balances::Config for Test {
 	type Balance = u128;
 	type AccountStore = System;
 	type RuntimeFreezeReason = RuntimeFreezeReason;
-	type FreezeIdentifier = RuntimeFreezeReason;
-	type MaxFreezes = frame_support::traits::VariantCountOf<RuntimeFreezeReason>;
 }
 
 parameter_types! {
@@ -85,6 +85,13 @@ impl pallet_assets::Config for Test {
 	type CreateOrigin = AsEnsureOriginWithArg<frame_system::EnsureSigned<u64>>;
 	type ForceOrigin = frame_system::EnsureRoot<u64>;
 	type Currency = Balances;
+	type CallbackHandle = Erc20TransferLogsCallback<Test, InlineIdConfig<0x0120>>;
+	type Holder = AssetsHolder;
+}
+
+impl pallet_assets_holder::Config for Test {
+	type RuntimeEvent = RuntimeEvent;
+	type RuntimeHoldReason = RuntimeHoldReason;
 }
 
 impl foreign_assets::pallet::Config for Test {
@@ -97,6 +104,7 @@ parameter_types! {
 	/// Test chain ID - use a distinct value to avoid masking chain ID handling bugs.
 	/// 31337 is commonly used for local development chains (Hardhat default).
 	pub const ChainId: u64 = 31337;
+	pub static GasScale: u32 = pallet_revive::config_preludes::GasScale::get();
 }
 
 impl permit::pallet::Config for Test {
@@ -111,6 +119,7 @@ impl pallet_revive::Config for Test {
 	type Currency = Balances;
 	type Precompiles =
 		(ERC20<Self, InlineIdConfig<0x0120>>, ERC20<Self, ForeignIdConfig<0x0220, Self>>);
+	type GasScale = GasScale;
 }
 
 pub fn new_test_ext() -> sp_io::TestExternalities {

@@ -44,6 +44,17 @@
     "is_relay": false
   },
   {
+    "name": "bulletin-westend",
+    "package": "bulletin-westend-runtime",
+    "path": "cumulus/parachains/runtimes/bulletin/bulletin-westend",
+    "header": "cumulus/file_header.txt",
+    "template": "cumulus/templates/xcm-bench-template.hbs",
+    "bench_features": "runtime-benchmarks",
+    "bench_flags": "",
+    "uri": "wss://westend-bulletin-rpc.polkadot.io:443",
+    "is_relay": false
+  },
+  {
     "name": "collectives-westend",
     "package": "collectives-westend-runtime",
     "path": "cumulus/parachains/runtimes/collectives/collectives-westend",

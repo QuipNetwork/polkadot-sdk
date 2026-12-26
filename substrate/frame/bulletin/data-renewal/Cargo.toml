@@ -1,0 +1,56 @@
+[package]
+name = "pallet-bulletin-data-renewal"
+version = "0.16.0"
+authors.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+homepage.workspace = true
+repository.workspace = true
+description = "Data renewal pallet for the Bulletin chain (manual + auto renewal)"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+array-bytes = { optional = true, workspace = true }
+bulletin-transaction-storage-primitives = { workspace = true }
+codec = { workspace = true }
+pallet-bulletin-transaction-storage = { workspace = true }
+scale-info = { features = ["derive"], workspace = true }
+tracing = { workspace = true }
+
+frame = { workspace = true, default-features = false, features = [
+	"runtime",
+] }
+
+[dev-dependencies]
+bulletin-pallets-common = { workspace = true }
+sp-transaction-storage-proof = { workspace = true, default-features = false }
+
+[features]
+default = ["std"]
+runtime-benchmarks = [
+	"array-bytes",
+	"bulletin-pallets-common/runtime-benchmarks",
+	"frame/runtime-benchmarks",
+	"pallet-bulletin-transaction-storage/runtime-benchmarks",
+]
+std = [
+	"bulletin-pallets-common/std",
+	"bulletin-transaction-storage-primitives/std",
+	"codec/std",
+	"frame/std",
+	"pallet-bulletin-transaction-storage/std",
+	"scale-info/std",
+	"sp-transaction-storage-proof/std",
+	"tracing/std",
+]
+try-runtime = [
+	"bulletin-pallets-common/try-runtime",
+	"frame/try-runtime",
+	"pallet-bulletin-transaction-storage/try-runtime",
+]

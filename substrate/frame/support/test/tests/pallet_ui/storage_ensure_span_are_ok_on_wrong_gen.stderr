@@ -22,7 +22,7 @@ help: the following other types implement trait `WrapperTypeDecode`
     | impl codec::WrapperTypeDecode for Bytes {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `frame_support::sp_runtime::sp_application_crypto::sp_core::Bytes`
     |
-   ::: $CARGO/parity-scale-codec-3.7.5/src/codec.rs
+   ::: $CARGO/parity-scale-codec-3.8.0/src/codec.rs
     |
     | impl<T> WrapperTypeDecode for Box<T> {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<T>`
@@ -148,7 +148,7 @@ help: the following other types implement trait `WrapperTypeDecode`
     | impl codec::WrapperTypeDecode for Bytes {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `frame_support::sp_runtime::sp_application_crypto::sp_core::Bytes`
     |
-   ::: $CARGO/parity-scale-codec-3.7.5/src/codec.rs
+   ::: $CARGO/parity-scale-codec-3.8.0/src/codec.rs
     |
     | impl<T> WrapperTypeDecode for Box<T> {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<T>`
@@ -237,7 +237,7 @@ help: the following other types implement trait `WrapperTypeDecode`
     | impl codec::WrapperTypeDecode for Bytes {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `frame_support::sp_runtime::sp_application_crypto::sp_core::Bytes`
     |
-   ::: $CARGO/parity-scale-codec-3.7.5/src/codec.rs
+   ::: $CARGO/parity-scale-codec-3.8.0/src/codec.rs
     |
     | impl<T> WrapperTypeDecode for Box<T> {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<T>`

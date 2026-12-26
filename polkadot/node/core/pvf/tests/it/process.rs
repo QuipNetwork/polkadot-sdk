@@ -25,13 +25,13 @@ use polkadot_node_core_pvf::{
 };
 use polkadot_node_primitives::PoV;
 use polkadot_parachain_primitives::primitives::{
-	BlockData as GenericBlockData, HeadData as GenericHeadData,
+	BlockData as GenericBlockData, HeadData as GenericHeadData, ValidationResult,
 };
 use polkadot_primitives::PersistedValidationData;
 use procfs::process;
 use rusty_fork::rusty_fork_test;
 use sp_core::H256;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, os::fd::AsRawFd, sync::Arc, time::Duration};
 use test_parachain_adder::{hash_state, BlockData, HeadData};
 
 const PREPARE_PROCESS_NAME: &'static str = "polkadot-prepare-worker";
@@ -123,7 +123,100 @@ where
 // Run these tests in their own processes with rusty-fork. They work by each creating a new session,
 // then finding the child process that matches the session ID and expected process name and doing
 // something with that child.
+/// Returns a PVF that logs `message` at info level with the target `pvf_logging_test` and then
+/// returns `result`.
+fn logging_pvf(message: &str, result: &ValidationResult) -> Vec<u8> {
+	const TARGET: &str = "pvf_logging_test";
+	const MESSAGE_PTR: usize = 64;
+	const RESULT_PTR: usize = 512;
+
+	let fat_ptr = |ptr: usize, len: usize| ((len as u64) << 32) | ptr as u64;
+	let result: String = result.encode().iter().map(|b| format!("\\{b:02x}")).collect();
+	let result_len = result.len() / 3;
+
+	let wat = format!(
+		r#"(module
+			(import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))
+			(memory (export "memory") 1)
+			(global (export "__heap_base") i32 (i32.const 1024))
+			(data (i32.const 0) "{TARGET}")
+			(data (i32.const {MESSAGE_PTR}) "{message}")
+			(data (i32.const {RESULT_PTR}) "{result}")
+			(func (export "validate_block") (param i32 i32) (result i64)
+				(call $log (i32.const 2) (i64.const {target}) (i64.const {message_fat_ptr}))
+				(i64.const {result_fat_ptr})
+			)
+		)"#,
+		target = fat_ptr(0, TARGET.len()),
+		message_fat_ptr = fat_ptr(MESSAGE_PTR, message.len()),
+		result_fat_ptr = fat_ptr(RESULT_PTR, result_len),
+	);
+	wat::parse_str(wat).expect("wat parsing failed")
+}
+
 rusty_fork_test! {
+	// The execute worker forwards the logs of the PVF to its stderr only when PVF logging is enabled.
+	#[test]
+	fn execute_worker_forwards_pvf_logs() {
+		// Build the workers first, so that only their output ends up in the captured stderr.
+		polkadot_node_core_pvf::testing::build_workers_and_get_paths();
+		// The workers inherit stderr from this process.
+		let stderr = tempfile::NamedTempFile::new().unwrap();
+		let original_stderr = unsafe { libc::dup(libc::STDERR_FILENO) };
+		assert!(original_stderr >= 0);
+		assert!(unsafe { libc::dup2(stderr.as_file().as_raw_fd(), libc::STDERR_FILENO) } >= 0);
+		// The workers get these directives as `RUST_LOG`.
+		sc_tracing::logging::add_directives("pvf_logging_test=info");
+
+		let result = ValidationResult {
+			head_data: GenericHeadData(vec![1, 2, 3]),
+			new_validation_code: None,
+			upward_messages: Default::default(),
+			horizontal_messages: Default::default(),
+			processed_downward_messages: 0,
+			hrmp_watermark: 0,
+		};
+		let pvd = PersistedValidationData {
+			parent_head: GenericHeadData(vec![]),
+			relay_parent_number: 1u32,
+			relay_parent_storage_root: H256::default(),
+			max_pov_size: 4096 * 1024,
+		};
+		let pov = PoV { block_data: GenericBlockData(vec![]) };
+
+		let rt = tokio::runtime::Runtime::new().unwrap();
+		let rets = rt.block_on(async {
+			let mut rets = Vec::new();
+			for (enable_pvf_logging, message) in
+				[(false, "pvf logging disabled"), (true, "pvf logging enabled")]
+			{
+				let host =
+					TestHost::new_with_config(|cfg| cfg.enable_pvf_logging = enable_pvf_logging)
+						.await;
+				rets.push(
+					host.validate_candidate(
+						&logging_pvf(message, &result),
+						pvd.clone(),
+						pov.clone(),
+						Default::default(),
+						H256::default(),
+					)
+					.await,
+				);
+			}
+			rets
+		});
+
+		// Restore stderr, so that the assertion failures are visible.
+		assert!(unsafe { libc::dup2(original_stderr, libc::STDERR_FILENO) } >= 0);
+		let logs = std::fs::read_to_string(stderr.path()).unwrap();
+		for ret in rets {
+			assert_eq!(ret.expect(&logs), result);
+		}
+		assert!(!logs.contains("pvf logging disabled"), "{logs}");
+		assert!(logs.contains("pvf logging enabled"), "{logs}");
+	}
+
 	// Everything succeeds.
 	#[test]
 	fn successful_prepare_and_validate() {

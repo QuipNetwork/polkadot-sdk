@@ -1095,6 +1095,65 @@ mod tests {
 		assert_eq!(store.sr25519_public_keys(TEST_KEY_TYPE).len(), 2);
 	}
 
+	/// The three Quip host functions, as the runtime calls them through `sp_io::crypto` (step B,
+	/// codex R8): generate, list and sign H2 and H4 keys against this keystore, and verify. A
+	/// runtime build calls the same functions through their `ext_crypto_crypto_*_version_1`
+	/// imports; natively `sp_io` calls the host side directly.
+	#[test]
+	fn quip_host_functions_round_trip_through_sp_io() {
+		let store: sp_keystore::KeystorePtr = std::sync::Arc::new(LocalKeystore::in_memory());
+		let mut ext = sp_io::TestExternalities::default();
+		ext.register_extension(sp_keystore::KeystoreExt::new(store));
+		ext.execute_with(|| {
+			use sp_io::crypto::{crypto_generate, crypto_public_keys, crypto_sign_with};
+			assert!(crypto_public_keys(TEST_KEY_TYPE, H244_CRYPTO_ID.0).is_empty());
+
+			let h2 = crypto_generate(TEST_KEY_TYPE, H244_CRYPTO_ID.0, Some(b"//Alice".to_vec()));
+			assert_eq!(h2.len(), 929);
+			assert_eq!(crypto_public_keys(TEST_KEY_TYPE, H244_CRYPTO_ID.0), vec![h2.clone()]);
+			let signature = crypto_sign_with(TEST_KEY_TYPE, H244_CRYPTO_ID.0, &h2, b"grandpa")
+				.expect("the H2 key is in the keystore");
+			let signature = HybridGrandpaSignature::decode(&mut signature.as_slice()).unwrap();
+			let public = HybridGrandpaPublic::from_slice(&h2).unwrap();
+			assert!(HybridGrandpaPair::verify(&signature, b"grandpa", &public));
+
+			let h4 = crypto_generate(TEST_KEY_TYPE, H444_CRYPTO_ID.0, Some(b"//Bob".to_vec()));
+			// The listing goes by key type and public-key length; H2 and H4 public keys are both
+			// 929 bytes, so the H4 listing also returns the H2 key (keystore behaviour, unchanged
+			// by step B). The H4 key is in it.
+			assert!(crypto_public_keys(TEST_KEY_TYPE, H444_CRYPTO_ID.0).contains(&h4));
+			let signature = crypto_sign_with(TEST_KEY_TYPE, H444_CRYPTO_ID.0, &h4, b"babe")
+				.expect("the H4 key is in the keystore");
+			let signature = HybridSignature::decode(&mut signature.as_slice()).unwrap();
+			let public = HybridPublic::from_slice(&h4).unwrap();
+			assert!(HybridPair::verify(&signature, b"babe", &public));
+
+			// A key the keystore does not hold signs nothing.
+			assert_eq!(crypto_sign_with(TEST_KEY_TYPE, H444_CRYPTO_ID.0, &h2, b"babe"), None);
+		});
+	}
+
+	/// The host functions `sp_io` registers include the three Quip ones exactly once, under their
+	/// versioned names and Wasm signatures (step B, codex R8). The step A tree registers the same
+	/// names and signatures; the step B evidence has that probe.
+	#[test]
+	fn quip_host_functions_are_registered_once_with_their_signatures() {
+		use sp_wasm_interface::{HostFunctions, ValueType::*};
+		let functions = sp_io::SubstrateHostFunctions::host_functions();
+		let expect = [
+			("ext_crypto_crypto_public_keys_version_1", vec![I32, I32], Some(I64)),
+			("ext_crypto_crypto_generate_version_1", vec![I32, I32, I64], Some(I64)),
+			("ext_crypto_crypto_sign_with_version_1", vec![I32, I32, I64, I64], Some(I64)),
+		];
+		for (name, args, ret) in expect {
+			let found: Vec<_> = functions.iter().filter(|f| f.name() == name).collect();
+			assert_eq!(found.len(), 1, "{name} is registered exactly once");
+			let signature = found[0].signature();
+			println!("{name}: {:?} -> {:?}", signature.args, signature.return_value);
+			assert_eq!((signature.args.to_vec(), signature.return_value), (args, ret), "{name}");
+		}
+	}
+
 	#[test]
 	fn h2_h4_dispatch_generates_signs_and_verifies_vrf() {
 		let store = LocalKeystore::in_memory();

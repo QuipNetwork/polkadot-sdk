@@ -129,11 +129,14 @@ impl core::fmt::Display for DefaultError {
 }
 
 pub use crate::{
-	backend::{Backend, BackendTransaction, IterArgs, KeysIter, PairsIter, StorageIterator},
+	backend::{
+		Backend, BackendTransaction, EstimationTrie, EstimationTrieSnapshot, IterArgs, KeysIter,
+		PairsIter, StorageIterator,
+	},
 	error::{Error, ExecutionError},
 	ext::Ext,
 	overlayed_changes::{
-		ChildStorageCollection, IndexOperation, OffchainChangesCollection,
+		ChildStorageCollection, DeltaKeyOp, IndexOperation, OffchainChangesCollection,
 		OffchainOverlayedChanges, OverlayedChanges, StorageChanges, StorageCollection, StorageKey,
 		StorageValue,
 	},
@@ -168,12 +171,15 @@ mod execution {
 	use smallvec::SmallVec;
 	use sp_core::{
 		hexdisplay::HexDisplay,
-		storage::{ChildInfo, ChildType, PrefixedStorageKey},
+		storage::{ChildInfo, ChildType, PrefixedStorageKey, StateVersion},
 		traits::{CallContext, CodeExecutor, RuntimeCode},
 	};
 	use sp_externalities::Extensions;
 	use sp_trie::PrefixedMemoryDB;
-	use std::collections::{HashMap, HashSet};
+	use std::{
+		collections::{HashMap, HashSet},
+		time::Duration,
+	};
 
 	pub(crate) type CallResult<E> = Result<Vec<u8>, E>;
 
@@ -213,6 +219,9 @@ mod execution {
 		/// Used for logging.
 		parent_hash: Option<H::Out>,
 		context: CallContext,
+		state_version: StateVersion,
+		/// Wall-clock limit for the runtime call, see [`Self::with_timeout`].
+		timeout: Option<Duration>,
 	}
 
 	impl<'a, B, H, Exec> Drop for StateMachine<'a, B, H, Exec>
@@ -242,6 +251,7 @@ mod execution {
 			extensions: &'a mut Extensions,
 			runtime_code: &'a RuntimeCode,
 			context: CallContext,
+			state_version: StateVersion,
 		) -> Self {
 			Self {
 				backend,
@@ -254,6 +264,8 @@ mod execution {
 				stats: StateMachineStats::default(),
 				parent_hash: None,
 				context,
+				state_version,
+				timeout: None,
 			}
 		}
 
@@ -265,9 +277,18 @@ mod execution {
 			self
 		}
 
+		/// Interrupt the runtime call once `timeout` has elapsed, if `Some`.
+		///
+		/// See [`CodeExecutor::call_with_execution_timeout`].
+		pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+			self.timeout = timeout;
+			self
+		}
+
 		/// Execute a call using the given state backend, overlayed changes, and call executor.
 		///
-		/// On an error, no prospective changes are written to the overlay.
+		/// On an error, no prospective changes are written to the overlay. If a timeout was set
+		/// via [`Self::with_timeout`], the call is interrupted once it elapses.
 		///
 		/// Note: changes to code will be in place if this call is made again. For running partial
 		/// blocks (e.g. a transaction at a time), ensure a different method is used.
@@ -278,7 +299,8 @@ mod execution {
 				.enter_runtime()
 				.expect("StateMachine is never called from the runtime; qed");
 
-			let mut ext = Ext::new(self.overlay, self.backend, Some(self.extensions));
+			let mut ext =
+				Ext::new(self.overlay, self.backend, Some(self.extensions), self.state_version);
 
 			let ext_id = ext.id;
 
@@ -288,13 +310,31 @@ mod execution {
 				method = %self.method,
 				parent_hash = %self.parent_hash.map(|h| format!("{:?}", h)).unwrap_or_else(|| String::from("None")),
 				input = ?HexDisplay::from(&self.call_data),
+				timeout = ?self.timeout,
 				"Call",
 			);
 
-			let result = self
-				.exec
-				.call(&mut ext, self.runtime_code, self.method, self.call_data, self.context)
-				.0;
+			let result = match self.timeout {
+				Some(timeout) => self.exec.call_with_execution_timeout(
+					&mut ext,
+					self.runtime_code,
+					self.method,
+					self.call_data,
+					self.context,
+					timeout,
+				),
+				None => {
+					self.exec
+						.call(
+							&mut ext,
+							self.runtime_code,
+							self.method,
+							self.call_data,
+							self.context,
+						)
+						.0
+				},
+			};
 
 			self.overlay
 				.exit_runtime()
@@ -312,6 +352,8 @@ mod execution {
 	}
 
 	/// Prove execution using the given state backend, overlayed changes, and call executor.
+	///
+	/// `timeout` bounds the wall-clock execution time of the runtime call if `Some`.
 	pub fn prove_execution<B, H, Exec>(
 		backend: &mut B,
 		overlay: &mut OverlayedChanges<H>,
@@ -319,6 +361,8 @@ mod execution {
 		method: &str,
 		call_data: &[u8],
 		runtime_code: &RuntimeCode,
+		state_version: StateVersion,
+		timeout: Option<Duration>,
 	) -> Result<(Vec<u8>, StorageProof), Box<dyn Error>>
 	where
 		B: AsTrieBackend<H>,
@@ -335,6 +379,8 @@ mod execution {
 			call_data,
 			runtime_code,
 			&mut Default::default(),
+			state_version,
+			timeout,
 		)
 	}
 
@@ -342,6 +388,8 @@ mod execution {
 	/// Produces a state-backend-specific "transaction" which can be used to apply the changes
 	/// to the backing store, such as the disk.
 	/// Execution proof is the set of all 'touched' storage DBValues from the backend.
+	///
+	/// `timeout` bounds the wall-clock execution time of the runtime call if `Some`.
 	///
 	/// On an error, no prospective changes are written to the overlay.
 	///
@@ -355,6 +403,8 @@ mod execution {
 		call_data: &[u8],
 		runtime_code: &RuntimeCode,
 		extensions: &mut Extensions,
+		state_version: StateVersion,
+		timeout: Option<Duration>,
 	) -> Result<(Vec<u8>, StorageProof), Box<dyn Error>>
 	where
 		S: trie_backend_essence::TrieBackendStorage<H>,
@@ -374,7 +424,9 @@ mod execution {
 			extensions,
 			runtime_code,
 			CallContext::Offchain,
+			state_version,
 		)
+		.with_timeout(timeout)
 		.execute()?;
 
 		let proof = proving_backend
@@ -393,6 +445,7 @@ mod execution {
 		method: &str,
 		call_data: &[u8],
 		runtime_code: &RuntimeCode,
+		state_version: StateVersion,
 	) -> Result<Vec<u8>, Box<dyn Error>>
 	where
 		H: Hasher + 'static,
@@ -407,6 +460,7 @@ mod execution {
 			method,
 			call_data,
 			runtime_code,
+			state_version,
 		)
 	}
 
@@ -418,6 +472,7 @@ mod execution {
 		method: &str,
 		call_data: &[u8],
 		runtime_code: &RuntimeCode,
+		state_version: StateVersion,
 	) -> Result<Vec<u8>, Box<dyn Error>>
 	where
 		H: Hasher,
@@ -433,6 +488,7 @@ mod execution {
 			&mut Extensions::default(),
 			runtime_code,
 			CallContext::Offchain,
+			state_version,
 		)
 		.execute()
 	}
@@ -465,8 +521,13 @@ mod execution {
 		/// State root of the level, for
 		/// top trie it is as an empty byte array.
 		pub state_root: Vec<u8>,
-		/// Storage of parents, empty for top root or
-		/// when exporting (building proof).
+		/// The top-trie keys this child trie is stored under: the `:child_storage:` keys whose
+		/// value is `state_root`. Usually one key. More than one when several child tries have
+		/// the same root, so the same content. Empty for the top trie, which has no parent.
+		///
+		/// Only the range proof verifier fills this. It reads a root's content once, under the
+		/// first key it meets, so `key_values` belongs to the first key. The later keys are
+		/// copies the caller fills from the first one (see `child_trie_copies`).
 		pub parent_storage_keys: Vec<Vec<u8>>,
 		/// Pair of key and values from this state.
 		pub key_values: Vec<(Vec<u8>, Vec<u8>)>,
@@ -493,6 +554,18 @@ mod execution {
 		/// Return total number of key values in states.
 		pub fn len(&self) -> usize {
 			self.0.iter().fold(0, |nb, state| nb + state.key_values.len())
+		}
+
+		/// Child tries whose content was not read because an earlier key has the same root, as
+		/// `(key, source key)` pairs. See `parent_storage_keys`.
+		pub fn child_trie_copies(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+			self.0
+				.iter()
+				.filter_map(|level| level.parent_storage_keys.split_first())
+				.flat_map(|(source, copies)| {
+					copies.iter().map(move |copy| (copy.clone(), source.clone()))
+				})
+				.collect()
 		}
 
 		/// Update last keys accessed from this state.
@@ -997,14 +1070,15 @@ mod execution {
 			return Err(Box::new("Invalid start of range."));
 		}
 
-		let mut child_roots = HashSet::new();
+		// Roots we already entered, with the index of their level. A root's content is read only
+		// once: a later key holding the same root just gets noted on that level.
+		let mut child_roots = HashMap::new();
 		let (mut child_key, mut start_at) = if start_at.len() == 2 {
 			let storage_key = start_at.get(0).expect("Checked length.").clone();
 			let child_key = if let Some(state_root) = proving_backend
 				.storage(&storage_key)
 				.map_err(|e| Box::new(e) as Box<dyn Error>)?
 			{
-				child_roots.insert(state_root.clone());
 				Some((storage_key, state_root))
 			} else {
 				return Err(Box::new("Invalid range start child trie key."));
@@ -1020,8 +1094,9 @@ mod execution {
 				result.push(KeyValueStorageLevel {
 					state_root: state_root.clone(),
 					key_values: Default::default(),
-					parent_storage_keys: Default::default(),
+					parent_storage_keys: vec![storage_key.clone()],
 				});
+				child_roots.insert(state_root.clone(), result.len() - 1);
 
 				let storage_key = PrefixedStorageKey::new_ref(storage_key);
 				(
@@ -1037,11 +1112,7 @@ mod execution {
 				(None, 1)
 			};
 
-			let values = if child_info.is_some() {
-				&mut result.last_mut().expect("Added above").key_values
-			} else {
-				&mut result[0].key_values
-			};
+			let level = if child_info.is_some() { result.len() - 1 } else { 0 };
 			let start_at_ref = start_at.as_ref().map(AsRef::as_ref);
 			let mut switch_child_key = None;
 
@@ -1057,16 +1128,19 @@ mod execution {
 
 			while let Some(item) = iter.next() {
 				let (key, value) = item.map_err(|e| Box::new(e) as Box<dyn Error>)?;
-				values.push((key.to_vec(), value.to_vec()));
+				result[level].key_values.push((key.to_vec(), value.to_vec()));
 
 				if depth < MAX_NESTED_TRIE_DEPTH &&
 					sp_core::storage::well_known_keys::is_child_storage_key(key.as_slice())
 				{
-					// Do not add two chid trie with same root.
-					if !child_roots.contains(value.as_slice()) {
-						child_roots.insert(value.clone());
-						switch_child_key = Some((key, value));
-						break;
+					// Seen this root before: don't read the content again, just note the key on
+					// the level it was read under. The caller copies the content from there.
+					match child_roots.get(value.as_slice()) {
+						Some(level) => result[*level].parent_storage_keys.push(key),
+						None => {
+							switch_child_key = Some((key, value));
+							break;
+						},
 					}
 				}
 			}
@@ -1139,6 +1213,18 @@ mod tests {
 				_ => (Err(0), using_native),
 			}
 		}
+
+		fn call_with_execution_timeout(
+			&self,
+			ext: &mut dyn Externalities,
+			runtime_code: &RuntimeCode,
+			method: &str,
+			data: &[u8],
+			context: CallContext,
+			_timeout: std::time::Duration,
+		) -> CallResult<Self::Error> {
+			self.call(ext, runtime_code, method, data, context).0
+		}
 	}
 
 	impl sp_core::traits::ReadRuntimeVersion for DummyCodeExecutor {
@@ -1175,6 +1261,7 @@ mod tests {
 			&mut execution_extensions,
 			&wasm_code,
 			CallContext::Offchain,
+			state_version,
 		);
 
 		assert_eq!(state_machine.execute().unwrap(), vec![66]);
@@ -1204,6 +1291,7 @@ mod tests {
 			&mut execution_extensions,
 			&wasm_code,
 			CallContext::Offchain,
+			state_version,
 		);
 
 		assert_eq!(state_machine.execute().unwrap(), vec![66]);
@@ -1211,10 +1299,16 @@ mod tests {
 
 	#[test]
 	fn prove_execution_and_proof_check_works() {
-		prove_execution_and_proof_check_works_inner(StateVersion::V0);
-		prove_execution_and_proof_check_works_inner(StateVersion::V1);
+		for state_version in [StateVersion::V0, StateVersion::V1] {
+			for timeout in [None, Some(std::time::Duration::from_secs(1))] {
+				prove_execution_and_proof_check_works_inner(state_version, timeout);
+			}
+		}
 	}
-	fn prove_execution_and_proof_check_works_inner(state_version: StateVersion) {
+	fn prove_execution_and_proof_check_works_inner(
+		state_version: StateVersion,
+		timeout: Option<std::time::Duration>,
+	) {
 		let executor = DummyCodeExecutor {
 			native_available: true,
 			native_succeeds: true,
@@ -1231,6 +1325,8 @@ mod tests {
 			"test",
 			&[],
 			&RuntimeCode::empty(),
+			state_version,
+			timeout,
 		)
 		.unwrap();
 
@@ -1243,6 +1339,7 @@ mod tests {
 			"test",
 			&[],
 			&RuntimeCode::empty(),
+			state_version,
 		)
 		.unwrap();
 
@@ -1262,16 +1359,19 @@ mod tests {
 		let state = InMemoryBackend::<BlakeTwo256>::from((initial, StateVersion::default()));
 		let backend = state.as_trie_backend();
 
-		let mut overlay = OverlayedChanges::default();
-		overlay.set_storage(b"aba".to_vec(), Some(b"1312".to_vec()));
-		overlay.set_storage(b"bab".to_vec(), Some(b"228".to_vec()));
-		overlay.start_transaction();
-		overlay.set_storage(b"abd".to_vec(), Some(b"69".to_vec()));
-		overlay.set_storage(b"bbd".to_vec(), Some(b"42".to_vec()));
+		let new_overlay = || {
+			let mut overlay = OverlayedChanges::default();
+			overlay.set_storage(b"aba".to_vec(), Some(b"1312".to_vec()));
+			overlay.set_storage(b"bab".to_vec(), Some(b"228".to_vec()));
+			overlay.start_transaction();
+			overlay.set_storage(b"abd".to_vec(), Some(b"69".to_vec()));
+			overlay.set_storage(b"bbd".to_vec(), Some(b"42".to_vec()));
+			overlay
+		};
 
-		let overlay_limit = overlay.clone();
+		let mut overlay = new_overlay();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			let _ = ext.clear_prefix(b"ab", None, None);
 		}
 		overlay.commit_transaction().unwrap();
@@ -1292,9 +1392,9 @@ mod tests {
 			],
 		);
 
-		let mut overlay = overlay_limit;
+		let mut overlay = new_overlay();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_matches!(
 				ext.clear_prefix(b"ab", Some(1), None).deconstruct(),
 				(Some(_), 1, 3, 1)
@@ -1338,7 +1438,7 @@ mod tests {
 		overlay.set_child_storage(&child_info, b"4".to_vec(), Some(b"1312".to_vec()));
 
 		{
-			let mut ext = Ext::new(&mut overlay, &backend, None);
+			let mut ext = Ext::new(&mut overlay, &backend, None, StateVersion::default());
 			let r = ext.kill_child_storage(&child_info, Some(2), None);
 			assert_matches!(r.deconstruct(), (Some(_), 2, 6, 2));
 		}
@@ -1373,7 +1473,7 @@ mod tests {
 		];
 		let backend = InMemoryBackend::<BlakeTwo256>::from((initial, StateVersion::default()));
 		let mut overlay = OverlayedChanges::default();
-		let mut ext = Ext::new(&mut overlay, &backend, None);
+		let mut ext = Ext::new(&mut overlay, &backend, None, StateVersion::default());
 		let r = ext.kill_child_storage(&child_info, Some(0), None).deconstruct();
 		assert_matches!(r, (Some(_), 0, 0, 0));
 		let r = ext
@@ -1402,7 +1502,7 @@ mod tests {
 		];
 		let backend = InMemoryBackend::<BlakeTwo256>::from((initial, StateVersion::default()));
 		let mut overlay = OverlayedChanges::default();
-		let mut ext = Ext::new(&mut overlay, &backend, None);
+		let mut ext = Ext::new(&mut overlay, &backend, None, StateVersion::default());
 		assert_eq!(ext.kill_child_storage(&child_info, None, None).deconstruct(), (None, 4, 4, 4));
 	}
 
@@ -1413,7 +1513,7 @@ mod tests {
 		let state = new_in_mem::<BlakeTwo256>();
 		let backend = state.as_trie_backend();
 		let mut overlay = OverlayedChanges::default();
-		let mut ext = Ext::new(&mut overlay, backend, None);
+		let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 		ext.set_child_storage(child_info, b"abc".to_vec(), b"def".to_vec());
 		assert_eq!(ext.child_storage(child_info, b"abc"), Some(b"def".to_vec()));
@@ -1429,14 +1529,14 @@ mod tests {
 		let backend = state.as_trie_backend();
 		let mut overlay = OverlayedChanges::default();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			ext.storage_append(key.clone(), reference_data[0].encode());
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![reference_data[0].clone()].encode()));
 		}
 		overlay.start_transaction();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			for i in reference_data.iter().skip(1) {
 				ext.storage_append(key.clone(), i.encode());
@@ -1445,7 +1545,7 @@ mod tests {
 		}
 		overlay.rollback_transaction().unwrap();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![reference_data[0].clone()].encode()));
 		}
 	}
@@ -1469,7 +1569,7 @@ mod tests {
 		// Append first item
 		overlay.start_transaction();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			ext.clear_storage(key.as_slice());
 			ext.storage_append(key.clone(), Item::Item1.encode());
 		}
@@ -1477,7 +1577,7 @@ mod tests {
 		// Append second item
 		overlay.start_transaction();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![Item::Item1].encode()));
 
@@ -1489,7 +1589,7 @@ mod tests {
 		// Remove item
 		overlay.start_transaction();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			ext.place_storage(key.clone(), None);
 
@@ -1499,20 +1599,20 @@ mod tests {
 		// Remove gets commited and merged into previous transaction
 		overlay.commit_transaction().unwrap();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(ext.storage(key.as_slice()), None,);
 		}
 
 		// Remove gets rolled back, we should see the initial append again.
 		overlay.rollback_transaction().unwrap();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![Item::Item1].encode()));
 		}
 
 		overlay.commit_transaction().unwrap();
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![Item::Item1].encode()));
 		}
 	}
@@ -1533,7 +1633,7 @@ mod tests {
 
 		// For example, block initialization with event.
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			ext.clear_storage(key.as_slice());
 			ext.storage_append(key.clone(), Item::InitializationItem.encode());
 		}
@@ -1541,7 +1641,7 @@ mod tests {
 
 		// For example, first transaction resulted in panic during block building
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![Item::InitializationItem].encode()));
 
@@ -1556,7 +1656,7 @@ mod tests {
 
 		// Then we apply next transaction which is valid this time.
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 
 			assert_eq!(ext.storage(key.as_slice()), Some(vec![Item::InitializationItem].encode()));
 
@@ -1571,7 +1671,7 @@ mod tests {
 
 		// Then only initialization item and second (committed) item should persist.
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(
 				ext.storage(key.as_slice()),
 				Some(vec![Item::InitializationItem, Item::CommittedItem].encode()),
@@ -1985,10 +2085,10 @@ mod tests {
 
 		let mut transaction = {
 			let backend = test_trie(state_version, None, None);
-			let mut ext = Ext::new(&mut overlay, &backend, None);
+			let mut ext = Ext::new(&mut overlay, &backend, None, state_version);
 			ext.set_child_storage(&child_info_1, b"abc".to_vec(), b"def".to_vec());
 			ext.set_child_storage(&child_info_2, b"abc".to_vec(), b"def".to_vec());
-			ext.storage_root(state_version);
+			ext.storage_root();
 			overlay.drain_storage_changes(&backend, state_version).unwrap().transaction
 		};
 		let mut duplicate = false;
@@ -2021,7 +2121,7 @@ mod tests {
 		assert_eq!(overlay.storage(b"bbb"), None);
 
 		{
-			let mut ext = Ext::new(&mut overlay, backend, None);
+			let mut ext = Ext::new(&mut overlay, backend, None, StateVersion::default());
 			assert_eq!(ext.storage(b"bbb"), Some(vec![]));
 			assert_eq!(ext.storage(b"ccc"), Some(vec![]));
 			ext.clear_storage(b"ccc");

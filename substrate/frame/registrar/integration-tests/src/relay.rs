@@ -27,7 +27,10 @@
 use alloc::collections::btree_map::BTreeMap;
 use frame_support::{
 	construct_runtime, derive_impl, parameter_types,
-	traits::{ConstU128, Everything, Nothing, ProcessMessage, ProcessMessageError},
+	traits::{
+		ConstU128, ConstU32, ContainsCallVariant, Everything, Nothing, PalletInfoAccess,
+		ProcessMessage, ProcessMessageError,
+	},
 	weights::{Weight, WeightMeter},
 };
 use frame_system::EnsureRoot;
@@ -37,6 +40,7 @@ use polkadot_runtime_parachains::{
 	configuration,
 	inclusion::{AggregateMessageOrigin, UmpQueueId},
 	origin, paras, shared,
+	unpaid_transact::{self, AllowUnpaidTransact},
 };
 use sp_core::ConstUint;
 use sp_runtime::{
@@ -44,11 +48,11 @@ use sp_runtime::{
 };
 use xcm::latest::prelude::*;
 use xcm_builder::{
-	AccountId32Aliases, AllowUnpaidExecutionFrom, ChildParachainAsNative,
+	AccountId32Aliases, AllowExplicitUnpaidExecutionFrom, ChildParachainAsNative,
 	ChildSystemParachainAsSuperuser, DescribeAllTerminal, DescribeFamily, EnsureDecodableXcm,
 	EnsureXcmOrigin, FixedWeightBounds, FrameTransactionalProcessor, FungibleAdapter,
-	HashedDescription, IsConcrete, SignedAccountId32AsNative, SignedToAccountId32,
-	SovereignSignedViaLocation,
+	HashedDescription, IsChildSystemParachain, IsConcrete, SignedAccountId32AsNative,
+	SignedToAccountId32, SovereignSignedViaLocation,
 };
 use xcm_executor::XcmExecutor;
 
@@ -64,6 +68,13 @@ pub type BlockNumber = u32;
 /// Blocks in a session in this mock, matching `paras_registrar/mock.rs`.
 pub const BLOCKS_PER_SESSION: BlockNumber = 3;
 pub const MAX_PENDING: u32 = 4;
+
+/// How long the relay chain will accept the blob for an authorized code upgrade.
+pub const CODE_UPGRADE_VALID_PERIOD: u32 = 100;
+
+/// How many unpaid `relay`s a para gets per [`UNPAID_WINDOW`].
+pub const MAX_UNPAID_PER_WINDOW: u32 = 2;
+pub const UNPAID_WINDOW: BlockNumber = 10;
 
 type Block = frame_system::mocking::MockBlockU32<Runtime>;
 type UncheckedExtrinsic = frame_system::mocking::MockUncheckedExtrinsic<Runtime>;
@@ -92,6 +103,25 @@ where
 	fn create_bare(call: Self::RuntimeCall) -> Self::Extrinsic {
 		UncheckedExtrinsic::new_bare(call)
 	}
+}
+
+// `unpaid_transact::Config` requires these: its cleanup call goes out as an authorized transaction.
+impl<C> frame_system::offchain::CreateTransaction<C> for Runtime
+where
+	RuntimeCall: From<C>,
+{
+	type Extension = ();
+
+	fn create_transaction(call: Self::RuntimeCall, extension: Self::Extension) -> Self::Extrinsic {
+		UncheckedExtrinsic::new_transaction(call, extension)
+	}
+}
+
+impl<C> frame_system::offchain::CreateAuthorizedTransaction<C> for Runtime
+where
+	RuntimeCall: From<C>,
+{
+	fn create_extension() -> Self::Extension {}
 }
 
 #[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
@@ -133,7 +163,7 @@ impl frame_support::traits::EstimateNextSessionRotation<BlockNumber> for TestNex
 }
 
 parameter_types! {
-	pub const ParasUnsignedPriority: TransactionPriority = TransactionPriority::max_value();
+	pub const ParasUnsignedPriority: TransactionPriority = TransactionPriority::MAX;
 }
 
 impl paras::Config for Runtime {
@@ -142,7 +172,7 @@ impl paras::Config for Runtime {
 	type UnsignedPriority = ParasUnsignedPriority;
 	type QueueFootprinter = ();
 	type NextSessionRotation = TestNextSessionRotation;
-	type OnNewHead = ();
+	type OnNewHead = (ParasRegistrar, RegistrarRelay);
 	type AssignCoretime = ();
 	type Fungible = Balances;
 	type CooldownRemovalMultiplier = ConstUint<1>;
@@ -183,7 +213,7 @@ impl paras_registrar::Config for Runtime {
 }
 
 parameter_types! {
-	pub const RegistrarUnsignedPriority: TransactionPriority = TransactionPriority::max_value() / 2;
+	pub const RegistrarUnsignedPriority: TransactionPriority = TransactionPriority::MAX / 2;
 }
 
 impl pallet_registrar_relay::Config for Runtime {
@@ -195,8 +225,36 @@ impl pallet_registrar_relay::Config for Runtime {
 	type MaxHeadDataSize = frame_support::traits::ConstU32<MAX_HEAD_SIZE>;
 	type MaxCodeSize = frame_support::traits::ConstU32<MAX_CODE_SIZE>;
 	type MaxPendingRegistrations = frame_support::traits::ConstU32<MAX_PENDING>;
+	type CodeUpgradeValidPeriod = frame_support::traits::ConstU32<CODE_UPGRADE_VALID_PERIOD>;
 	type UnsignedPriority = RegistrarUnsignedPriority;
+	type RelayCallOrigin = polkadot_runtime_parachains::EnsureParachain<RuntimeOrigin>;
+	type MaxFailedReports = frame_support::traits::ConstU32<4>;
 	type WeightInfo = ();
+}
+
+parameter_types! {
+	/// The heaviest `relay`, with the two instructions that carry it.
+	pub UnpaidTransactMaxWeight: Weight =
+		<() as pallet_registrar_relay::WeightInfo>::relay(MAX_HEAD_SIZE)
+			.saturating_add(BaseXcmWeight::get().saturating_mul(2));
+}
+
+/// `relay`, call 3 of `pallet-registrar-relay`.
+pub struct RelayCall;
+impl ContainsCallVariant for RelayCall {
+	fn contains(pallet_index: u8, call_index: u8) -> bool {
+		usize::from(pallet_index) == <RegistrarRelay as PalletInfoAccess>::index() &&
+			call_index == 3
+	}
+}
+
+impl unpaid_transact::Config for Runtime {
+	type AllowedCalls = RelayCall;
+	type MaxWeight = UnpaidTransactMaxWeight;
+	type MaxPerWindow = ConstU32<MAX_UNPAID_PER_WINDOW>;
+	type Window = ConstU32<UNPAID_WINDOW>;
+	type CleanupPeriod = ConstU32<0>;
+	type WeightInfo = unpaid_transact::TestWeightInfo;
 }
 
 parameter_types! {
@@ -225,6 +283,12 @@ pub type OriginConverter = (
 	ChildSystemParachainAsSuperuser<ParaId, RuntimeOrigin>,
 );
 
+/// `AllowUnpaidTransact` turns system paras away, so the registrar parachain needs the second one.
+pub type Barrier = (
+	AllowUnpaidTransact<Runtime>,
+	AllowExplicitUnpaidExecutionFrom<IsChildSystemParachain<ParaId>>,
+);
+
 pub type XcmRouter = EnsureDecodableXcm<crate::RelayChainXcmRouter>;
 pub type Weigher = FixedWeightBounds<BaseXcmWeight, RuntimeCall, MaxInstructions>;
 
@@ -238,7 +302,7 @@ impl xcm_executor::Config for XcmConfig {
 	type IsReserve = ();
 	type IsTeleporter = ();
 	type UniversalLocation = UniversalLocation;
-	type Barrier = AllowUnpaidExecutionFrom<Everything>;
+	type Barrier = Barrier;
 	type Weigher = Weigher;
 	type Trader = ();
 	type ResponseHandler = ();
@@ -282,6 +346,7 @@ impl pallet_xcm::Config for Runtime {
 	type CurrencyMatcher = IsConcrete<TokenLocation>;
 	type TrustedLockers = ();
 	type SovereignAccountOf = LocationConverter;
+	type TrapAccountLocation = pallet_xcm::AccountId32TrapLocation;
 	type MaxLockers = frame_support::traits::ConstU32<8>;
 	type MaxRemoteLockConsumers = frame_support::traits::ConstU32<0>;
 	type RemoteLockConsumerIdentifier = ();
@@ -344,9 +409,10 @@ construct_runtime!(
 		Parachains: paras,
 		ParasOrigin: origin,
 		ParasRegistrar: paras_registrar,
-		Registrar: pallet_registrar_relay,
+		RegistrarRelay: pallet_registrar_relay,
 		XcmPallet: pallet_xcm,
 		MessageQueue: pallet_message_queue,
+		UnpaidTransact: unpaid_transact,
 	}
 );
 

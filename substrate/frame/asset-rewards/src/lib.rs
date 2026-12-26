@@ -80,8 +80,11 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
+extern crate alloc;
+
 pub use pallet::*;
 
+use alloc::boxed::Box;
 use codec::{Codec, Decode, Encode, MaxEncodedLen};
 use frame_support::{
 	ensure,
@@ -99,7 +102,6 @@ use sp_runtime::{
 	traits::{BadOrigin, BlockNumberProvider, EnsureAdd, MaybeDisplay, Zero},
 	DispatchError, DispatchResult,
 };
-use sp_std::boxed::Box;
 
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
@@ -193,7 +195,7 @@ pub mod pallet {
 	use sp_runtime::{
 		traits::{
 			AccountIdConversion, BadOrigin, EnsureAdd, EnsureAddAssign, EnsureDiv, EnsureMul,
-			EnsureSub, EnsureSubAssign,
+			EnsureSub, EnsureSubAssign, Saturating,
 		},
 		DispatchResult,
 	};
@@ -791,9 +793,10 @@ pub mod pallet {
 				return Ok(pool_info.reward_per_token_stored);
 			}
 
+			// Zero once the pool was last updated after expiry.
 			let rewardable_blocks_elapsed: u32 =
 				match Self::last_block_reward_applicable(pool_info.expiry_block)
-					.ensure_sub(pool_info.last_update_block)?
+					.saturating_sub(pool_info.last_update_block)
 					.try_into()
 				{
 					Ok(b) => b,

@@ -28,13 +28,11 @@ use crate::{
 		Def,
 	},
 };
-use cfg_expr::Predicate;
 use frame_support_procedural_tools::{
 	generate_access_from_frame_or_crate, generate_crate_access, generate_hidden_includes,
 };
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use std::collections::HashSet;
 use syn::{Ident, Result};
 
 /// The fixed name of the system pallet.
@@ -96,6 +94,17 @@ fn construct_runtime_implicit_to_explicit(
 		#[#frame_support::runtime #attr]
 		#input
 	);
+	// Makes the compiler name the missing `pub use pallet::*;` of a pallet crate instead of only
+	// failing to find `tt_default_parts_v2`.
+	let reexport_checks = definition.pallet_decls.iter().map(|pallet| {
+		let pallet_path = &pallet.path;
+		quote::quote!(
+			const _: () = {
+				#[allow(unused_imports)]
+				use #pallet_path::pallet_definition_exported_by_frame_macro_if_not_found_add_pub_use_pallet_glob as _;
+			};
+		)
+	});
 	for pallet in definition.pallet_decls.iter() {
 		let pallet_path = &pallet.path;
 		let pallet_name = &pallet.name;
@@ -118,7 +127,10 @@ fn construct_runtime_implicit_to_explicit(
 		);
 	}
 
-	Ok(expansion)
+	Ok(quote::quote!(
+		#( #reexport_checks )*
+		#expansion
+	))
 }
 
 fn construct_runtime_final_expansion(
@@ -148,22 +160,6 @@ fn construct_runtime_final_expansion(
 			"`System` pallet declaration is feature gated, please remove any `#[cfg]` attributes",
 		));
 	}
-
-	let features = pallets
-		.iter()
-		.filter_map(|decl| {
-			(!decl.cfg_pattern.is_empty()).then(|| {
-				decl.cfg_pattern.iter().flat_map(|attr| {
-					attr.predicates().filter_map(|pred| match pred {
-						Predicate::Feature(feat) => Some(feat),
-						Predicate::Test => Some("test"),
-						_ => None,
-					})
-				})
-			})
-		})
-		.flatten()
-		.collect::<HashSet<_>>();
 
 	let hidden_crate_name = "construct_runtime";
 	let scrate = generate_crate_access(hidden_crate_name, "frame-support");
@@ -231,7 +227,7 @@ fn construct_runtime_final_expansion(
 		}
 	}
 
-	let all_pallets = decl_all_pallets(&name, pallets.iter(), &features);
+	let all_pallets = decl_all_pallets(&name, &pallets);
 	let pallet_to_index = decl_pallet_runtime_setup(&name, &pallets, &scrate);
 
 	let metadata = expand::expand_runtime_metadata(

@@ -1,0 +1,127 @@
+title: 'pallet-revive: provider reference on contract accounts, ED paid by the origin'
+doc:
+- audience: Runtime Dev
+  description: |-
+    The pallet keeps the account of every contract, and of every pre-compile with a contract
+    info, alive with a provider and a consumer reference of its own. It no longer mints the
+    native existential deposit (ED) into these accounts. A contract account gets its native ED
+    with the first value transfer to it, paid by the origin. Migration v6 adds the references
+    the accounts of existing contracts lack.
+
+    Contract accounts
+
+    - A new contract account holds no native balance until value is sent to it. With
+      `PGasDeposit`, the PGAS minimum balance is still minted into it and frozen.
+    - The base deposit of a contract includes an account deposit equal to the native ED. It is
+      paid in the currency `Deposit` charges and refunded when the contract is deleted.
+    - The storage deposit limit of a call has to cover one account deposit for every contract
+      the call creates.
+    - `Origin::Root` pays no storage deposit, so it pays no account deposit either.
+    - A contract built by the genesis config takes the provider and the consumer reference of
+      the pallet as well. Its balance is set as for every genesis account: the account holds
+      the native ED on top of the configured balance, and the contract sees the configured
+      balance.
+
+    ED on value transfers
+
+    - Value sent to an account that cannot have a free balance yet first gets the ED, paid by
+      the origin and charged as a storage deposit. That is an account that does not exist, or
+      any account with a provider reference and a free balance below the ED, such as a contract
+      account without native balance. An account that exists on sufficient references alone
+      gets no ED from the origin.
+    - A value call into a contract, a delegated account or a pre-compile pays the ED together
+      with the value, in the frame of the callee. The ED is charged to the calling frame, before
+      the callee's limits are derived, so a call with only the stipend can pay it. If the value
+      transfer fails or the callee reverts, nothing is paid and the charge is removed: the
+      callee's account is left as it was.
+    - An instantiation with value charges the ED to the new frame. It is rolled back when the
+      constructor reverts.
+    - When a contract created in the same transaction is deleted, its account holds nothing but
+      the ED the origin paid and no other pallet holds a consumer reference on it, the ED goes
+      back to the origin.
+    - When a terminating contract sends its balance to a beneficiary that needs the ED, the
+      origin pays that ED as well. For the balance sent at termination, the ED is charged to the
+      deposit limit the terminating contract has left. Balance that arrives after the
+      termination is sent at the end of the transaction, and its ED is charged to the storage
+      deposit limit of the transaction.
+    - With `Origin::Root` the pallet account pays the ED. In an Ethereum transaction the ED
+      comes out of the prepaid transaction fee.
+    - The first value transfer to an account without the ED costs additional weight in the first
+      frame, as it does for nested calls: `seal_call_transfer` minus
+      `seal_call_transfer_to_existing`. It is charged before the ED is paid. If the weight limit
+      does not cover it, the call fails and nothing is paid. Instantiations are not charged it:
+      their fixed weight contains it. The fixed weight of `call` and `eth_call` does not
+      contain it.
+    - A terminating contract that pays the ED of its beneficiary with the balance it sends at
+      termination is charged the same additional weight before the ED is paid. The fixed weight
+      of `seal_terminate` does not contain it. `seal_terminate_logic` contains it for the
+      balance sent at the end of the transaction.
+
+    Migration v6
+
+    - The pallet storage version is now 6. v6 runs at version 5 and puts 6 when it completes.
+    - For every `AccountInfoOf` row of a contract, pre-compiles with a contract info included,
+      v6 adds the provider reference of the pallet to the account. Rows of plain and delegated
+      EOAs are left alone.
+    - An account without any consumer reference also gets the consumer reference of the
+      pallet. These are the accounts of contracts built by the genesis config, and of
+      pre-compiles whose account existed before their contract info was stored. An account
+      with consumer references keeps their number.
+    - v6 moves no balance. The native ED stays on every existing contract account, and v6
+      changes neither the total nor the active issuance. The balance a contract sees does not
+      change.
+    - Each iteration of a step visits one row at its own benchmarked weight. v6 fails on a row
+      that does not decode, and the whole failing step is rolled back. Rows converted in earlier
+      steps keep their references, so a failed v6 is resumed from its stored cursor, never
+      restarted from the first row.
+    - As for every multi-block migration of the pallet, calls and instantiations are refused
+      until v6 has completed, so no contract is created before every account is converted.
+    - Under `try-runtime`, `post_upgrade` checks that the same contract accounts exist as
+      before, each with the same dust and with at least one provider and one consumer
+      reference. It does not compare balances, the issuance or exact reference counts: the
+      hooks of other pallets and message processing in the blocks v6 runs in can change them.
+
+    Runtime integration
+
+    List v6 after v5 in `pallet_migrations::Config::Migrations`. A runtime that does not list v6
+    has its contract calls refused. `native_to_pgas` fails unless the on-chain storage version is
+    the in-code one, so it follows v6:
+
+    ```rust
+    pallet_revive::migrations::v5::Migration<Runtime>,
+    pallet_revive::migrations::v6::Migration<Runtime>,
+    // Only with `Deposit = PGasDeposit<..>`:
+    pallet_revive::migrations::native_to_pgas::Migration<Runtime>,
+    ```
+
+    asset-hub-westend lists v6 after v5.
+
+    WeightInfo
+
+    `pallet_revive::WeightInfo` gains `v6_account_info_step`. A runtime with its own
+    implementation adds it.
+- audience: Runtime User
+  description: |-
+    A new contract account holds no native balance until value is sent to it. The pallet keeps
+    the account alive with a provider and a consumer reference and no longer mints the native
+    ED into it.
+
+    - The first value transfer to an account kept alive without the native ED, such as a
+      contract account, or to an account that does not exist, charges the origin one native ED
+      as a storage deposit, on top of the value. That transfer also costs additional weight. A
+      call whose weight limit does not cover it, such as a weight limit of zero, fails with
+      `OutOfGas` and pays nothing. The balance a terminating contract sends to a beneficiary
+      without the ED costs the same additional weight.
+    - The base deposit of every new contract includes an account deposit equal to the native
+      ED, refunded when the contract is deleted. Storage deposit limits have to cover it for
+      every contract a call creates.
+    - Existing contracts keep their ED. Migration v6 adds the provider reference to their
+      accounts, and the consumer reference where an account has none, over several blocks.
+      Until v6 has completed, the pallet refuses calls and instantiations.
+crates:
+- name: pallet-revive
+  bump: major
+- name: pallet-revive-fixtures
+  bump: minor
+- name: asset-hub-westend-runtime
+  bump: patch

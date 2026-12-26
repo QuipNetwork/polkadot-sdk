@@ -310,7 +310,7 @@ impl CliConfiguration for RunCmd {
 		Ok(self.rpc_params.rpc_max_subscriptions_per_connection)
 	}
 
-	fn rpc_buffer_capacity_per_connection(&self) -> Result<u32> {
+	fn rpc_buffer_capacity_per_connection(&self) -> Result<NonZeroU32> {
 		Ok(self.rpc_params.rpc_message_buffer_capacity_per_connection)
 	}
 

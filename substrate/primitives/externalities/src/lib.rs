@@ -194,8 +194,23 @@ pub trait Externalities: ExtensionStore {
 	///
 	/// This will also update all child storage keys in the top-level storage map.
 	///
-	/// The returned hash is defined by the `Block` and is SCALE encoded.
-	fn storage_root(&mut self, state_version: StateVersion) -> Vec<u8>;
+	/// The returned hash is defined by the `Block` and is SCALE encoded. The trie layout follows
+	/// the state version the externalities were configured with.
+	fn storage_root(&mut self) -> Vec<u8>;
+
+	/// Get the trie root of the current storage map using the given `state_version`.
+	///
+	/// Same as [`Self::storage_root`], but the trie layout follows `state_version` instead of
+	/// the configured state version. Used by the legacy host functions that pass the state
+	/// version explicitly.
+	fn storage_root_with_version(&mut self, state_version: StateVersion) -> Vec<u8>;
+
+	/// Records trie node accesses that would occur during storage root computation for the keys
+	/// changed since the previous call.
+	///
+	/// This may increase the proof size reported by the recorder. Used by PoV reclaim to account
+	/// for the storage root calculation overhead in block weight estimation.
+	fn record_proof_for_dirty_keys(&mut self);
 
 	/// Get the trie root of a child storage map.
 	///
@@ -203,17 +218,49 @@ pub trait Externalities: ExtensionStore {
 	///
 	/// If the storage root equals the default hash as defined by the trie, the key in the top-level
 	/// storage map will be removed.
-	fn child_storage_root(
+	///
+	/// The trie layout follows the state version the externalities were configured with.
+	fn child_storage_root(&mut self, child_info: &ChildInfo) -> Vec<u8>;
+
+	/// Get the trie root of a child storage map using the given `state_version`.
+	///
+	/// Same as [`Self::child_storage_root`], but the trie layout follows `state_version` instead
+	/// of the configured state version. Used by the legacy host functions that pass the state
+	/// version explicitly.
+	fn child_storage_root_with_version(
 		&mut self,
 		child_info: &ChildInfo,
 		state_version: StateVersion,
 	) -> Vec<u8>;
+
+	/// Get the trie root of a child storage map without writing to the top-level storage map.
+	///
+	/// Body of `default_child_storage::root` version 3. It fixes two things in versions 1 and 2,
+	/// [`Self::child_storage_root_with_version`]. After a mid-block storage root they return a
+	/// stale root. Before one they write the root into the top-level overlay. Versions 1 and 2
+	/// stay as they are.
+	///
+	/// The trie layout follows the state version the externalities were configured with.
+	///
+	/// The rollout of version 3 is described in the crate docs of
+	/// `cumulus-primitives-proof-size-hostfunction`.
+	fn child_storage_root_v3(&mut self, child_info: &ChildInfo) -> Vec<u8>;
 
 	/// Append storage item.
 	///
 	/// This assumes specific format of the storage item. Also there is no way to undo this
 	/// operation.
 	fn storage_append(&mut self, key: Vec<u8>, value: Vec<u8>);
+
+	/// Append storage item and drop the storage root cached by an earlier [`Self::storage_root`].
+	///
+	/// Body of `storage::append` version 2. It fixes an append after a mid-block storage root.
+	/// Version 1, [`Self::storage_append`], keeps the cached root. The block then commits a root
+	/// and a storage transaction that miss the append.
+	///
+	/// Version 1 must stay as it is. The rollout of version 2 is described in the crate docs of
+	/// `cumulus-primitives-proof-size-hostfunction`.
+	fn storage_append_v2(&mut self, key: Vec<u8>, value: Vec<u8>);
 
 	/// Start a new nested transaction.
 	///

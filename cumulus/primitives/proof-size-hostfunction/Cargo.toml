@@ -1,6 +1,6 @@
 [package]
 name = "cumulus-primitives-proof-size-hostfunction"
-version = "0.21.0"
+version = "0.23.0"
 authors.workspace = true
 edition.workspace = true
 description = "Hostfunction exposing storage proof size to the runtime."
@@ -12,15 +12,20 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+sp-core = { workspace = true, default-features = false }
 sp-externalities = { workspace = true }
 sp-runtime-interface = { workspace = true }
 sp-trie = { workspace = true }
 
 [dev-dependencies]
-sp-core = { workspace = true, default-features = true }
 sp-io = { workspace = true, default-features = true }
 sp-state-machine = { workspace = true, default-features = true }
 
 [features]
 default = ["std"]
-std = ["sp-externalities/std", "sp-runtime-interface/std", "sp-trie/std"]
+std = [
+	"sp-core/std",
+	"sp-externalities/std",
+	"sp-runtime-interface/std",
+	"sp-trie/std",
+]

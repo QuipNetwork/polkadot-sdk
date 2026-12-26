@@ -1,6 +1,6 @@
 [package]
 name = "sc-client-db"
-version = "0.55.0"
+version = "0.58.0"
 authors.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
@@ -52,6 +52,7 @@ kitchensink-runtime = { workspace = true }
 kvdb-rocksdb = { workspace = true }
 rand = { workspace = true, default-features = true }
 rstest = { workspace = true }
+smallvec = { workspace = true, default-features = true }
 sp-database = { workspace = true, default-features = true, features = ["rocksdb"] }
 sp-tracing = { workspace = true, default-features = true }
 substrate-test-runtime-client = { workspace = true }

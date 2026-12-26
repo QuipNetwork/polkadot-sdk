@@ -58,7 +58,8 @@ pub const RPC_DEFAULT_MAX_RESPONSE_SIZE_MB: u32 = 15;
 pub const RPC_DEFAULT_MAX_CONNECTIONS: u32 = 100;
 /// The default number of messages the RPC server
 /// is allowed to keep in memory per connection.
-pub const RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN: u32 = 64;
+pub const RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN: NonZeroU32 =
+	NonZeroU32::new(64).expect("64 is non-zero; qed");
 
 /// Default configuration values used by Substrate
 ///
@@ -194,7 +195,7 @@ pub trait CliConfiguration<DCV: DefaultConfigurationValues = ()>: Sized {
 
 		// Validated and completed here, before any consumer clones it.
 		network_config
-			.validate_and_complete_webrtc_addresses()
+			.validate_and_complete_addresses()
 			.map_err(sc_service::Error::from)?;
 
 		Ok(network_config)
@@ -357,7 +358,7 @@ pub trait CliConfiguration<DCV: DefaultConfigurationValues = ()>: Sized {
 	}
 
 	/// The number of messages the RPC server is allowed to keep in memory per connection.
-	fn rpc_buffer_capacity_per_connection(&self) -> Result<u32> {
+	fn rpc_buffer_capacity_per_connection(&self) -> Result<NonZeroU32> {
 		Ok(RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN)
 	}
 

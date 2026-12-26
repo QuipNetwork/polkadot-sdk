@@ -1,6 +1,6 @@
 [package]
 name = "pallet-assets"
-version = "54.0.1"
+version = "56.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"

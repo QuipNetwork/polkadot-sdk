@@ -1,0 +1,21 @@
+title: 'message-queue: Not only run integrity tests when `test` feature is enabled'
+
+doc:
+  - audience: Runtime Dev
+    description: |-
+      The `integrity_test` of `pallet-message-queue` was only enabled when the pallet itself was
+      compiled for tests. Now it also runs in the integrity tests of runtimes using the pallet.
+
+crates:
+  - name: pallet-message-queue
+    bump: minor
+  - name: cumulus-pallet-parachain-system
+    bump: none
+  - name: snowbridge-pallet-outbound-queue
+    bump: none
+  - name: snowbridge-pallet-outbound-queue-v2
+    bump: none
+  - name: snowbridge-pallet-system
+    bump: none
+  - name: xcm-simulator-example
+    bump: none

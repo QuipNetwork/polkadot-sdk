@@ -1039,7 +1039,7 @@ fn get_backed_candidate_preserves_order() {
 			persisted_validation_data_hash: pvd_a.hash(),
 		}
 		.build();
-		let candidate_b = TestCandidateBuilder {
+		let mut candidate_b = TestCandidateBuilder {
 			para_id: test_state.chain_ids[0],
 			relay_parent: test_state.relay_parent,
 			pov_hash: pov_b.hash(),
@@ -1049,7 +1049,9 @@ fn get_backed_candidate_preserves_order() {
 			persisted_validation_data_hash: pvd_b.hash(),
 		}
 		.build();
-		let candidate_c = TestCandidateBuilder {
+		// Backed by the group assigned to the second core.
+		candidate_b.descriptor.set_core_index(CoreIndex(1));
+		let mut candidate_c = TestCandidateBuilder {
 			para_id: test_state.chain_ids[1],
 			relay_parent: test_state.relay_parent,
 			pov_hash: pov_c.hash(),
@@ -1059,6 +1061,8 @@ fn get_backed_candidate_preserves_order() {
 			persisted_validation_data_hash: pvd_c.hash(),
 		}
 		.build();
+		// Backed by the group assigned to the third core.
+		candidate_c.descriptor.set_core_index(CoreIndex(2));
 		let candidate_a_hash = candidate_a.hash();
 		let candidate_b_hash = candidate_b.hash();
 		let candidate_c_hash = candidate_c.hash();
@@ -1424,7 +1428,23 @@ fn extract_core_index_from_statement_works() {
 
 	candidate.descriptor.set_para_id(test_state.chain_ids[1]);
 
+	// The descriptor still commits to core 0, which is not the core assigned to the backing group
+	// of validator 1.
+	assert_eq!(candidate.descriptor.core_index(), Some(CoreIndex(0)));
 	let signed_statement_3 = SignedFullStatementWithPVD::sign(
+		&test_state.keystore,
+		StatementWithPVD::Seconded(candidate.clone(), pvd_a.clone()),
+		&test_state.signing_context,
+		ValidatorIndex(1),
+		&public1.into(),
+	)
+	.ok()
+	.flatten()
+	.expect("should be signed");
+
+	candidate.descriptor.set_core_index(CoreIndex(1));
+
+	let signed_statement_4 = SignedFullStatementWithPVD::sign(
 		&test_state.keystore,
 		StatementWithPVD::Seconded(candidate, pvd_a.clone()),
 		&test_state.signing_context,
@@ -1444,7 +1464,7 @@ fn extract_core_index_from_statement_works() {
 		.map(|(i, g)| (CoreIndex(i as u32), g.clone()))
 		.collect();
 
-	let sp_state = PerSchedulingParentState {
+	let mut sp_state = PerSchedulingParentState {
 		parent: test_state.relay_parent,
 		node_features: test_state.node_features.clone(),
 		assigned_core: None,
@@ -1476,9 +1496,19 @@ fn extract_core_index_from_statement_works() {
 	// Must be none, para_id in descriptor is different than para assigned to core
 	assert_eq!(core_index_2, None);
 
-	let core_index_3 = core_index_from_statement(&sp_state, &signed_statement_3).unwrap();
+	let core_index_3 = core_index_from_statement(&sp_state, &signed_statement_3);
 
-	assert_eq!(core_index_3, CoreIndex(1));
+	// Must be none, the para is assigned to the core of the backing group, but the core index in
+	// the descriptor is a different one.
+	assert_eq!(core_index_3, None);
+
+	let core_index_4 = core_index_from_statement(&sp_state, &signed_statement_4).unwrap();
+
+	assert_eq!(core_index_4, CoreIndex(1));
+
+	sp_state.n_cores = 1;
+	sp_state.group_rotation_info.group_rotation_frequency = 0;
+	assert_eq!(core_index_from_statement(&sp_state, &signed_statement_4), None);
 }
 
 #[test]
@@ -3984,7 +4014,10 @@ fn seconding_sanity_check_occupy_same_depth() {
 		candidate_b.relay_parent = leaf_hash;
 
 		let candidate_a = (candidate_a.build(), expected_head_data_a, para_id_a);
-		let candidate_b = (candidate_b.build(), expected_head_data_b, para_id_b);
+		let mut candidate_b = candidate_b.build();
+		// After the rotation the group of the test validator is assigned to the second core.
+		candidate_b.descriptor.set_core_index(CoreIndex(1));
+		let candidate_b = (candidate_b, expected_head_data_b, para_id_b);
 
 		for candidate in &[candidate_a, candidate_b] {
 			let (candidate, expected_head_data, para_id) = candidate;

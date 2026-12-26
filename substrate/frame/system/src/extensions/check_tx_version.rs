@@ -52,8 +52,9 @@ impl<T: Config + Send + Sync> CheckTxVersion<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<<T as Config>::RuntimeCall>
-	for CheckTxVersion<T>
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckTxVersion<T>
+where
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = T::RuntimeOrigin>,
 {
 	const IDENTIFIER: &'static str = "CheckTxVersion";
 	type Implicit = u32;
@@ -62,8 +63,8 @@ impl<T: Config + Send + Sync> TransactionExtension<<T as Config>::RuntimeCall>
 	}
 	type Val = ();
 	type Pre = ();
-	fn weight(&self, _: &<T as Config>::RuntimeCall) -> sp_weights::Weight {
+	fn weight(&self, _: &Call) -> sp_weights::Weight {
 		<T::ExtensionsWeightInfo as super::WeightInfo>::check_tx_version()
 	}
-	impl_tx_ext_default!(<T as Config>::RuntimeCall; validate prepare);
+	impl_tx_ext_default!(Call; validate prepare);
 }

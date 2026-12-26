@@ -39,5 +39,6 @@ mod pay;
 mod querying;
 mod routing;
 mod transacting;
+mod using_components;
 mod version_subscriptions;
 mod weight;

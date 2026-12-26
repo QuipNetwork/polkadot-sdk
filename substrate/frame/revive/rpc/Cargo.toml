@@ -1,6 +1,6 @@
 [package]
 name = "pallet-revive-eth-rpc"
-version = "0.24.0"
+version = "0.27.0"
 authors.workspace = true
 edition = "2024"
 license = "Apache-2.0"
@@ -28,6 +28,7 @@ clap = { workspace = true, features = ["derive", "env"] }
 codec = { workspace = true, features = ["derive"] }
 derive_more = { workspace = true }
 futures = { workspace = true, features = ["thread-pool"] }
+governor = { workspace = true }
 hex = { workspace = true }
 humantime-serde = { workspace = true }
 jsonrpsee = { workspace = true, features = ["full"] }
@@ -46,6 +47,7 @@ serde = { workspace = true, default-features = true, features = [
 	"derive",
 ] }
 serde_json = { workspace = true }
+serde_with = { workspace = true, default-features = true }
 sp-arithmetic = { workspace = true, default-features = true }
 sp-core = { workspace = true, default-features = true }
 sp-crypto-hashing = { workspace = true }
@@ -73,6 +75,7 @@ alloy-provider = { workspace = true, default-features = true, features = [
 alloy-signer-local = { workspace = true, default-features = true }
 env_logger = { workspace = true }
 frame-system = { workspace = true, default-features = true }
+k256 = { features = ["alloc", "ecdsa"], workspace = true }
 pallet-revive-fixtures = { workspace = true, default-features = true }
 pretty_assertions = { workspace = true }
 revive-dev-node = { workspace = true }

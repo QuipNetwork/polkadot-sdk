@@ -47,7 +47,10 @@ fn basic_end_to_end_works() {
 		];
 
 		// Set calls for the lottery
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.into_iter().map(Into::into).collect()
+		));
 
 		// Start lottery, it repeats
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), price, length, delay, true));
@@ -58,7 +61,7 @@ fn basic_end_to_end_works() {
 			dest: 2,
 			value: 20,
 		}));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 		// 20 from the transfer, 10 from buying a ticket
 		assert_eq!(Balances::free_balance(&1), 100 - 20 - 10);
 		assert_eq!(Participants::<Test>::get(&1).1.len(), 1);
@@ -67,14 +70,14 @@ fn basic_end_to_end_works() {
 		assert_eq!(Tickets::<Test>::get(0), Some(1));
 
 		// More ticket purchases
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), call.clone()));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(3), call.clone()));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(4), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), Box::new((*call.clone()).into())));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(3), Box::new((*call.clone()).into())));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(4), Box::new((*call.clone()).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 4);
 
 		// Go to end
 		System::run_to_block::<AllPalletsWithSystem>(20);
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(5), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(5), Box::new((*call.clone()).into())));
 		// Ticket isn't bought
 		assert_eq!(TicketsCount::<Test>::get(), 4);
 
@@ -133,7 +136,10 @@ fn set_calls_works() {
 			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }),
 		];
 
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.into_iter().map(Into::into).collect()
+		));
 		assert!(CallIndices::<Test>::exists());
 
 		let too_many_calls = vec![
@@ -143,7 +149,10 @@ fn set_calls_works() {
 		];
 
 		assert_noop!(
-			Lottery::set_calls(RuntimeOrigin::root(), too_many_calls),
+			Lottery::set_calls(
+				RuntimeOrigin::root(),
+				too_many_calls.into_iter().map(Into::into).collect()
+			),
 			Error::<Test>::TooManyCalls,
 		);
 
@@ -157,8 +166,9 @@ fn set_calls_works() {
 fn call_to_indices_works() {
 	new_test_ext().execute_with(|| {
 		let calls = vec![
-			RuntimeCall::Balances(BalancesCall::force_transfer { source: 0, dest: 0, value: 0 }),
-			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }),
+			RuntimeCall::Balances(BalancesCall::force_transfer { source: 0, dest: 0, value: 0 })
+				.into(),
+			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }).into(),
 		];
 		let indices = Lottery::calls_to_indices(&calls).unwrap().into_inner();
 		// Only comparing the length since it is otherwise dependant on the API
@@ -166,9 +176,10 @@ fn call_to_indices_works() {
 		assert_eq!(indices.len(), calls.len());
 
 		let too_many_calls = vec![
-			RuntimeCall::Balances(BalancesCall::force_transfer { source: 0, dest: 0, value: 0 }),
-			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }),
-			RuntimeCall::System(SystemCall::remark { remark: vec![] }),
+			RuntimeCall::Balances(BalancesCall::force_transfer { source: 0, dest: 0, value: 0 })
+				.into(),
+			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }).into(),
+			RuntimeCall::System(SystemCall::remark { remark: vec![] }).into(),
 		];
 		assert_noop!(Lottery::calls_to_indices(&too_many_calls), Error::<Test>::TooManyCalls);
 	});
@@ -209,7 +220,7 @@ fn buy_ticket_works_as_simple_passthrough() {
 			value: 20,
 		}));
 		// This is just a basic transfer then
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 		assert_eq!(Balances::free_balance(&1), 100 - 20);
 		assert_eq!(TicketsCount::<Test>::get(), 0);
 
@@ -218,11 +229,14 @@ fn buy_ticket_works_as_simple_passthrough() {
 			RuntimeCall::Balances(BalancesCall::force_transfer { source: 0, dest: 0, value: 0 }),
 			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }),
 		];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.into_iter().map(Into::into).collect()
+		));
 
 		// Ticket price of 60 would kill the user's account
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 60, 10, 5, false));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 		assert_eq!(Balances::free_balance(&1), 100 - 20 - 20);
 		assert_eq!(TicketsCount::<Test>::get(), 0);
 
@@ -232,7 +246,7 @@ fn buy_ticket_works_as_simple_passthrough() {
 			value: 1000,
 		}));
 		assert_noop!(
-			Lottery::buy_ticket(RuntimeOrigin::signed(1), fail_call),
+			Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*fail_call).into())),
 			ArithmeticError::Underflow,
 		);
 
@@ -241,19 +255,25 @@ fn buy_ticket_works_as_simple_passthrough() {
 			dest: 0,
 			value: 0,
 		}));
-		assert_noop!(Lottery::buy_ticket(RuntimeOrigin::signed(1), bad_origin_call), BadOrigin,);
+		assert_noop!(
+			Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*bad_origin_call).into())),
+			BadOrigin,
+		);
 
 		// User can call other txs, but doesn't get a ticket
 		let remark_call =
 			Box::new(RuntimeCall::System(SystemCall::remark { remark: b"hello, world!".to_vec() }));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), remark_call));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), Box::new((*remark_call).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 0);
 
 		let successful_call = Box::new(RuntimeCall::Balances(BalancesCall::transfer_allow_death {
 			dest: 2,
 			value: 1,
 		}));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), successful_call));
+		assert_ok!(Lottery::buy_ticket(
+			RuntimeOrigin::signed(2),
+			Box::new((*successful_call).into())
+		));
 		assert_eq!(TicketsCount::<Test>::get(), 1);
 	});
 }
@@ -266,14 +286,17 @@ fn buy_ticket_works() {
 			RuntimeCall::System(SystemCall::remark { remark: vec![] }),
 			RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 }),
 		];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.into_iter().map(Into::into).collect()
+		));
 
 		// Can't buy ticket before start
 		let call = Box::new(RuntimeCall::Balances(BalancesCall::transfer_allow_death {
 			dest: 2,
 			value: 1,
 		}));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 0);
 
 		// Start lottery
@@ -281,7 +304,7 @@ fn buy_ticket_works() {
 
 		// Go to start, buy ticket for transfer
 		System::run_to_block::<AllPalletsWithSystem>(5);
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 1);
 
 		// Can't buy another of the same ticket (even if call is slightly changed)
@@ -289,23 +312,23 @@ fn buy_ticket_works() {
 			dest: 3,
 			value: 30,
 		}));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 1);
 
 		// Buy ticket for remark
 		let call =
 			Box::new(RuntimeCall::System(SystemCall::remark { remark: b"hello, world!".to_vec() }));
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 2);
 
 		// Go to end, can't buy tickets anymore
 		System::run_to_block::<AllPalletsWithSystem>(20);
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), Box::new((*call.clone()).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 2);
 
 		// Go to payout, can't buy tickets when there is no lottery open
 		System::run_to_block::<AllPalletsWithSystem>(25);
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(2), Box::new((*call.clone()).into())));
 		assert_eq!(TicketsCount::<Test>::get(), 0);
 		assert_eq!(LotteryIndex::<Test>::get(), 1);
 	});
@@ -318,7 +341,10 @@ fn do_buy_ticket_already_participating() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 1, 10, 10, false));
 
 		// Buying once works.
@@ -334,15 +360,22 @@ fn buy_ticket_already_participating() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 1, 10, 10, false));
 
 		// Buying once works.
 		let call = Box::new(calls[0].clone());
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call.clone()));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call.clone()).into())));
 
 		// Buying the same ticket again returns Ok, but changes nothing.
-		assert_storage_noop!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call).unwrap());
+		assert_storage_noop!(Lottery::buy_ticket(
+			RuntimeOrigin::signed(1),
+			Box::new((*call).into())
+		)
+		.unwrap());
 
 		// Exactly one ticket exists.
 		assert_eq!(TicketsCount::<Test>::get(), 1);
@@ -355,13 +388,20 @@ fn buy_ticket_insufficient_balance() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		// Price set to 100.
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 100, 10, 10, false));
 		let call = Box::new(calls[0].clone());
 
 		// Buying a ticket returns Ok, but changes nothing.
-		assert_storage_noop!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call).unwrap());
+		assert_storage_noop!(Lottery::buy_ticket(
+			RuntimeOrigin::signed(1),
+			Box::new((*call).into())
+		)
+		.unwrap());
 		assert!(TicketsCount::<Test>::get().is_zero());
 	});
 }
@@ -371,7 +411,10 @@ fn do_buy_ticket_insufficient_balance() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		// Price set to 101.
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 101, 10, 10, false));
 
@@ -386,7 +429,10 @@ fn do_buy_ticket_keep_alive() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		// Price set to 100.
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 100, 10, 10, false));
 
@@ -438,12 +484,15 @@ fn choose_account_one_participant() {
 	new_test_ext().execute_with(|| {
 		let calls =
 			vec![RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 0, value: 0 })];
-		assert_ok!(Lottery::set_calls(RuntimeOrigin::root(), calls.clone()));
+		assert_ok!(Lottery::set_calls(
+			RuntimeOrigin::root(),
+			calls.clone().into_iter().map(Into::into).collect()
+		));
 		assert_ok!(Lottery::start_lottery(RuntimeOrigin::root(), 10, 10, 10, false));
 		let call = Box::new(calls[0].clone());
 
 		// Buy one ticket with account 1.
-		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), call));
+		assert_ok!(Lottery::buy_ticket(RuntimeOrigin::signed(1), Box::new((*call).into())));
 		// Account 1 is always the winner.
 		assert_eq!(Lottery::choose_account().unwrap(), 1);
 	});

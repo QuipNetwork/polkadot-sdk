@@ -1,0 +1,9 @@
+title: 'pvf: fix deadlock between the host and the execute queue'
+doc:
+- audience: Node Dev
+  description: |-
+    The execute queue no longer blocks while it waits for the host to confirm an artifact removal.
+    Previously the host and the queue could wait on each other forever, stalling PVF execution.
+crates:
+- name: polkadot-node-core-pvf
+  bump: patch

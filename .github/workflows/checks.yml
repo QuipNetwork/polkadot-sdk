@@ -32,7 +32,7 @@ jobs:
       RUSTFLAGS: "-D warnings"
       SKIP_WASM_BUILD: 1
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: script
         id: required
         run: |
@@ -53,14 +53,15 @@ jobs:
     container:
       image: ${{ needs.preflight.outputs.IMAGE }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: script
         id: required
         run: |
           forklift cargo check --locked --all --features try-runtime --quiet
-          # this is taken from cumulus
-          # Check that parachain-template will compile with `try-runtime` feature flag.
-          forklift cargo check --locked -p parachain-template-node --features try-runtime
+          # Check that the template runtimes compile with `try-runtime` when built alone.
+          # A workspace build can hide a missing `try-runtime` forward.
+          forklift cargo check --locked -p parachain-template-runtime --features try-runtime
+          forklift cargo check --locked -p solochain-template-runtime --features try-runtime
           # add after https://github.com/paritytech/substrate/pull/14502 is merged
           # experimental code may rely on try-runtime and vice-versa
           forklift cargo check --locked --all --features try-runtime,experimental --quiet
@@ -80,7 +81,7 @@ jobs:
     container:
       image: ${{ needs.preflight.outputs.IMAGE }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: script
         id: required
         run: |
@@ -105,7 +106,7 @@ jobs:
     runs-on: ubuntu-latest
     name: All checks passed
     # If any new job gets added, be sure to add it to this array
-    needs: [cargo-clippy, check-try-runtime, check-core-crypto-features]
+    needs: [preflight, cargo-clippy, check-try-runtime, check-core-crypto-features]
     if: always() && !cancelled()
     steps:
       - run: |

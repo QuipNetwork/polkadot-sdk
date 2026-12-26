@@ -32,8 +32,8 @@ mod imports {
 
 	pub(crate) use westend_system_emulated_network::{
 		AssetHubWestendPara as AssetHubWestend, BridgeHubWestendPara as BridgeHubWestend,
-		CoretimeWestendPara as CoretimeWestend, PeopleWestendPara as PeopleWestend,
-		WestendRelay as Westend,
+		BulletinWestendPara as BulletinWestend, CoretimeWestendPara as CoretimeWestend,
+		PeopleWestendPara as PeopleWestend, WestendRelay as Westend,
 	};
 }
 

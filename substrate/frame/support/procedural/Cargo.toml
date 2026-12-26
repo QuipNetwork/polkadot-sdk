@@ -1,6 +1,6 @@
 [package]
 name = "frame-support-procedural"
-version = "41.0.1"
+version = "42.1.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -26,7 +26,6 @@ name = "proc_main"
 
 [dependencies]
 Inflector = { workspace = true }
-cfg-expr = { workspace = true }
 derive-syn-parse = { workspace = true }
 docify = { workspace = true }
 expander = { workspace = true }

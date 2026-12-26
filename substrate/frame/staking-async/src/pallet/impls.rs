@@ -52,7 +52,7 @@ use sp_runtime::{
 };
 use sp_staking::{
 	currency_to_vote::CurrencyToVote,
-	EraIndex, OnStakingUpdate, Page, SessionIndex, Stake, StakerRewardCalculator,
+	EraIndex, OnStakingUpdate, Page, ServiceKind, SessionIndex, Stake, StakerRewardCalculator,
 	StakingAccount::{self, Controller, Stash},
 	StakingInterface,
 };
@@ -261,10 +261,15 @@ impl<T: Config> Pallet<T> {
 		let (stash, old_total) = (ledger.stash.clone(), ledger.total);
 		let active_era = Rotator::<T>::active_era();
 
-		// Ensure last era slashes are applied. Else we block the withdrawals.
+		// Ensure slashes of the last and the active era are applied. Else we block the
+		// withdrawals.
 		if active_era > 1 {
 			Self::ensure_era_slashes_applied(active_era.saturating_sub(1))?;
 		}
+		ensure!(
+			!UnappliedSlashes::<T>::contains_prefix(active_era),
+			Error::<T>::UnappliedSlashesInActiveEra
+		);
 
 		let earliest_era_to_withdraw = Self::calculate_earliest_withdrawal_era(active_era);
 
@@ -835,7 +840,42 @@ impl<T: Config> Pallet<T> {
 
 	#[cfg(test)]
 	pub(crate) fn reward_by_ids(validators_points: impl IntoIterator<Item = (T::AccountId, u32)>) {
-		Eras::<T>::reward_active_era(validators_points)
+		Eras::<T>::reward_active_era(ServiceKind::RelayConsensus, validators_points)
+	}
+
+	/// Credit `points` earned for `service`, a service other than relay chain consensus, to the
+	/// active era.
+	///
+	/// Accounts not exposed in the active era are dropped, since their points would count in the
+	/// era's total without a claimable share. Without an active era nothing is credited and no
+	/// event is emitted. An account listed more than once is credited for every entry.
+	/// [`ServiceKind::RelayConsensus`] is refused: those points arrive with the relay
+	/// chain session report.
+	pub(crate) fn reward_service_points(
+		service: ServiceKind,
+		points: impl IntoIterator<Item = (T::AccountId, RewardPoint)>,
+	) {
+		if service == ServiceKind::RelayConsensus {
+			defensive!("relay consensus points come only from the relay chain session report");
+			return;
+		}
+		let Some(era) = ActiveEra::<T>::get().map(|active| active.index) else {
+			log!(warn, "no active era, dropping {:?} points", service);
+			return;
+		};
+		let (exposed, dropped): (Vec<_>, Vec<_>) = points
+			.into_iter()
+			.partition(|(who, _)| Eras::<T>::was_validator_exposed(era, who));
+		let credited = exposed.len() as u32;
+		if credited > 0 {
+			Eras::<T>::reward_active_era(service, exposed);
+		}
+		Self::deposit_event(Event::<T>::ServicePointsCredited {
+			service,
+			era,
+			credited,
+			dropped: dropped.len() as u32,
+		});
 	}
 
 	/// Helper to set a new `ForceEra` mode.
@@ -1093,6 +1133,7 @@ impl<T: Config> Pallet<T> {
 		let outcome = if Validators::<T>::contains_key(who) {
 			Validators::<T>::remove(who);
 			let _ = T::VoterList::on_remove(who);
+			LastValidatorEra::<T>::insert(who, Rotator::<T>::planned_era());
 			true
 		} else {
 			false
@@ -1398,6 +1439,16 @@ impl<T: Config> ElectionDataProvider for Pallet<T> {
 	}
 }
 
+impl<T: Config> sp_staking::RewardPoints<T::AccountId> for Pallet<T> {
+	fn reward(service: ServiceKind, points: Vec<(T::AccountId, RewardPoint)>) {
+		Self::reward_service_points(service, points);
+	}
+
+	fn weight(entries: u32) -> Weight {
+		T::WeightInfo::reward_service_points(entries)
+	}
+}
+
 impl<T: Config> rc_client::AHStakingInterface for Pallet<T> {
 	type AccountId = T::AccountId;
 	type MaxValidatorSet = T::MaxValidatorSet;
@@ -1423,7 +1474,7 @@ impl<T: Config> rc_client::AHStakingInterface for Pallet<T> {
 
 		let validator_count = validator_points.len() as u32;
 		// note: weight for `reward_active_era` is taken care of inside `end_session`
-		Eras::<T>::reward_active_era(validator_points.into_iter());
+		Eras::<T>::reward_active_era(ServiceKind::RelayConsensus, validator_points.into_iter());
 		session_rotation::Rotator::<T>::end_session(
 			end_index,
 			activation_timestamp,
@@ -1432,7 +1483,13 @@ impl<T: Config> rc_client::AHStakingInterface for Pallet<T> {
 	}
 
 	fn weigh_on_relay_session_report(report: &rc_client::SessionReport<Self::AccountId>) -> Weight {
+		let era_start = if report.activation_timestamp.is_some() && !report.leftover {
+			session_rotation::Rotator::<T>::notify_era_start_max_weight()
+		} else {
+			Weight::zero()
+		};
 		T::WeightInfo::rc_on_session_report(report.validator_points.len() as u32)
+			.saturating_add(era_start)
 	}
 
 	/// Accepts offences only if they are from era `active_era - (SlashDeferDuration - 1)` or newer.

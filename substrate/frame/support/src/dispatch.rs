@@ -33,6 +33,9 @@ use sp_runtime::{
 };
 use sp_weights::Weight;
 
+pub mod cached_call;
+pub use cached_call::{CachedCall, CachedCallValidator};
+
 /// The return type of a `Dispatchable` in frame. When returned explicitly from
 /// a dispatchable function it allows overriding the default `PostDispatchInfo`
 /// returned from a dispatch.
@@ -359,21 +362,6 @@ impl PostDispatchInfo {
 impl From<()> for PostDispatchInfo {
 	fn from(_: ()) -> Self {
 		Self { actual_weight: None, pays_fee: Default::default() }
-	}
-}
-
-impl sp_runtime::traits::Printable for PostDispatchInfo {
-	fn print(&self) {
-		"actual_weight=".print();
-		match self.actual_weight {
-			Some(weight) => weight.print(),
-			None => "max-weight".print(),
-		};
-		"pays_fee=".print();
-		match self.pays_fee {
-			Pays::Yes => "Yes".print(),
-			Pays::No => "No".print(),
-		}
 	}
 }
 

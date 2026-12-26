@@ -9,12 +9,11 @@ doc:
     error: the call returned success and the contract stayed alive.
 
     The storage deposit is now refunded to the origin when `System.terminate` is called, before
-    the balance is paid out to the beneficiary, instead of at the end of the call stack. If that
-    refund fails, the call to `System.terminate` now fails. Before, it returned success. In both
-    cases the contract stays alive. Only the part of the deposit that a freeze on the account
-    needs stays on hold. That part stays on the leftover account and the origin does not get it
-    back. If a contract is later deployed to the same address, whoever terminates that contract
-    receives it. The payout sends the transferable balance as before.
+    the balance is paid out to the beneficiary, instead of at the end of the call stack. Only the
+    part of the deposit that a freeze on the account needs stays on hold. That part stays on the
+    leftover account and the origin does not get it back. If a contract is later deployed to the
+    same address, whoever terminates that contract receives it. The payout sends the transferable
+    balance as before.
 
     If the account cannot be reaped because something still pins funds on it, the contract is
     deleted and the account stays behind as a plain account holding those funds. A contract
@@ -63,21 +62,17 @@ doc:
 
     `seal_terminate_logic` still measures one storage deposit refund and the teardown. The
     refund now runs when `System.terminate` is called instead of at the end of the call stack,
-    and each teardown step runs in its own storage layer. The `pallet_revive` weights are not
-    regenerated for this release and no benchmark was run on it. The existing
-    `seal_terminate_logic` weight is 222.45M ps ref_time, 6713 bytes proof size and 7 storage
-    reads. The measurement after this change on master is 235.88M ps, 6348 bytes and 6 reads.
-    The ref_time here is about 6% below that measurement, while the proof size and reads are
-    above it.
+    and each teardown step runs in its own storage layer. Runtimes should regenerate their
+    `pallet_revive` weights.
 
     `Deposit::refund_all` now releases the native storage deposit only as far as the freezes on
     the account allow and returns the amount actually released, instead of failing. The PGAS
     backend delegates its native part to the same code, so this applies to both backends.
     `Deposit` is sealed, so no downstream implementation is affected.
 
-    `pallet-revive-fixtures` gains the `TerminateCombined` fixture, which adds the generated
-    `TerminateCombined` and `TerminateCombinedCaller` modules. The existing `Terminate` and
-    `TerminateCaller` fixtures are unchanged.
+    The `Terminate` and `TerminateCaller` fixtures gain functions, which adds variants to the
+    generated `Terminate::TerminateCalls` and `TerminateCaller::TerminateCallerCalls` enums in
+    `pallet-revive-fixtures`.
 
 crates:
 - name: pallet-revive
@@ -85,4 +80,6 @@ crates:
 - name: pallet-revive-uapi
   bump: patch
 - name: pallet-revive-fixtures
-  bump: minor
+  bump: major
+- name: asset-hub-westend-runtime
+  bump: patch

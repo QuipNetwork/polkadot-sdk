@@ -24,7 +24,7 @@ use bp_runtime::{
 	TransactionEraOf, UnderlyingChainProvider,
 };
 use codec::{Codec, Decode, Encode, MaxEncodedLen};
-use frame_support::Parameter;
+use frame_support::{dispatch::CachedCall, Parameter};
 use jsonrpsee::core::{DeserializeOwned, Serialize};
 use num_traits::Zero;
 use sc_transaction_pool_api::TransactionStatus;
@@ -279,7 +279,8 @@ where
 	<R as pallet_utility::Config>::RuntimeCall: From<pallet_utility::Call<R>>,
 {
 	fn build_batch_call(calls: Vec<C::Call>) -> C::Call {
-		pallet_utility::Call::batch_all { calls }.into()
+		pallet_utility::Call::batch_all { calls: calls.into_iter().map(CachedCall::new).collect() }
+			.into()
 	}
 }
 

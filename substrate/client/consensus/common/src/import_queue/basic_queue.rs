@@ -622,12 +622,11 @@ mod tests {
 						hash,
 						header: Some(header),
 						body: None,
-						indexed_body: None,
 						justifications: None,
 						origin: None,
 						allow_missing_state: false,
 						import_existing: false,
-						state: None,
+						state_synced: false,
 						skip_execution: false,
 					}],
 				))

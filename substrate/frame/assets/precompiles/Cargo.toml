@@ -1,6 +1,6 @@
 [package]
 name = "pallet-assets-precompiles"
-version = "0.12.0"
+version = "0.17.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -32,6 +32,7 @@ sp-runtime = { workspace = true }
 xcm = { workspace = true }
 
 [dev-dependencies]
+pallet-assets-holder = { workspace = true }
 pallet-balances = { workspace = true }
 pallet-revive-fixtures = { workspace = true }
 sp-keystore = { workspace = true }
@@ -45,6 +46,7 @@ std = [
 	"frame-support/std",
 	"frame-system/std",
 	"log/std",
+	"pallet-assets-holder/std",
 	"pallet-assets/std",
 	"pallet-balances/std",
 	"pallet-revive-fixtures/std",
@@ -61,6 +63,7 @@ runtime-benchmarks = [
 	"frame-benchmarking/runtime-benchmarks",
 	"frame-support/runtime-benchmarks",
 	"frame-system/runtime-benchmarks",
+	"pallet-assets-holder/runtime-benchmarks",
 	"pallet-assets/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
 	"pallet-revive/runtime-benchmarks",
@@ -71,6 +74,7 @@ runtime-benchmarks = [
 try-runtime = [
 	"frame-support/try-runtime",
 	"frame-system/try-runtime",
+	"pallet-assets-holder/try-runtime",
 	"pallet-assets/try-runtime",
 	"pallet-balances/try-runtime",
 	"pallet-revive/try-runtime",

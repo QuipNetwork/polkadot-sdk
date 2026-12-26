@@ -89,7 +89,7 @@ pub(crate) struct ExtraRequests<B: BlockT> {
 	/// previous requests without response
 	failed_requests: HashMap<ExtraRequest<B>, Vec<(PeerId, Instant)>>,
 	/// successful requests
-	importing_requests: HashSet<ExtraRequest<B>>,
+	importing_requests: HashMap<ExtraRequest<B>, PeerId>,
 	/// the name of this type of extra request (useful for logging.)
 	request_type_name: &'static str,
 	metrics: Option<Metrics>,
@@ -106,7 +106,7 @@ impl<B: BlockT> ExtraRequests<B> {
 			pending_requests: VecDeque::new(),
 			active_requests: HashMap::new(),
 			failed_requests: HashMap::new(),
-			importing_requests: HashSet::new(),
+			importing_requests: HashMap::new(),
 			request_type_name,
 			metrics: metrics_registry.and_then(|registry| {
 				Metrics::register(registry)
@@ -197,7 +197,7 @@ impl<B: BlockT> ExtraRequests<B> {
 					self.request_type_name, who, request,
 				);
 
-				if self.importing_requests.insert(request) {
+				if self.importing_requests.insert(request, who).is_none() {
 					if let Some(metrics) = &self.metrics {
 						metrics.importing.inc();
 					}
@@ -281,9 +281,9 @@ impl<B: BlockT> ExtraRequests<B> {
 		result: Result<ExtraRequest<B>, E>,
 		reschedule_on_failure: bool,
 	) -> bool {
-		if !self.importing_requests.remove(&request) {
+		let Some(importer) = self.importing_requests.remove(&request) else {
 			return false;
-		}
+		};
 		if let Some(metrics) = &self.metrics {
 			metrics.importing.dec();
 		}
@@ -292,8 +292,15 @@ impl<B: BlockT> ExtraRequests<B> {
 			Ok(req) => (req.0, req.1),
 			Err(_) => {
 				if reschedule_on_failure {
+					self.failed_requests
+						.entry(request)
+						.or_default()
+						.push((importer, Instant::now()));
 					self.pending_requests.push_front(request);
 					if let Some(metrics) = &self.metrics {
+						metrics
+							.failed
+							.set(self.failed_requests.len().try_into().unwrap_or(u64::MAX));
 						metrics.pending.inc();
 					}
 				}
@@ -567,6 +574,39 @@ mod tests {
 	}
 
 	#[test]
+	fn failed_import_is_retried_with_another_peer() {
+		let mut requests = ExtraRequests::<Block>::new("test", None);
+		let peers = (0..2)
+			.map(|_| {
+				let peer_id = PeerId::random();
+				let sync = PeerSync {
+					peer_id,
+					common_number: 0,
+					best_hash: Hash::random(),
+					best_number: 1,
+					state: PeerSyncState::Available,
+				};
+				(peer_id, sync)
+			})
+			.collect::<HashMap<_, _>>();
+		let request = (Hash::random(), 1);
+		requests.schedule(request, |a, b| Ok(a[0] >= b[0]));
+
+		let (first, _) = requests.matcher().next(&peers).unwrap();
+		assert!(requests.on_response(first, Some(())).is_some());
+		assert!(requests.try_finalize_root::<()>(request, Err(()), true));
+
+		let (second, r) = requests.matcher().next(&peers).unwrap();
+		assert_eq!(r, request);
+		assert_ne!(first, second);
+		assert!(requests.on_response(second, Some(())).is_some());
+		assert!(requests.try_finalize_root::<()>(request, Err(()), true));
+
+		assert!(requests.matcher().next(&peers).is_none());
+		assert_eq!(requests.pending_requests().collect::<Vec<_>>(), vec![&request]);
+	}
+
+	#[test]
 	fn request_is_rescheduled_when_earlier_block_is_finalized() {
 		sp_tracing::try_init_simple();
 
@@ -589,7 +629,7 @@ mod tests {
 		finality_proofs.schedule((hash6, 6), is_descendent_of);
 
 		// receive finality proof for #5
-		finality_proofs.importing_requests.insert((hash6, 6));
+		finality_proofs.importing_requests.insert((hash6, 6), PeerId::random());
 		finality_proofs.on_block_finalized(&hash5, 5, is_descendent_of).unwrap();
 		finality_proofs.try_finalize_root::<()>((hash6, 6), Ok((hash5, 5)), true);
 
@@ -597,7 +637,7 @@ mod tests {
 		assert_eq!(finality_proofs.pending_requests.iter().collect::<Vec<_>>(), vec![&(hash6, 6)]);
 
 		// receive finality proof for #7
-		finality_proofs.importing_requests.insert((hash6, 6));
+		finality_proofs.importing_requests.insert((hash6, 6), PeerId::random());
 		finality_proofs.on_block_finalized(&hash6, 6, is_descendent_of).unwrap();
 		finality_proofs.on_block_finalized(&hash7, 7, is_descendent_of).unwrap();
 		finality_proofs.try_finalize_root::<()>((hash6, 6), Ok((hash7, 7)), true);
@@ -624,7 +664,7 @@ mod tests {
 		finality_proofs.schedule((hash4, 4), is_descendent_of);
 
 		// receive finality notification for #5 (missing notification for #4!!!)
-		finality_proofs.importing_requests.insert((hash4, 5));
+		finality_proofs.importing_requests.insert((hash4, 5), PeerId::random());
 		finality_proofs.on_block_finalized(&hash5, 5, is_descendent_of).unwrap();
 		assert_eq!(finality_proofs.tree.roots().count(), 0);
 	}

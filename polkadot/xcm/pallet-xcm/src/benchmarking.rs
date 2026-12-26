@@ -117,11 +117,20 @@ pub trait Config: crate::Config + pallet_balances::Config {
 	) -> Option<<Self as crate::Config>::RuntimeCall> {
 		None
 	}
+
+	/// Wraps `call` into a single call that dispatches it. Used only in benchmarks.
+	///
+	/// Defaults to [`Self::batch_call`] with `call` as the only element.
+	fn wrap_call(
+		call: <Self as crate::Config>::RuntimeCall,
+	) -> Option<<Self as crate::Config>::RuntimeCall> {
+		Self::batch_call(vec![call])
+	}
 }
 
-// The `From<Call<T>>` bound lets `weigh_message` build its own worst-case payload; every
-// `construct_runtime!` runtime provides that conversion.
-#[benchmarks(where <T as crate::Config>::RuntimeCall: From<crate::Call<T>>)]
+#[benchmarks(
+	where <T as crate::Config>::RuntimeCall: From<crate::Call<T>> + From<frame_system::Call<T>>
+)]
 mod benchmarks {
 	use super::*;
 
@@ -459,6 +468,12 @@ mod benchmarks {
 		);
 
 		let _ = crate::Pallet::<T>::request_version_notify(loc);
+		// Sending the subscription request may have changed the router setup.
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&versioned_loc.clone().try_into().unwrap(),
+			FeeReason::ChargeFees,
+		);
 
 		#[extrinsic_call]
 		_(RawOrigin::Root, Box::new(versioned_loc));
@@ -531,6 +546,15 @@ mod benchmarks {
 		let loc = T::reachable_dest().ok_or(BenchmarkError::Override(
 			BenchmarkResult::from_weight(T::DbWeight::get().reads_writes(1, 3)),
 		))?;
+
+		// Ensure that the version notification can be sent to the destination
+		// (e.g. ensure router setup, ...)
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&loc,
+			FeeReason::ChargeFees,
+		);
+
 		let loc = VersionedLocation::from(loc);
 		let current_version = T::AdvertisedXcmVersion::get();
 		let old_version = current_version - 1;
@@ -592,6 +616,15 @@ mod benchmarks {
 		let loc = T::reachable_dest().ok_or(BenchmarkError::Override(
 			BenchmarkResult::from_weight(T::DbWeight::get().reads_writes(1, 3)),
 		))?;
+
+		// Ensure that the version notification can be sent to the destination
+		// (e.g. ensure router setup, ...)
+		T::DeliveryHelper::ensure_successful_delivery(
+			&Default::default(),
+			&loc,
+			FeeReason::ChargeFees,
+		);
+
 		let loc = VersionedLocation::from(loc);
 		let old_version = T::AdvertisedXcmVersion::get() - 1;
 		VersionNotifyTargets::<T>::insert(old_version, loc, (0, Weight::zero(), old_version));
@@ -674,8 +707,8 @@ mod benchmarks {
 			);
 		}
 		let context = XcmContext { origin: None, message_id: [0u8; 32], topic: None };
-		// Trap all assets with a single `drop_assets` call: the trap is keyed on the hash
-		// of the whole asset set, so the claim must match it exactly.
+		// Trap all assets with a single `drop_assets` call, then claim all of them: each asset is
+		// recorded, checked and withdrawn on its own.
 		let mut holding = AssetsInHolding::new();
 		for asset in assets.inner() {
 			let minted =
@@ -894,7 +927,7 @@ pub mod helpers {
 	use super::*;
 
 	/// The worst case for `WeightInfo::weigh_message`: a `Transact` carrying
-	/// `batch_call([pallet_xcm.execute(Xcm([])); N])`, encoded, of at least `target_bytes` bytes.
+	/// `batch_call([call; N])`, encoded, of at least `target_bytes` bytes.
 	///
 	/// A `Transact` payload resolving to a local call is decoded eagerly, and weighing it recurses
 	/// `get_dispatch_info()` over every batched call, so both costs scale with the number of calls
@@ -907,14 +940,16 @@ pub mod helpers {
 	/// Keep `target_bytes` at or below `MAX_WEIGHABLE_BLOB_BYTES`.
 	pub fn worst_case_weighable_message<T: Config>(target_bytes: u32) -> Vec<u8>
 	where
-		<T as crate::Config>::RuntimeCall: From<crate::Call<T>>,
+		<T as crate::Config>::RuntimeCall: From<crate::Call<T>> + From<frame_system::Call<T>>,
 	{
-		let inner = Xcm::<<T as crate::Config>::RuntimeCall>(Vec::new());
-		let one: <T as crate::Config>::RuntimeCall = crate::Call::<T>::execute {
-			message: Box::new(VersionedXcm::from(inner)),
-			max_weight: Weight::zero(),
-		}
-		.into();
+		let one = nested_call::<T>().unwrap_or_else(|| {
+			let inner = Xcm::<<T as crate::Config>::RuntimeCall>(Vec::new());
+			crate::Call::<T>::execute {
+				message: Box::new(VersionedXcm::from(inner)),
+				max_weight: Weight::zero(),
+			}
+			.into()
+		});
 		let count = (target_bytes as usize).div_ceil(one.encode().len());
 
 		let call = T::batch_call(vec![one.clone(); count]).unwrap_or_else(|| {
@@ -927,6 +962,32 @@ pub mod helpers {
 			one
 		});
 
+		transact_blob::<T>(&call)
+	}
+
+	fn nested_call<T: Config>() -> Option<<T as crate::Config>::RuntimeCall>
+	where
+		<T as crate::Config>::RuntimeCall: From<frame_system::Call<T>>,
+	{
+		let mut call: <T as crate::Config>::RuntimeCall =
+			frame_system::Call::<T>::remark { remark: vec![42] }.into();
+		for _ in 0..4 {
+			let wrapped = T::wrap_call(call.clone())?;
+			let blob = transact_blob::<T>(&T::batch_call(vec![wrapped.clone()])?);
+			if VersionedXcm::<<T as crate::Config>::RuntimeCall>::decode_all_with_mem_and_depth_limit(
+				&mut &blob[..],
+			)
+			.is_err()
+			{
+				break;
+			}
+			call = wrapped;
+		}
+		Some(call)
+	}
+
+	/// Wraps a single call into the blob the precompile receives: `Xcm([Transact { call }])`.
+	fn transact_blob<T: Config>(call: &<T as crate::Config>::RuntimeCall) -> Vec<u8> {
 		let message = Xcm::<<T as crate::Config>::RuntimeCall>(vec![Transact {
 			origin_kind: OriginKind::SovereignAccount,
 			fallback_max_weight: None,

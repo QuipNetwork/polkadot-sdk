@@ -1,0 +1,41 @@
+title: 'Asset Hub Westend: benchmark XCM fee instructions on the swap trader'
+doc:
+- audience: Runtime Dev
+  description: |-
+    Asset Hub Westend's `pallet_xcm_benchmarks::generic` worst case for `BuyExecution`, `PayFees`
+    and `RefundSurplus` paid fees in the native asset, so it measured the `UsingComponents` trader
+    and never the `SwapFirstAssetTrader` that runs when fees come in a foreign asset. That swap
+    goes through `pallet_asset_conversion` and costs several times the native path, and the
+    runtime charged the native weight for it. `worst_case_for_trader` now pays in a foreign asset
+    with a pool against the native asset, sharing the pool setup with `worst_case_asset_exchange`,
+    so the swap is what gets measured. The setup also funds the staking pot, so the trader's fee
+    settlement is measured as the balance update it is on a live chain rather than as an account
+    creation or a burn.
+
+    The weigher charges `BuyExecution`, `PayFees` and `RefundSurplus` the swap weight whatever the
+    fee asset, WND included.
+
+    In `SwapFirstAssetTrader::refund_weight`, a refund too small to buy any of the fee asset now
+    stays in the fee instead of putting a zero-amount asset into holding, where it ended up
+    trapped.
+
+    A runtime wiring `SwapFirstAssetTrader` prices the swap only if its own `worst_case_for_trader`
+    returns a foreign asset with a pool against the native asset and `worst_case_holding` carries
+    that asset; regenerating `pallet_xcm_benchmarks::generic` alone re-measures `UsingComponents`.
+    Runtimes with only `UsingComponents` need no regeneration.
+- audience: Runtime User
+  description: |-
+    Asset Hub Westend charges `BuyExecution`, `PayFees` and `RefundSurplus` the weight of the swap
+    path whatever the fee asset, WND included. With this runtime's `InMemoryDbWeight`,
+    `BuyExecution` goes from about 28 µs to about 316 µs and `PayFees` from about 104 µs to about
+    316 µs, each with a proof size of 6196 bytes, and `RefundSurplus` from about 2 µs to about
+    285 µs, with a proof size of 4689 bytes. Senders with a hard-coded `Limited` weight limit may
+    now fail with `Overweight` and should raise it. A hard-coded fee amount is affected whatever
+    the weight limit, `Unlimited` included: the barrier raises the limit to the message weight
+    and `PayFees` always buys the message weight, so a fixed amount can now fail with
+    `TooExpensive`. Senders that quote both through `XcmPaymentApi` need no change.
+crates:
+- name: cumulus-primitives-utility
+  bump: patch
+- name: asset-hub-westend-runtime
+  bump: patch

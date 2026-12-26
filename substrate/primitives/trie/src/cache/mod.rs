@@ -49,7 +49,7 @@ use std::{
 	},
 	time::Duration,
 };
-use trie_db::{node::NodeOwned, CachedValue};
+use trie_db::{node::NodeOwned, Bytes, CachedValue};
 
 mod metrics;
 mod shared_cache;
@@ -132,11 +132,11 @@ impl LocalNodeCacheLimiter {
 	}
 }
 
-impl<H> schnellru::Limiter<H, NodeCached<H>> for LocalNodeCacheLimiter
+impl<H> schnellru::Limiter<NodeCacheKey<H>, NodeCached<H>> for LocalNodeCacheLimiter
 where
-	H: AsRef<[u8]> + std::fmt::Debug,
+	H: PartialEq,
 {
-	type KeyToInsert<'a> = H;
+	type KeyToInsert<'a> = NodeCacheKey<H>;
 	type LinkType = u32;
 
 	#[inline]
@@ -154,9 +154,9 @@ where
 	fn on_insert<'a>(
 		&mut self,
 		_length: usize,
-		key: H,
+		key: NodeCacheKey<H>,
 		cached_node: NodeCached<H>,
-	) -> Option<(H, NodeCached<H>)> {
+	) -> Option<(NodeCacheKey<H>, NodeCached<H>)> {
 		self.current_heap_size += cached_node.heap_size();
 		Some((key, cached_node))
 	}
@@ -165,19 +165,19 @@ where
 	fn on_replace(
 		&mut self,
 		_length: usize,
-		_old_key: &mut H,
-		_new_key: H,
+		_old_key: &mut NodeCacheKey<H>,
+		_new_key: NodeCacheKey<H>,
 		old_node: &mut NodeCached<H>,
 		new_node: &mut NodeCached<H>,
 	) -> bool {
-		debug_assert_eq!(_old_key.as_ref().len(), _new_key.as_ref().len());
+		debug_assert!(*_old_key == _new_key);
 		self.current_heap_size =
 			self.current_heap_size + new_node.heap_size() - old_node.heap_size();
 		true
 	}
 
 	#[inline]
-	fn on_removed(&mut self, _key: &mut H, cached_node: &mut NodeCached<H>) {
+	fn on_removed(&mut self, _key: &mut NodeCacheKey<H>, cached_node: &mut NodeCached<H>) {
 		self.current_heap_size -= cached_node.heap_size();
 	}
 
@@ -347,22 +347,51 @@ impl TrieHitStats {
 	}
 }
 
-/// An internal struct to store the cached trie nodes.
+/// The key of an entry in the node cache.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum NodeCacheKey<H> {
+	/// A trie node with the given hash.
+	Node(H),
+	/// A value with the given hash.
+	Value(H),
+}
+
+/// An entry in the node cache.
+#[derive(Clone)]
+pub(crate) enum NodeCacheEntry<H> {
+	/// A trie node.
+	Node(NodeOwned<H>),
+	/// A value.
+	Value(Bytes),
+}
+
+impl<H> NodeCacheEntry<H> {
+	/// Returns the number of bytes allocated on the heap by this entry.
+	pub(crate) fn heap_size(&self) -> usize {
+		match self {
+			Self::Node(node) => node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>(),
+			Self::Value(value) => value.len(),
+		}
+	}
+}
+
+/// An internal struct to store the cached trie nodes and values.
 pub(crate) struct NodeCached<H> {
-	/// The cached node.
-	pub node: NodeOwned<H>,
-	/// Whether this node was fetched from the shared cache or not.
+	/// The cached entry.
+	pub entry: NodeCacheEntry<H>,
+	/// Whether this entry was fetched from the shared cache or not.
 	pub is_from_shared_cache: bool,
 }
 
 impl<H> NodeCached<H> {
-	/// Returns the number of bytes allocated on the heap by this node.
+	/// Returns the number of bytes allocated on the heap by this entry.
 	fn heap_size(&self) -> usize {
-		self.node.size_in_bytes() - std::mem::size_of::<NodeOwned<H>>()
+		self.entry.heap_size()
 	}
 }
 
-type NodeCacheMap<H> = LruMap<H, NodeCached<H>, LocalNodeCacheLimiter, schnellru::RandomState>;
+type NodeCacheMap<H> =
+	LruMap<NodeCacheKey<H>, NodeCached<H>, LocalNodeCacheLimiter, schnellru::RandomState>;
 
 type ValueCacheMap<H> = LruMap<
 	ValueCacheKey<H>,
@@ -745,6 +774,52 @@ impl<'a, H: Hasher> TrieCache<'a, H> {
 			});
 		}
 	}
+
+	/// Get the entry for `key` from the local or the shared cache, or insert the entry returned by
+	/// `fetch` into the local cache.
+	fn get_or_insert_entry<E>(
+		&mut self,
+		key: NodeCacheKey<H::Out>,
+		fetch: impl FnOnce() -> Result<NodeCacheEntry<H::Out>, E>,
+	) -> Result<&NodeCacheEntry<H::Out>, E> {
+		let mut is_local_cache_hit = true;
+		self.stats.node_cache.local_fetch_attempts.fetch_add(1, Ordering::Relaxed);
+
+		// First try to grab the entry from the local cache.
+		let cached = self.local_cache.get_or_insert_fallible(key, || {
+			is_local_cache_hit = false;
+
+			// It was not in the local cache; try the shared cache.
+			self.stats.node_cache.shared_fetch_attempts.fetch_add(1, Ordering::Relaxed);
+			if let Some(entry) = self.shared_cache.peek_entry(&key) {
+				self.stats.node_cache.shared_hits.fetch_add(1, Ordering::Relaxed);
+				tracing::trace!(target: LOG_TARGET, ?key, "Serving node from shared cache");
+
+				return Ok(NodeCached::<H::Out> { entry, is_from_shared_cache: true });
+			}
+
+			// It was not in the shared cache; try fetching it.
+			match fetch() {
+				Ok(entry) => {
+					tracing::trace!(target: LOG_TARGET, ?key, "Serving node from database");
+					Ok(NodeCached::<H::Out> { entry, is_from_shared_cache: false })
+				},
+				Err(error) => {
+					tracing::trace!(target: LOG_TARGET, ?key, "Fetching node failed");
+					Err(error)
+				},
+			}
+		});
+
+		if is_local_cache_hit {
+			tracing::trace!(target: LOG_TARGET, ?key, "Serving node from local cache");
+			self.stats.node_cache.local_hits.fetch_add(1, Ordering::Relaxed);
+		}
+
+		Ok(&cached?
+			.expect("you can always insert at least one element into the local cache; qed")
+			.entry)
+	}
 }
 
 impl<'a, H: Hasher> trie_db::TrieCache<NodeCodec<H>> for TrieCache<'a, H> {
@@ -753,80 +828,31 @@ impl<'a, H: Hasher> trie_db::TrieCache<NodeCodec<H>> for TrieCache<'a, H> {
 		hash: H::Out,
 		fetch_node: &mut dyn FnMut() -> trie_db::Result<NodeOwned<H::Out>, H::Out, Error<H::Out>>,
 	) -> trie_db::Result<&NodeOwned<H::Out>, H::Out, Error<H::Out>> {
-		let mut is_local_cache_hit = true;
-		self.stats.node_cache.local_fetch_attempts.fetch_add(1, Ordering::Relaxed);
-
-		// First try to grab the node from the local cache.
-		let node = self.local_cache.get_or_insert_fallible(hash, || {
-			is_local_cache_hit = false;
-
-			// It was not in the local cache; try the shared cache.
-			self.stats.node_cache.shared_fetch_attempts.fetch_add(1, Ordering::Relaxed);
-			if let Some(node) = self.shared_cache.peek_node(&hash) {
-				self.stats.node_cache.shared_hits.fetch_add(1, Ordering::Relaxed);
-				tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from shared cache");
-
-				return Ok(NodeCached::<H::Out> { node: node.clone(), is_from_shared_cache: true });
-			}
-
-			// It was not in the shared cache; try fetching it from the database.
-			match fetch_node() {
-				Ok(node) => {
-					tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from database");
-					Ok(NodeCached::<H::Out> { node, is_from_shared_cache: false })
-				},
-				Err(error) => {
-					tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from database failed");
-					Err(error)
-				},
-			}
-		});
-
-		if is_local_cache_hit {
-			tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from local cache");
-			self.stats.node_cache.local_hits.fetch_add(1, Ordering::Relaxed);
+		match self.get_or_insert_entry(NodeCacheKey::Node(hash), || {
+			fetch_node().map(NodeCacheEntry::Node)
+		})? {
+			NodeCacheEntry::Node(node) => Ok(node),
+			NodeCacheEntry::Value(_) => unreachable!("Node keys are only used for nodes; qed"),
 		}
-
-		Ok(&node?
-			.expect("you can always insert at least one element into the local cache; qed")
-			.node)
 	}
 
 	fn get_node(&mut self, hash: &H::Out) -> Option<&NodeOwned<H::Out>> {
-		let mut is_local_cache_hit = true;
-		self.stats.node_cache.local_fetch_attempts.fetch_add(1, Ordering::Relaxed);
-
-		// First try to grab the node from the local cache.
-		let cached_node = self.local_cache.get_or_insert_fallible(*hash, || {
-			is_local_cache_hit = false;
-
-			// It was not in the local cache; try the shared cache.
-			self.stats.node_cache.shared_fetch_attempts.fetch_add(1, Ordering::Relaxed);
-			if let Some(node) = self.shared_cache.peek_node(&hash) {
-				self.stats.node_cache.shared_hits.fetch_add(1, Ordering::Relaxed);
-				tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from shared cache");
-
-				Ok(NodeCached::<H::Out> { node: node.clone(), is_from_shared_cache: true })
-			} else {
-				tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from cache failed");
-
-				Err(())
-			}
-		});
-
-		if is_local_cache_hit {
-			tracing::trace!(target: LOG_TARGET, ?hash, "Serving node from local cache");
-			self.stats.node_cache.local_hits.fetch_add(1, Ordering::Relaxed);
+		match self.get_or_insert_entry(NodeCacheKey::Node(*hash), || Err(())).ok()? {
+			NodeCacheEntry::Node(node) => Some(node),
+			NodeCacheEntry::Value(_) => unreachable!("Node keys are only used for nodes; qed"),
 		}
+	}
 
-		match cached_node {
-			Ok(Some(cached_node)) => Some(&cached_node.node),
-			Ok(None) => {
-				unreachable!(
-					"you can always insert at least one element into the local cache; qed"
-				);
-			},
-			Err(()) => None,
+	fn get_or_insert_value(
+		&mut self,
+		hash: H::Out,
+		fetch_value: &mut dyn FnMut() -> trie_db::Result<Bytes, H::Out, Error<H::Out>>,
+	) -> trie_db::Result<&Bytes, H::Out, Error<H::Out>> {
+		match self.get_or_insert_entry(NodeCacheKey::Value(hash), || {
+			fetch_value().map(NodeCacheEntry::Value)
+		})? {
+			NodeCacheEntry::Value(value) => Ok(value),
+			NodeCacheEntry::Node(_) => unreachable!("Value keys are only used for values; qed"),
 		}
 	}
 
@@ -883,6 +909,36 @@ mod tests {
 		}
 
 		(db, root)
+	}
+
+	#[test]
+	fn value_and_node_with_same_hash_are_cached() {
+		use hash_db::HashDB;
+
+		let (mut db, root) = create_trie();
+		let root_node = db.get(&root, Default::default()).unwrap();
+		let mut value_root = Default::default();
+		{
+			let mut trie = TrieDBMutBuilder::<Layout>::new(&mut db, &mut value_root).build();
+			trie.insert(b"value", &root_node).unwrap();
+		}
+
+		let shared_cache = Cache::new(CACHE_SIZE, None);
+		let reads = [
+			(value_root, &b"value"[..], root_node.clone()),
+			(root, TEST_DATA[1].0, TEST_DATA[1].1.to_vec()),
+		];
+
+		// The second round reads from an empty database, so everything is served from the cache.
+		for db in [&db, &MemoryDB::default()] {
+			for (root, key, value) in &reads {
+				let local_cache = shared_cache.local_cache_untrusted();
+				let mut cache = local_cache.as_trie_db_cache(*root);
+				let trie = TrieDBBuilder::<Layout>::new(db, root).with_cache(&mut cache).build();
+				assert_eq!(Some(value.clone()), trie.get(key).unwrap());
+			}
+			shared_cache.reset_value_cache();
+		}
 	}
 
 	#[test]

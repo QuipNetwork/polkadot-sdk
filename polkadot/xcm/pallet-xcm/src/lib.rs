@@ -15,6 +15,52 @@
 // along with Polkadot.  If not, see <http://www.gnu.org/licenses/>.
 
 //! Pallet to handle XCM messages.
+//!
+//! # Asset traps
+//!
+//! Assets left in the holding register when a program finishes are trapped: the executor hands
+//! them to this pallet's [`DropAssets`] implementation, which deposits them into the trap account
+//! (the account at [`Config::TrapAccountLocation`]) and records them for the origin, announced by
+//! [`Event::AssetsTrapped`]: the amount of each fungible asset in [`HeldAssetTraps`], each
+//! non-fungible instance in [`HeldNonFungibleAssetTraps`]. Amounts trapped for the same origin and
+//! asset add up. The origin gets them back with the `ClaimAsset` instruction or the
+//! [`Pallet::claim_assets`] extrinsic, which withdraws them from the trap account again. A claim
+//! can take any of the assets recorded for the origin, up to the recorded amounts, and gets all of
+//! the requested assets or none of them. Trapped assets therefore always sit in a balance, and the
+//! sum of balances keeps matching total issuance.
+//!
+//! The trap account holds the native existential deposit (funded at genesis, or by
+//! [`migration::v2::MigrateToV2`]), so any amount can be trapped and claimed.
+//!
+//! ## Legacy traps (deprecated)
+//!
+//! Traps made before the trap account existed are kept in [`LegacyAssetTraps`], under the
+//! `AssetTraps` storage prefix they were recorded under. Their assets were never held in a
+//! balance: their fungible amounts are still counted in total issuance, and claiming one mints
+//! them back. Nothing is added to [`LegacyAssetTraps`] anymore.
+//!
+//! Legacy traps are deprecated and will be removed by December 2027, together with any assets
+//! still unclaimed in them. Until then they are claimed like any other trap, with the
+//! `ClaimAsset` instruction or the [`Pallet::claim_assets`] extrinsic.
+//!
+//! ## For issuers of non-sufficient assets
+//!
+//! A `pallet_assets` account for a non-sufficient asset normally costs the holder a
+//! `frame_system` consumer reference, of which an account has at most
+//! `frame_system::Config::MaxConsumers`. Once the trap account holds that many distinct
+//! non-sufficient assets, it cannot receive another one: such a trapped asset is burned, recorded
+//! as a trap of its own (the assets trapped alongside it stay claimable) and reported by
+//! [`Event::AssetsTrapFailed`]; its trap only becomes claimable once the trap account is funded
+//! with it again.
+//!
+//! To make an asset reliably recoverable from traps, create an asset account deposit for your
+//! asset for the trap account using `pallet_assets::Pallet::touch_other(asset, trap_account)`,
+//! where `trap_account` is [`Pallet::trap_account`]. The caller reserves
+//! `pallet_assets::Config::AssetAccountDeposit` and, in return, the account uses no consumer
+//! reference and is kept when its balance drops to zero, so the asset can be trapped and claimed
+//! indefinitely. Should an `AssetsTrapFailed` event be emitted for an asset anyway, its admin can
+//! `touch_other` the trap account and `mint` the reported amount into it, after which the original
+//! owner claims it as usual.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -80,6 +126,7 @@ use xcm_runtime_apis::{
 };
 
 mod errors;
+
 pub use errors::ExecutionError;
 
 #[cfg(any(feature = "try-runtime", test))]
@@ -126,6 +173,7 @@ pub trait WeightInfo {
 
 /// fallback implementation
 pub struct TestWeightInfo;
+
 impl WeightInfo for TestWeightInfo {
 	fn send() -> Weight {
 		Weight::from_parts(100_000_000, 0)
@@ -258,7 +306,7 @@ pub mod pallet {
 		pub const MaxAuthorizedAliases: u32 = 10;
 	}
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -345,6 +393,29 @@ pub mod pallet {
 
 		/// How to get an `AccountId` value from a `Location`, useful for handling asset locks.
 		type SovereignAccountOf: ConvertLocation<Self::AccountId>;
+
+		/// The location of the account holding trapped assets until they are claimed.
+		///
+		/// Assets dropped by the executor are deposited to this location through the executor's
+		/// `AssetTransactor` and claims withdraw from it again, so trapped assets always sit
+		/// in a balance. It must be a local location that both [`Self::SovereignAccountOf`] and the
+		/// `AssetTransactor` convert to the same account; chains with 32-byte account ids can use
+		/// [`AccountId32TrapLocation`].
+		///
+		/// The account must hold the native existential deposit (funded at genesis, or by
+		/// [`migration::v2::MigrateToV2`] on existing chains) so that amounts of any size can
+		/// be trapped and claimed without dusting; that balance also keeps the account alive.
+		///
+		/// A trapped asset the account cannot receive is burned, still recorded for the origin
+		/// and reported through [`Event::AssetsTrapFailed`]. This can happen for an asset with no
+		/// matching `AssetTransactor`, or a non-sufficient `pallet_assets` asset once the account
+		/// already holds `frame_system::Config::MaxConsumers` distinct ones. Issuers of
+		/// non-sufficient assets avoid the latter by creating the trap account's asset account
+		/// with a deposit once, through `pallet_assets::Pallet::touch_other(asset,
+		/// trap_account)`, so the asset can be trapped and claimed indefinitely.
+		/// Should an asset get burned anyway, its admin can make it claimable by minting the amount
+		/// into the trap account.
+		type TrapAccountLocation: Get<Location>;
 
 		/// The maximum number of local XCM locks that a single account may have.
 		#[pallet::constant]
@@ -533,7 +604,7 @@ pub mod pallet {
 	}
 
 	#[pallet::event]
-	#[pallet::generate_deposit(pub(super) fn deposit_event)]
+	#[pallet::generate_deposit(pub (super) fn deposit_event)]
 	pub enum Event<T: Config> {
 		/// Execution of an XCM message was attempted.
 		Attempted { outcome: xcm::latest::Outcome },
@@ -593,8 +664,20 @@ pub mod pallet {
 		InvalidResponderVersion { origin: Location, query_id: QueryId },
 		/// Received query response has been read and removed.
 		ResponseTaken { query_id: QueryId },
-		/// Some assets have been placed in an asset trap.
+		/// Some assets have been placed in an asset trap: they are held by the trap account and
+		/// claimable by `origin`.
+		///
+		/// `hash` is the hash of `origin` and `assets`. It identifies the trap in events only;
+		/// claims don't need it.
 		AssetsTrapped { hash: H256, origin: Location, assets: VersionedAssets },
+		/// The trap account could not receive this `asset`, so it was burned instead of being held
+		/// in it. It is still recorded as trapped for `origin`, and doesn't block claiming the
+		/// other assets trapped with it.
+		///
+		/// It becomes claimable once the trap account is funded with the asset, by the asset's
+		/// issuer or through governance. Use this event as evidence. `hash` is the hash of
+		/// `origin` and `asset` alone, for events only.
+		AssetsTrapFailed { hash: H256, origin: Location, asset: Asset, error: XcmError },
 		/// An XCM version change notification message has been attempted to be sent.
 		///
 		/// The cost of sending it (borne by the chain) is included.
@@ -640,7 +723,8 @@ pub mod pallet {
 		VersionNotifyUnrequested { destination: Location, cost: Assets, message_id: XcmHash },
 		/// Fees were paid from a location for an operation (often for using `SendXcm`).
 		FeesPaid { paying: Location, fees: Assets },
-		/// Some assets have been claimed from an asset trap
+		/// Some assets have been claimed from an asset trap. `hash` is the hash of `origin` and
+		/// `assets`, for events only.
 		AssetsClaimed { hash: H256, origin: Location, assets: VersionedAssets },
 		/// A XCM version migration finished.
 		VersionMigrationFinished { version: XcmVersion },
@@ -663,6 +747,7 @@ pub mod pallet {
 		/// It comes as an expected response from an XCM location.
 		Response(Location),
 	}
+
 	impl From<Location> for Origin {
 		fn from(location: Location) -> Origin {
 			Origin::Xcm(location)
@@ -789,7 +874,9 @@ pub mod pallet {
 
 	#[derive(Copy, Clone)]
 	pub(crate) struct LatestVersionedLocation<'a>(pub(crate) &'a Location);
+
 	impl<'a> EncodeLike<VersionedLocation> for LatestVersionedLocation<'a> {}
+
 	impl<'a> Encode for LatestVersionedLocation<'a> {
 		fn encode(&self) -> Vec<u8> {
 			let mut r = VersionedLocation::from(Location::default()).encode();
@@ -822,12 +909,58 @@ pub mod pallet {
 	pub(super) type Queries<T: Config> =
 		StorageMap<_, Blake2_128Concat, QueryId, QueryStatus<BlockNumberFor<T>>, OptionQuery>;
 
-	/// The existing asset traps.
+	/// The trapped fungible assets: for each claimer and asset, the amount the claimer can claim.
+	///
+	/// The trapped assets themselves are held by the trap account (see
+	/// [`Config::TrapAccountLocation`]). Amounts trapped for the same claimer and asset add up, and
+	/// a claim can take any part of them.
+	///
+	/// Keys are encoded in the XCM version current when the assets were trapped. Claims look them
+	/// up in the version named by their ticket, the current one by default.
+	#[pallet::storage]
+	pub type HeldAssetTraps<T: Config> = StorageDoubleMap<
+		_,
+		Blake2_128Concat,
+		VersionedLocation,
+		Blake2_128Concat,
+		VersionedAssetId,
+		u128,
+		ValueQuery,
+	>;
+
+	/// The trapped non-fungible assets: each key is a claimer, an asset class and an instance of
+	/// it that the claimer can claim.
+	///
+	/// The trapped instances are held by the trap account, like the fungible assets in
+	/// [`HeldAssetTraps`], and their keys are encoded the same way.
+	#[pallet::storage]
+	pub type HeldNonFungibleAssetTraps<T: Config> = StorageNMap<
+		_,
+		(
+			NMapKey<Blake2_128Concat, VersionedLocation>,
+			NMapKey<Blake2_128Concat, VersionedAssetId>,
+			NMapKey<Blake2_128Concat, AssetInstance>,
+		),
+		(),
+		OptionQuery,
+	>;
+
+	/// Asset traps made before trapped assets were held by the trap account. Nothing is added
+	/// here anymore; entries are only removed when claimed.
 	///
 	/// Key is the blake2 256 hash of (origin, versioned `Assets`) pair. Value is the number of
 	/// times this pair has been trapped (usually just 1 if it exists at all).
+	///
+	/// Stored under the `AssetTraps` storage prefix, where these traps were recorded before, so
+	/// that they become legacy traps without being moved.
+	///
+	/// Deprecated: legacy traps will be removed by December 2027, together with any assets still
+	/// unclaimed in them. See the [crate docs](crate#legacy-traps-deprecated).
+	#[deprecated(note = "Legacy asset traps will be removed by December 2027, together with any \
+		assets still unclaimed in them. New traps are recorded in `HeldAssetTraps`.")]
 	#[pallet::storage]
-	pub(super) type AssetTraps<T: Config> = StorageMap<_, Identity, H256, u32, ValueQuery>;
+	#[pallet::storage_prefix = "AssetTraps"]
+	pub type LegacyAssetTraps<T: Config> = StorageMap<_, Identity, H256, u32, ValueQuery>;
 
 	/// Default version to encode XCM when latest version of destination is unknown. If `None`,
 	/// then the destinations whose XCM version is unknown are considered unreachable.
@@ -873,6 +1006,7 @@ pub mod pallet {
 	>;
 
 	pub struct VersionDiscoveryQueueSize<T>(PhantomData<T>);
+
 	impl<T: Config> Get<u32> for VersionDiscoveryQueueSize<T> {
 		fn get() -> u32 {
 			T::VERSION_DISCOVERY_QUEUE_SIZE
@@ -1049,6 +1183,14 @@ pub mod pallet {
 			weight_used
 		}
 
+		fn integrity_test() {
+			assert!(
+				Pallet::<T>::trap_account().is_some(),
+				"`Config::TrapAccountLocation` must convert to an account through \
+				 `Config::SovereignAccountOf`",
+			);
+		}
+
 		#[cfg(feature = "try-runtime")]
 		fn try_state(_n: BlockNumberFor<T>) -> Result<(), TryRuntimeError> {
 			Self::do_try_state()
@@ -1075,6 +1217,7 @@ pub mod pallet {
 				at: BlockNumber,
 			},
 		}
+
 		impl<B> From<QueryStatusV0<B>> for QueryStatus<B> {
 			fn from(old: QueryStatusV0<B>) -> Self {
 				use QueryStatusV0::*;
@@ -1127,7 +1270,7 @@ pub mod pallet {
 		}
 	}
 
-	#[pallet::call(weight(<T as Config>::WeightInfo))]
+	#[pallet::call(weight(< T as Config >::WeightInfo))]
 	impl<T: Config> Pallet<T> {
 		#[pallet::call_index(0)]
 		pub fn send(
@@ -1540,9 +1683,14 @@ pub mod pallet {
 		/// Claims assets trapped on this pallet because of leftover assets during XCM execution.
 		///
 		/// - `origin`: Anyone can call this extrinsic.
-		/// - `assets`: The exact assets that were trapped. Use the version to specify what version
-		/// was the latest when they were trapped.
+		/// - `assets`: The assets to claim. Use the version to specify what version was the latest
+		///   when they were trapped. Legacy traps (see below) can only be claimed with the exact
+		///   assets that were trapped.
 		/// - `beneficiary`: The location/account where the claimed assets will be deposited.
+		///
+		/// This also claims traps made before trapped assets were held by the trap account (see
+		/// [`LegacyAssetTraps`]). Those are deprecated and will be removed by December 2027,
+		/// together with any assets still unclaimed in them.
 		///
 		/// The weight of this call is linear in the number of assets claimed.
 		#[pallet::call_index(12)]
@@ -1590,7 +1738,7 @@ pub mod pallet {
 			);
 			outcome.ensure_complete().map_err(|error| {
 				tracing::error!(target: "xcm::pallet_xcm::claim_assets", ?error, "XCM execution failed with error");
-				Error::<T>::LocalExecutionIncompleteWithError { index: error.index, error: error.error.into()}
+				Error::<T>::LocalExecutionIncompleteWithError { index: error.index, error: error.error.into() }
 			})?;
 			Ok(())
 		}
@@ -2007,13 +2155,40 @@ impl<T: Config> Pallet<T> {
 		Queries::<T>::get(query_id)
 	}
 
-	/// The existing asset traps.
+	/// The amount of the fungible asset `id` trapped for `claimer` and held by the trap account,
+	/// see [`HeldAssetTraps`]. Only looks at traps recorded in the current XCM version.
+	pub fn held_asset_trap(claimer: &Location, id: &AssetId) -> u128 {
+		HeldAssetTraps::<T>::get(
+			VersionedLocation::from(claimer.clone()),
+			VersionedAssetId::from(id.clone()),
+		)
+	}
+
+	/// Whether `instance` of the non-fungible asset class `id` is trapped for `claimer` and held
+	/// by the trap account, see [`HeldNonFungibleAssetTraps`]. Only looks at traps recorded in the
+	/// current XCM version.
+	pub fn held_non_fungible_asset_trap(
+		claimer: &Location,
+		id: &AssetId,
+		instance: AssetInstance,
+	) -> bool {
+		HeldNonFungibleAssetTraps::<T>::contains_key((
+			VersionedLocation::from(claimer.clone()),
+			VersionedAssetId::from(id.clone()),
+			instance,
+		))
+	}
+
+	/// The asset traps made before trapped assets were held by the trap account, see
+	/// [`LegacyAssetTraps`].
 	///
-	/// Key is the blake2 256 hash of (origin, versioned `Assets`) pair.
-	/// Value is the number of times this pair has been trapped
-	/// (usually just 1 if it exists at all).
-	pub fn asset_trap(trap_id: &H256) -> u32 {
-		AssetTraps::<T>::get(trap_id)
+	/// Deprecated together with [`LegacyAssetTraps`]: legacy traps will be removed by December
+	/// 2027, together with any assets still unclaimed in them.
+	#[deprecated(note = "Legacy asset traps will be removed by December 2027, together with any \
+		assets still unclaimed in them. Use `held_asset_trap` for traps made from now on.")]
+	#[allow(deprecated)]
+	pub fn legacy_asset_trap(trap_id: &H256) -> u32 {
+		LegacyAssetTraps::<T>::get(trap_id)
 	}
 
 	/// Find `TransferType`s for `assets` and fee identified through `fee_asset_item`, when
@@ -2700,10 +2875,10 @@ impl<T: Config> Pallet<T> {
 			&fees,
 			&dummy_context,
 		)
-		.map_err(|e| {
-			tracing::error!(target: "xcm::pallet_xcm::teleport_fees_instructions", ?e, ?fees, ?dest, "Failed can_check_out");
-			Error::<T>::CannotCheckOutTeleport
-		})?;
+			.map_err(|e| {
+				tracing::error!(target: "xcm::pallet_xcm::teleport_fees_instructions", ?e, ?fees, ?dest, "Failed can_check_out");
+				Error::<T>::CannotCheckOutTeleport
+			})?;
 		// safe to do this here, we're in a transactional call that will be reverted on any
 		// errors down the line
 		<T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::check_out(
@@ -2772,10 +2947,10 @@ impl<T: Config> Pallet<T> {
 				asset,
 				&dummy_context,
 			)
-			.map_err(|e| {
-				tracing::error!(target: "xcm::pallet_xcm::teleport_assets_program", ?e, ?asset, ?dest, "Failed can_check_out asset");
-				Error::<T>::CannotCheckOutTeleport
-			})?;
+				.map_err(|e| {
+					tracing::error!(target: "xcm::pallet_xcm::teleport_assets_program", ?e, ?asset, ?dest, "Failed can_check_out asset");
+					Error::<T>::CannotCheckOutTeleport
+				})?;
 		}
 		for asset in assets.inner() {
 			// safe to do this here, we're in a transactional call that will be reverted on any
@@ -3063,6 +3238,15 @@ impl<T: Config> Pallet<T> {
 	pub fn check_account() -> T::AccountId {
 		const ID: PalletId = PalletId(*b"py/xcmch");
 		AccountIdConversion::<T::AccountId>::into_account_truncating(&ID)
+	}
+
+	/// The account holding trapped assets until they are claimed, see
+	/// [`Config::TrapAccountLocation`].
+	///
+	/// `None` if [`Config::SovereignAccountOf`] cannot convert the configured location, but
+	/// that should never happen as it is enforced by `integrity_test()`.
+	pub fn trap_account() -> Option<T::AccountId> {
+		T::SovereignAccountOf::convert_location(&T::TrapAccountLocation::get())
 	}
 
 	/// Dry-runs `call` with the given `origin`.
@@ -3595,6 +3779,22 @@ impl<T: Config> Pallet<T> {
 	///
 	/// This should be valid before and after each state transition of this pallet.
 	///
+	/// Ensures the trap account invariant holds (see [`Config::TrapAccountLocation`]): the
+	/// account holds at least the native existential deposit, so trapped amounts of any size can
+	/// be deposited and claimed without dusting.
+	///
+	/// Set up at genesis or by [`migration::v2::MigrateToV2`]. Part of this pallet's
+	/// `try_state`; also usable from runtime tests.
+	pub fn try_state_trap_account() -> Result<(), DispatchError> {
+		let trap_account = Self::trap_account()
+			.ok_or(DispatchError::Other("`TrapAccountLocation` does not convert to an account"))?;
+		ensure!(
+			T::Currency::free_balance(&trap_account) >= T::Currency::minimum_balance(),
+			DispatchError::Other("trap account holds less than the existential deposit")
+		);
+		Ok(())
+	}
+
 	/// ## Invariants
 	///
 	/// All entries stored in the `SupportedVersion` / `VersionNotifiers` / `VersionNotifyTargets`
@@ -3603,6 +3803,8 @@ impl<T: Config> Pallet<T> {
 	#[cfg(any(feature = "try-runtime", test))]
 	pub fn do_try_state() -> Result<(), TryRuntimeError> {
 		use migration::data::NeedsMigration;
+
+		Self::try_state_trap_account()?;
 
 		// Take the minimum version between `SafeXcmVersion` and `latest - 1` and ensure that the
 		// operational data is stored at least at that version, for example, to prevent issues when
@@ -3941,29 +4143,202 @@ impl<T: Config> VersionChangeNotifier for Pallet<T> {
 	}
 }
 
+/// The pallet id [`AccountId32TrapLocation`] derives the trap account from.
+pub const TRAP_PALLET_ID: PalletId = PalletId(*b"py/xcmtp");
+
+/// A [`Config::TrapAccountLocation`] for chains with 32-byte account ids: the local, network-less
+/// `AccountId32` junction of the account derived from [`TRAP_PALLET_ID`], which
+/// `xcm_builder::AccountId32Aliases` converts to that account.
+pub struct AccountId32TrapLocation;
+
+impl Get<Location> for AccountId32TrapLocation {
+	fn get() -> Location {
+		let id: [u8; 32] =
+			AccountIdConversion::<[u8; 32]>::into_account_truncating(&TRAP_PALLET_ID);
+		Location::new(0, [AccountId32 { network: None, id }])
+	}
+}
+
 impl<T: Config> DropAssets for Pallet<T> {
-	fn drop_assets(origin: &Location, holding: AssetsInHolding, _context: &XcmContext) -> Weight {
+	/// Trap `holding` for `origin` and return the weight this used.
+	///
+	/// The weight of moving each asset derived from `DepositAsset` weight. On top of that,
+	/// recording each asset costs one storage read and write, and each event one storage write.
+	fn drop_assets(origin: &Location, holding: AssetsInHolding, context: &XcmContext) -> Weight {
 		if holding.is_empty() {
 			return Weight::zero();
 		}
-		let assets: Vec<Asset> = holding.assets_iter().collect();
-		// SAFETY: "forget" about any fungible imbalances so that they are not dropped/resolved
-		// here. The mirrored asset claiming operation will "recover" the imbalances by minting
-		// back into holding, effectively duplicating the imbalance and only then dropping the
-		// duplicate. As a result, total issuance doesn't change.
-		holding.fungible.into_iter().for_each(|(_, mut accounting)| {
-			accounting.forget_imbalance();
-		});
-		let versioned = VersionedAssets::from(Assets::from(assets));
-		let hash = BlakeTwo256::hash_of(&(&origin, &versioned));
-		AssetTraps::<T>::mutate(hash, |n| *n += 1);
-		Self::deposit_event(Event::AssetsTrapped {
-			hash,
-			origin: origin.clone(),
-			assets: versioned,
-		});
-		// TODO #3735: Put the real weight in there.
-		Weight::zero()
+		// Move the assets into the trap account and record each of them for `origin`. An asset the
+		// account cannot receive is burned (its credit is dropped) rather than left counted in
+		// total issuance without a balance holding it. It is recorded in the traps map all the
+		// same: it becomes claimable once the trap account is funded with it again, by the
+		// asset's issuer or through governance. Since claims can take any part of what is
+		// recorded, it doesn't block claiming the others.
+		let trap_location = T::TrapAccountLocation::get();
+		let db_weight = T::DbWeight::get();
+		let mut weight = Weight::zero();
+		let mut held: Vec<Asset> = Vec::new();
+		for single in holding.into_per_asset_holdings() {
+			// A per-asset holding is a single credit or a single non-fungible instance, which a
+			// transactor deposits entirely or not at all.
+			let assets: Vec<Asset> = single.assets_iter().collect();
+			weight.saturating_accrue(Self::trap_deposit_weight(&assets, &trap_location));
+			let recorded = assets.len() as u64;
+			weight.saturating_accrue(db_weight.reads_writes(recorded, recorded));
+			let deposit =
+				<T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::deposit_asset_with_surplus(
+					single,
+					&trap_location,
+					Some(context),
+				);
+			match deposit {
+				Ok(surplus) => {
+					weight.saturating_reduce(surplus);
+					assets.iter().for_each(|asset| Self::record_held_trap(origin, asset));
+					held.extend(assets);
+				},
+				Err((unspent, error)) => {
+					let failed: Vec<Asset> = unspent.assets_iter().collect();
+					// Dropping `unspent` burns it.
+					drop(unspent);
+					for asset in failed {
+						tracing::debug!(
+							target: "xcm::pallet_xcm::drop_assets",
+							?error, ?asset, ?trap_location,
+							"Trap account cannot receive trapped asset, burning it",
+						);
+						Self::record_held_trap(origin, &asset);
+						let hash = Self::trap_event_hash(origin, vec![asset.clone()].into());
+						Self::deposit_event(Event::AssetsTrapFailed {
+							hash,
+							origin: origin.clone(),
+							asset,
+							error,
+						});
+						weight.saturating_accrue(db_weight.writes(1));
+					}
+				},
+			}
+		}
+		if !held.is_empty() {
+			let assets = Assets::from(held);
+			Self::deposit_event(Event::AssetsTrapped {
+				hash: Self::trap_event_hash(origin, assets.clone()),
+				origin: origin.clone(),
+				assets: VersionedAssets::from(assets),
+			});
+			weight.saturating_accrue(db_weight.writes(1));
+		}
+		weight
+	}
+}
+
+impl<T: Config> Pallet<T> {
+	/// Record `asset` as trapped for `claimer`, in [`HeldAssetTraps`] if it is fungible (adding
+	/// to the amount already recorded) or in [`HeldNonFungibleAssetTraps`] if it isn't.
+	///
+	/// Keys are recorded in the current XCM version.
+	fn record_held_trap(claimer: &Location, asset: &Asset) {
+		let claimer = VersionedLocation::from(claimer.clone());
+		let id = VersionedAssetId::from(asset.id.clone());
+		match asset.fun {
+			Fungible(amount) => HeldAssetTraps::<T>::mutate(claimer, id, |held| {
+				*held = held.saturating_add(amount);
+			}),
+			NonFungible(instance) => {
+				HeldNonFungibleAssetTraps::<T>::insert((claimer, id, instance), ())
+			},
+		}
+	}
+
+	/// The weight of depositing `assets` into the trap account at `trap_location`: what the
+	/// runtime's XCM weigher charges for a `DepositAsset` instruction of exactly these assets.
+	fn trap_deposit_weight(assets: &[Asset], trap_location: &Location) -> Weight {
+		let mut deposit = Instruction::<<T as Config>::RuntimeCall>::DepositAsset {
+			assets: Definite(assets.to_vec().into()),
+			beneficiary: trap_location.clone(),
+		};
+		T::Weigher::instr_weight(&mut deposit).unwrap_or_else(|error| {
+			frame_support::defensive!(error, "weighing a `DepositAsset` of trapped assets");
+			Weight::zero()
+		})
+	}
+
+	/// The `hash` that trap events carry: the hash of `origin` and the versioned `assets`. It
+	/// identifies a trap or claim in events only; it isn't a storage key.
+	fn trap_event_hash(origin: &Location, assets: Assets) -> H256 {
+		BlakeTwo256::hash_of(&(origin, VersionedAssets::from(assets)))
+	}
+
+	/// Claim `assets` for `claimer` from the held asset traps, looking them up under keys encoded
+	/// in XCM `version`. If they can't all be claimed, returns `None` with no side-effects.
+	///
+	/// In a transactional layer, each requested asset is taken off the records of `claimer`
+	/// (fungibles up to the recorded amount, non-fungibles by instance) and withdrawn from the
+	/// trap account. If anything fails, everything is rolled back.
+	fn claim_held_assets(
+		claimer: &Location,
+		version: XcmVersion,
+		assets: &Assets,
+		context: &XcmContext,
+	) -> Option<AssetsInHolding> {
+		let claimer = VersionedLocation::from(claimer.clone()).into_version(version).ok()?;
+		let trap_location = T::TrapAccountLocation::get();
+		with_transaction(
+			|| -> TransactionOutcome<Result<Option<AssetsInHolding>, DispatchError>> {
+				let mut claimed = AssetsInHolding::new();
+				for asset in assets.inner() {
+					if Self::take_held_trap(&claimer, version, asset).is_err() {
+						return TransactionOutcome::Rollback(Ok(None));
+					}
+					let withdrawn =
+						<T::XcmExecutor as XcmAssetTransfers>::AssetTransactor::withdraw_asset(
+							asset,
+							&trap_location,
+							Some(context),
+						);
+					match withdrawn {
+						Ok(credit) => claimed.subsume_assets(credit),
+						Err(error) => {
+							tracing::debug!(
+								target: "xcm::pallet_xcm::claim_assets",
+								?asset, ?error, ?trap_location,
+								"Unable to withdraw claimed asset from the trap account",
+							);
+							// Rolling back also undoes everything.
+							return TransactionOutcome::Rollback(Ok(None));
+						},
+					}
+				}
+				TransactionOutcome::Commit(Ok(Some(claimed)))
+			},
+		)
+		.ok()
+		.flatten()
+	}
+
+	/// Take `asset` off the held asset traps recorded for `claimer`, under keys encoded in XCM
+	/// `version`. Reduce the recorded amount of a fungible asset by the claimed amount, or remove
+	/// the record of a non-fungible instance. If records don't contain enough to cover claim, it
+	/// fails with no storage side-effects.
+	fn take_held_trap(
+		claimer: &VersionedLocation,
+		version: XcmVersion,
+		asset: &Asset,
+	) -> Result<(), ()> {
+		let id = VersionedAssetId::from(asset.id.clone()).into_version(version)?;
+		match asset.fun {
+			Fungible(0) => Err(()),
+			// try_mutate_exists() will remove the entry if `held` is mutated to a `None`.
+			Fungible(amount) => HeldAssetTraps::<T>::try_mutate_exists(claimer, id, |held| {
+				let rest = held.unwrap_or(0).checked_sub(amount).ok_or(())?;
+				*held = (rest > 0).then_some(rest);
+				Ok(())
+			}),
+			NonFungible(instance) => {
+				HeldNonFungibleAssetTraps::<T>::take((claimer, id, instance)).ok_or(())
+			},
+		}
 	}
 }
 
@@ -3974,22 +4349,49 @@ impl<T: Config> ClaimAssets for Pallet<T> {
 		assets: &Assets,
 		context: &XcmContext,
 	) -> Option<AssetsInHolding> {
-		let mut versioned = VersionedAssets::from(assets.clone());
-		match ticket.unpack() {
-			(0, [GeneralIndex(i)]) => {
-				versioned = match versioned.into_version(*i as u32) {
-					Ok(v) => v,
-					Err(()) => return None,
-				}
-			},
-			(0, []) => (),
+		if assets.is_none() {
+			return None;
+		}
+		// The ticket names the XCM version the trap keys are encoded in; the current one by
+		// default.
+		let version = match ticket.unpack() {
+			(0, [GeneralIndex(i)]) => XcmVersion::try_from(*i).ok()?,
+			(0, []) => XCM_VERSION,
 			_ => return None,
 		};
+		let versioned = VersionedAssets::from(assets.clone()).into_version(version).ok()?;
 		let hash = BlakeTwo256::hash_of(&(origin.clone(), versioned.clone()));
-		match AssetTraps::<T>::get(hash) {
+		if let Some(claimed) = Self::claim_held_assets(origin, version, assets, context) {
+			Self::deposit_event(Event::AssetsClaimed {
+				hash,
+				origin: origin.clone(),
+				assets: versioned,
+			});
+			return Some(claimed);
+		}
+		// Otherwise, they may be in a trap made before the trap account existed, recorded by the
+		// hash of the exact assets.
+		Self::claim_legacy_assets(hash, origin, versioned, assets, context)
+	}
+}
+
+impl<T: Config> Pallet<T> {
+	/// Claim a trap recorded in [`LegacyAssetTraps`]: the trapped fungible amounts are still
+	/// counted in total issuance without a balance holding them, so they are minted back.
+	///
+	/// Legacy traps are deprecated and will be removed by December 2027, together with this path.
+	#[allow(deprecated)]
+	fn claim_legacy_assets(
+		hash: H256,
+		origin: &Location,
+		versioned: VersionedAssets,
+		assets: &Assets,
+		context: &XcmContext,
+	) -> Option<AssetsInHolding> {
+		match LegacyAssetTraps::<T>::get(hash) {
 			0 => return None,
-			1 => AssetTraps::<T>::remove(hash),
-			n => AssetTraps::<T>::insert(hash, n - 1),
+			1 => LegacyAssetTraps::<T>::remove(hash),
+			n => LegacyAssetTraps::<T>::insert(hash, n - 1),
 		}
 		let mut claimed = AssetsInHolding::new();
 		for asset in assets.inner() {
@@ -4004,8 +4406,7 @@ impl<T: Config> ClaimAssets for Pallet<T> {
 					//
 					// Note: This may emit Burned/Minted events even though the net issuance change
 					// is zero. The mint creates a +X imbalance, and dropping the clone resolves -X,
-					// resulting in no net change but potentially two events. This is an acceptable
-					// tradeoff for the asset trap/claim mechanism.
+					// resulting in no net change but potentially two events.
 					minted.fungible.iter().for_each(|(_, imbalance)| {
 						let to_resolve = imbalance.unsafe_clone();
 						core::mem::drop(to_resolve);
@@ -4014,7 +4415,7 @@ impl<T: Config> ClaimAssets for Pallet<T> {
 				},
 				Err(error) => tracing::debug!(
 					target: "xcm::pallet_xcm::claim_assets",
-					?asset, ?error, "Asset claimed from trap but unable to mint."
+					?asset, ?error, "Asset claimed from legacy trap but unable to mint."
 				),
 			}
 		}
@@ -4273,6 +4674,7 @@ where
 /// Note: users can authorize other locations to alias them by using
 /// `pallet_xcm::add_authorized_alias()`.
 pub struct AuthorizedAliasers<T>(PhantomData<T>);
+
 impl<L: Into<VersionedLocation> + Clone, T: Config> ContainsPair<L, L> for AuthorizedAliasers<T> {
 	fn contains(origin: &L, target: &L) -> bool {
 		let origin: VersionedLocation = origin.clone().into();
@@ -4289,6 +4691,7 @@ impl<L: Into<VersionedLocation> + Clone, T: Config> ContainsPair<L, L> for Autho
 ///
 /// May reasonably be used with `EnsureXcm`.
 pub struct IsMajorityOfBody<Prefix, Body>(PhantomData<(Prefix, Body)>);
+
 impl<Prefix: Get<Location>, Body: Get<BodyId>> Contains<Location>
 	for IsMajorityOfBody<Prefix, Body>
 {
@@ -4302,6 +4705,7 @@ impl<Prefix: Get<Location>, Body: Get<BodyId>> Contains<Location>
 ///
 /// May reasonably be used with `EnsureXcm`.
 pub struct IsVoiceOfBody<Prefix, Body>(PhantomData<(Prefix, Body)>);
+
 impl<Prefix: Get<Location>, Body: Get<BodyId>> Contains<Location> for IsVoiceOfBody<Prefix, Body> {
 	fn contains(l: &Location) -> bool {
 		let maybe_suffix = l.match_and_split(&Prefix::get());
@@ -4312,6 +4716,7 @@ impl<Prefix: Get<Location>, Body: Get<BodyId>> Contains<Location> for IsVoiceOfB
 /// `EnsureOrigin` implementation succeeding with a `Location` value to recognize and filter
 /// the `Origin::Xcm` item.
 pub struct EnsureXcm<F, L = Location>(PhantomData<(F, L)>);
+
 impl<
 		O: OriginTrait + From<Origin>,
 		F: Contains<L>,
@@ -4346,6 +4751,7 @@ where
 /// `EnsureOrigin` implementation succeeding with a `Location` value to recognize and filter
 /// the `Origin::Response` item.
 pub struct EnsureResponse<F>(PhantomData<F>);
+
 impl<O: OriginTrait + From<Origin>, F: Contains<Location>> EnsureOrigin<O> for EnsureResponse<F>
 where
 	for<'a> &'a O::PalletsOrigin: TryInto<&'a Origin>,
@@ -4370,6 +4776,7 @@ where
 /// A simple passthrough where we reuse the `Location`-typed XCM origin as the inner value of
 /// this crate's `Origin::Xcm` value.
 pub struct XcmPassthrough<RuntimeOrigin>(PhantomData<RuntimeOrigin>);
+
 impl<RuntimeOrigin: From<crate::Origin>> ConvertOrigin<RuntimeOrigin>
 	for XcmPassthrough<RuntimeOrigin>
 {

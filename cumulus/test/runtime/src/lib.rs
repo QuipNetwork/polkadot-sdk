@@ -99,6 +99,14 @@ impl_opaque_keys! {
 /// The para-id used in this runtime.
 pub const PARACHAIN_ID: u32 = 100;
 
+/// Logged by test-parachain's `--drop-first-runtime-upgrade-collation` when it drops a collation.
+///
+/// Not used by the runtime. It is here because the test node and the zombienet tests both depend
+/// on this crate.
+pub const DROPPED_UPGRADE_LOG: &str = "Dropping the first V2 runtime upgrade collation.";
+/// Logged by the same flag when the dropped V2 upgrade block is put into a V3 collation.
+pub const RESUBMITTED_UPGRADE_LOG: &str = "Dropped V2 upgrade block resubmitted as V3.";
+
 const RELAY_CHAIN_SLOT_DURATION_MILLIS: u32 = 6000;
 
 // The only difference between the three declarations below is the `spec_version`.
@@ -279,8 +287,6 @@ impl pallet_balances::Config for Runtime {
 	type ReserveIdentifier = [u8; 8];
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type RuntimeFreezeReason = RuntimeFreezeReason;
-	type FreezeIdentifier = ();
-	type MaxFreezes = ConstU32<0>;
 	type DoneSlashHandler = ();
 }
 
@@ -315,19 +321,19 @@ impl pallet_glutton::Config for Runtime {
 
 /// Scheduling-info verifier used by `cumulus-test-runtime`.
 ///
-/// Accepts any signature; `V3_SCHEDULING_ENABLED` is gated on the `v3-descriptor` cargo
-/// feature so the test runtime can flip V3 scheduling on without needing a runtime upgrade
-/// per build.
-pub struct NoVerification;
+/// Delegates to the production [`cumulus_pallet_aura_ext::AuraSchedulingVerifier`];
+/// `V3_SCHEDULING_ENABLED` is gated on the `v3-descriptor` cargo feature so the test runtime
+/// can flip V3 scheduling on without needing a runtime upgrade per build.
+pub struct SchedulingVerifier;
 
-impl VerifySchedulingSignature for NoVerification {
+impl VerifySchedulingSignature for SchedulingVerifier {
 	const V3_SCHEDULING_ENABLED: bool = SCHEDULING_V3_ENABLED;
 
 	fn verify(
-		_signed_info: &cumulus_primitives_core::SignedSchedulingInfo,
-		_relay_slot: cumulus_primitives_core::relay_chain::Slot,
+		signed_info: &cumulus_primitives_core::SignedSchedulingInfo,
+		relay_slot: cumulus_primitives_core::relay_chain::Slot,
 	) -> bool {
-		true
+		cumulus_pallet_aura_ext::AuraSchedulingVerifier::<Runtime>::verify(signed_info, relay_slot)
 	}
 }
 
@@ -352,7 +358,8 @@ impl cumulus_pallet_parachain_system::Config for Runtime {
 		cumulus_pallet_parachain_system::RelayNumberMonotonicallyIncreases;
 	type ConsensusHook = ConsensusHook;
 	type RelayParentOffset = ConstU32<{ relay_parent_offset() }>;
-	type SchedulingSignatureVerifier = NoVerification;
+	type SchedulingSignatureVerifier = SchedulingVerifier;
+	type ConsumptionRecordSource = ();
 }
 
 impl parachain_info::Config for Runtime {}

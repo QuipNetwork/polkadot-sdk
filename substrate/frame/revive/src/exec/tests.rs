@@ -22,8 +22,11 @@
 /// a VM binary code.
 use super::*;
 use crate::{
-	AddressMapper, Error, HoldReason, Pallet, ReentrancyProtection,
-	access_list::{MAX_ACCESS_LIST_ENTRIES, MAX_INLINE_KEY_LEN, StorageOp, Warmth},
+	AddressMapper, CallProtections, Error, HoldReason, Pallet, ReentrancyProtection,
+	access_list::{
+		CallItems, CallWarmth, CodeLoadItems, CodeLoadWarmth, MAX_ACCESS_LIST_ENTRIES,
+		MAX_INLINE_KEY_LEN, StorageOp, Summarized, TransferItems, TransferWarmth, Warmth,
+	},
 	exec::ExportedFunction::*,
 	metering::TransactionMeter,
 	test_utils::*,
@@ -252,8 +255,9 @@ fn transfer_works() {
 			&BOB,
 			Pallet::<Test>::convert_native_to_evm(value),
 			Preservation::Preserve,
-			&mut meter,
+			Some(&mut meter),
 			&ExecConfig::new_substrate_tx(),
+			false,
 		)
 		.unwrap();
 
@@ -295,8 +299,9 @@ fn transfer_to_nonexistent_account_works() {
 			&CHARLIE,
 			evm_value,
 			Preservation::Preserve,
-			&mut meter,
+			Some(&mut meter),
 			&ExecConfig::new_substrate_tx(),
+			false,
 		));
 		assert_eq!(get_balance(&ALICE), ed);
 		assert_eq!(get_balance(&BOB), ed);
@@ -312,8 +317,9 @@ fn transfer_to_nonexistent_account_works() {
 				&DJANGO,
 				evm_value,
 				Preservation::Preserve,
-				&mut meter,
+				Some(&mut meter),
 				&ExecConfig::new_substrate_tx(),
+				false,
 			),
 			<Error<Test>>::StorageDepositNotEnoughFunds,
 		);
@@ -328,8 +334,9 @@ fn transfer_to_nonexistent_account_works() {
 				&EVE,
 				evm_value,
 				Preservation::Preserve,
-				&mut meter,
+				Some(&mut meter),
 				&ExecConfig::new_substrate_tx(),
+				false,
 			),
 			<Error<Test>>::TransferFailed
 		);
@@ -370,8 +377,9 @@ fn transfer_to_existing_account_below_the_ed_is_topped_up() {
 				to,
 				value,
 				Preservation::Preserve,
-				&mut meter,
+				Some(&mut meter),
 				&config,
+				false,
 			);
 			let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
 			(result, charged, 100 * ed - get_balance(&ALICE))
@@ -463,6 +471,147 @@ fn transfer_to_existing_account_below_the_ed_is_topped_up() {
 	});
 }
 
+/// A transfer from ALICE with a fresh meter: the result, the deposit charged and what ALICE paid.
+fn qui_2810_transfer(
+	to: &AccountIdOf<Test>,
+	value: U256,
+) -> (Result<bool, DispatchError>, StorageDeposit<u128>, u128) {
+	let ed = <Test as Config>::Currency::minimum_balance();
+	let origin = Origin::from_account_id(ALICE);
+	let config = ExecConfig::new_substrate_tx();
+	let mut meter =
+		TransactionMeter::<Test>::new_from_limits(Default::default(), u128::MAX).unwrap();
+	set_balance(&ALICE, 100 * ed);
+	let result = MockStack::transfer(
+		&origin,
+		&ALICE,
+		to,
+		value,
+		Preservation::Preserve,
+		Some(&mut meter),
+		&config,
+		false,
+	);
+	let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
+	(result, charged, 100 * ed - get_balance(&ALICE))
+}
+
+#[test]
+fn transfer_to_sufficient_only_account_below_the_ed_is_topped_up() {
+	// QUI-2810's rule for an account outside revive's frame lifecycle (step B, C1): an account
+	// that exists on sufficient references alone, with no native balance, gets the ED top-up when
+	// free balance plus the native value stays below the ED (upstream #14151 would send the plain
+	// transfer and let the currency refuse it), and none when it reaches the ED.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let sufficient_only = |who: &AccountIdOf<Test>| {
+			System::inc_sufficients(who);
+			let account = frame_system::Account::<Test>::get(who);
+			assert_eq!((account.providers, account.sufficients), (0, 1));
+			assert_eq!(<Test as Config>::Currency::total_balance(who), 0);
+		};
+
+		sufficient_only(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed - 1, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed - 1));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		sufficient_only(&CHARLIE);
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&CHARLIE, native(ed));
+		assert_eq!(result, Ok(false));
+		assert_eq!(get_balance(&CHARLIE), ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed));
+	});
+}
+
+#[test]
+fn accounts_of_the_frame_lifecycle_follow_the_upstream_ed_predicate() {
+	// Step B, C1: an account revive's frame lifecycle gives a provider keeps stable2612's #14151
+	// predicate. It gets the ED from the origin while its free balance is below the ED, even when
+	// the value alone would reach it, where an ordinary account (QUI-2810) would not.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let empty_with_provider = |who: &AccountIdOf<Test>| {
+			set_balance(who, 0);
+			System::inc_providers(who);
+			assert!(System::account_exists(who));
+			assert_eq!(get_balance(who), 0);
+		};
+
+		// An existing contract whose balance is below the ED, sent the ED.
+		place_contract(&BOB, H256::repeat_byte(0xb0));
+		empty_with_provider(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A precompile account in the same state.
+		let precompile = <Test as Config>::AddressMapper::to_account_id(&H160::from_low_u64_be(1));
+		empty_with_provider(&precompile);
+		assert!(MockStack::needs_ed_from_origin(&precompile, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&precompile, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A contract created in this transaction: its constructor frame gave it a provider
+		// before its value arrives.
+		empty_with_provider(&CHARLIE);
+		assert!(MockStack::needs_ed_from_origin(&CHARLIE, ed, true));
+		// The same account outside the frame lifecycle follows QUI-2810: the ED alone suffices.
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+
+		// A contract terminated earlier in this transaction is only deleted when the transaction
+		// ends, so it is still a contract and keeps the upstream predicate.
+		place_contract(&DJANGO, H256::repeat_byte(0xd0));
+		empty_with_provider(&DJANGO);
+		assert!(MockStack::needs_ed_from_origin(&DJANGO, ed, false));
+	});
+}
+
+#[test]
+fn the_ed_decision_matches_the_transfer_in_every_case() {
+	// Weight-path parity (step B, C1): `transfer_needs_ed` and the frame charge decide by
+	// `needs_ed_from_origin`; the transfer pays the ED exactly when it says so.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let cases: Vec<(AccountIdOf<Test>, u128, &str)> = {
+			// An empty account kept by a provider (QUI-2810), receiving below and at the ED.
+			System::inc_providers(&BOB);
+			let eve = AccountId32::new([5u8; 32]);
+			System::inc_providers(&eve);
+			// An existing contract below the ED (upstream).
+			place_contract(&CHARLIE, H256::repeat_byte(0xc0));
+			set_balance(&CHARLIE, 0);
+			System::inc_providers(&CHARLIE);
+			let frank = AccountId32::new([6u8; 32]);
+			System::inc_sufficients(&frank);
+			vec![
+				(BOB, ed - 1, "provider-kept, below"),
+				(eve, ed, "provider-kept, at the ED"),
+				(CHARLIE, ed, "contract, at the ED"),
+				(DJANGO, ed, "does not exist"),
+				(frank, ed - 1, "sufficient-only, below"),
+			]
+		};
+		for (who, value, case) in cases {
+			let decided = MockStack::needs_ed_from_origin(&who, value, false);
+			let (result, charged, _) = qui_2810_transfer(&who, native(value));
+			assert_eq!(result, Ok(decided), "{case}");
+			let expected =
+				if decided { StorageDeposit::Charge(ed) } else { StorageDeposit::Charge(0) };
+			assert_eq!(charged, expected, "{case}");
+		}
+	});
+}
+
 #[test]
 fn correct_transfer_on_call() {
 	let value = 55;
@@ -507,7 +656,12 @@ fn correct_transfer_on_delegate_call() {
 
 	let delegate_ch = MockLoader::insert(Call, move |ctx, _| {
 		assert_eq!(ctx.ext.value_transferred(), evm_value);
-		ctx.ext.delegate_call(&Default::default(), CHARLIE_ADDR, Vec::new())?;
+		ctx.ext.delegate_call(
+			&Default::default(),
+			CHARLIE_ADDR,
+			Vec::new(),
+			CallProtections::none(),
+		)?;
 		Ok(ExecReturnValue { flags: ReturnFlags::empty(), data: Vec::new() })
 	});
 
@@ -540,7 +694,12 @@ fn delegate_call_missing_contract() {
 	});
 
 	let delegate_ch = MockLoader::insert(Call, move |ctx, _| {
-		ctx.ext.delegate_call(&Default::default(), CHARLIE_ADDR, Vec::new())?;
+		ctx.ext.delegate_call(
+			&Default::default(),
+			CHARLIE_ADDR,
+			Vec::new(),
+			CallProtections::none(),
+		)?;
 		Ok(ExecReturnValue { flags: ReturnFlags::empty(), data: Vec::new() })
 	});
 
@@ -626,8 +785,9 @@ fn balance_too_low() {
 			&dest,
 			Pallet::<Test>::convert_native_to_evm(100u128).as_u64().into(),
 			Preservation::Preserve,
-			&mut meter,
+			Some(&mut meter),
 			&ExecConfig::new_substrate_tx(),
+			false,
 		);
 
 		assert_eq!(result, Err(Error::<Test>::TransferFailed.into()));
@@ -766,8 +926,7 @@ fn max_depth() {
 			&BOB_ADDR,
 			U256::zero(),
 			vec![],
-			ReentrancyProtection::AllowReentry,
-			false,
+			CallProtections::none(),
 		);
 
 		ReachedBottom::mutate(|reached_bottom| {
@@ -827,8 +986,7 @@ fn caller_returns_proper_values() {
 				&CHARLIE_ADDR,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false
+				CallProtections::none(),
 			),
 			Ok(_)
 		);
@@ -889,8 +1047,7 @@ fn origin_returns_proper_values() {
 				&CHARLIE_ADDR,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false
+				CallProtections::none(),
 			),
 			Ok(_)
 		);
@@ -1035,14 +1192,7 @@ fn caller_is_origin_returns_proper_values() {
 		assert!(ctx.ext.caller_is_origin(false));
 		// BOB calls CHARLIE
 		ctx.ext
-			.call(
-				&Default::default(),
-				&CHARLIE_ADDR,
-				U256::zero(),
-				vec![],
-				ReentrancyProtection::AllowReentry,
-				false,
-			)
+			.call(&Default::default(), &CHARLIE_ADDR, U256::zero(), vec![], CallProtections::none())
 			.map(|_| ctx.ext.last_frame_output().clone())
 	});
 
@@ -1127,14 +1277,7 @@ fn root_caller_succeeds_with_consecutive_calls() {
 		assert!(ctx.ext.caller_is_root(false));
 		// BOB calls CHARLIE.
 		ctx.ext
-			.call(
-				&Default::default(),
-				&CHARLIE_ADDR,
-				U256::zero(),
-				vec![],
-				ReentrancyProtection::AllowReentry,
-				false,
-			)
+			.call(&Default::default(), &CHARLIE_ADDR, U256::zero(), vec![], CallProtections::none())
 			.map(|_| ctx.ext.last_frame_output().clone())
 	});
 
@@ -1169,8 +1312,7 @@ fn address_returns_proper_values() {
 				&CHARLIE_ADDR,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false
+				CallProtections::none(),
 			),
 			Ok(_)
 		);
@@ -1350,7 +1492,7 @@ fn instantiation_from_contract() {
 			place_contract(&BOB, instantiator_ch);
 			let origin = Origin::from_account_id(ALICE);
 			let mut meter =
-				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, min_balance * 10).unwrap();
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, min_balance * 100).unwrap();
 
 			assert_matches!(
 				MockStack::run_call(
@@ -1396,8 +1538,7 @@ fn reentrant_instantiate_at_same_address_is_rejected() {
 				&BOB_ADDR,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false,
+				CallProtections::none(),
 			)
 			.unwrap();
 		exec_success()
@@ -1551,6 +1692,241 @@ fn termination_from_instantiate_succeeds() {
 		});
 }
 
+/// Step B C1 (codex R8): a termination payout to a contract still in its constructor follows
+/// the upstream ED predicate, like every account revive's frame lifecycle provides for. X is
+/// instantiated without value, so it holds a provider but no ED. X's constructor calls the
+/// existing contract W, which instantiates Y with value. Y terminates in the same transaction,
+/// naming X as the beneficiary: X is not yet a stored contract, but it was created in this
+/// transaction. The origin pays X's ED on top of Y's balance.
+#[test]
+fn a_termination_payout_to_a_contract_under_construction_gets_the_ed() {
+	let sent = Rc::new(RefCell::new(None::<U256>));
+	let y_ch = MockLoader::insert(Constructor, {
+		let sent = Rc::clone(&sent);
+		move |ctx, _| {
+			let x_addr = H160::from_slice(&ctx.input_data[..20]);
+			*sent.borrow_mut() = Some(ctx.ext.balance());
+			let _ = ctx.ext.terminate_if_same_tx(&x_addr)?;
+			exec_success()
+		}
+	});
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		ctx.ext.instantiate(
+			&CallResources::NoLimits,
+			Code::Existing(y_ch),
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			ctx.input_data.clone(),
+			Some(&[1; 32]),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			let sent = sent.borrow().expect("Y ran");
+			let (sent, dust) =
+				BalanceWithDust::<u128>::from_value::<Test>(sent).unwrap().deconstruct();
+			assert_eq!(dust, 0);
+			assert!(sent >= ed, "Y sends at least the ED: {sent}");
+			assert_eq!(get_balance(&x), sent + ed, "the origin pays X's ED on top");
+		});
+}
+
+/// Step B C1 (codex R8): a value call to a contract still in its constructor (not yet a stored
+/// contract, so the call is a plain transfer) follows the upstream ED predicate too. X is
+/// instantiated without value; its constructor calls the existing contract W, which sends value
+/// back to X. The origin pays X's ED on top.
+#[test]
+fn a_value_call_to_a_contract_under_construction_gets_the_ed() {
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let x_addr = H160::from_slice(&ctx.input_data[..20]);
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&x_addr,
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			assert_eq!(get_balance(&x), 3 * ed + ed, "the origin pays X's ED on top");
+		});
+}
+
+// Step B C1, claude_reviewer R8 C1-a (adopted from its probe).
+// Value that reaches a contract still in its constructor (zero constructor value). Revive's frame
+// lifecycle gave the account its provider before any value arrived, so stable2612's #14151
+// predicate has the origin pay its ED and the contract ends with the value plus the ED. Three
+// routes deliver the same value from the existing contract CHARLIE (free 3 ED, 2 ED spendable):
+//   1. CHARLIE SELFDESTRUCTs to its caller (`terminate_if_same_tx`);
+//   2. CHARLIE calls its caller back with that value (a plain transfer: no stored info yet);
+//   3. CHARLIE calls DJANGO, which terminates its caller CHARLIE to it (`terminate_caller`).
+fn deliver_to_a_contract_under_construction(route: u8) -> (u128, u128) {
+	let killer_ch = MockLoader::insert(Call, move |ctx, _| {
+		let caller = ctx.ext.caller().account_id().unwrap().clone();
+		let caller_addr = <Test as Config>::AddressMapper::to_address(&caller);
+		match route {
+			1 => {
+				let _ = ctx.ext.terminate_if_same_tx(&caller_addr)?;
+			},
+			2 => {
+				let value = Pallet::<Test>::evm_balance(&ctx.ext.address());
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&caller_addr,
+					value,
+					vec![],
+					CallProtections::none(),
+				)?;
+			},
+			_ => {
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&DJANGO_ADDR,
+					U256::zero(),
+					caller_addr.as_bytes().to_vec(),
+					CallProtections::none(),
+				)?;
+			},
+		}
+		exec_success()
+	});
+	let terminator_ch = MockLoader::insert(Call, |ctx, _| {
+		let beneficiary = H160::from_slice(&ctx.input_data);
+		ctx.ext.terminate_caller(&beneficiary)?;
+		exec_success()
+	});
+	let ctor_ch = MockLoader::insert(Constructor, |ctx, _| {
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let mut out = (0, 0);
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, killer_ch);
+			set_balance(&CHARLIE, 3 * ed);
+			place_contract(&DJANGO, terminator_ch);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(ctor_ch, &mut meter).unwrap();
+			let (addr, output) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[7; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			assert!(!output.did_revert());
+			let b = <Test as Config>::AddressMapper::to_account_id(&addr);
+			out = (get_balance(&b), ed);
+		});
+	out
+}
+
+#[test]
+fn selfdestruct_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(1);
+	assert_eq!(free, 3 * ed, "SELFDESTRUCT route: the constructing contract's ED");
+}
+
+#[test]
+fn value_call_back_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(2);
+	assert_eq!(free, 3 * ed, "value-call route: the constructing contract's ED");
+}
+
+#[test]
+fn terminate_caller_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(3);
+	assert_eq!(free, 3 * ed, "terminate_caller route: the constructing contract's ED");
+}
+
 #[test]
 fn in_memory_changes_not_discarded() {
 	// Call stack: BOB -> CHARLIE (trap) -> BOB' (success)
@@ -1573,8 +1949,7 @@ fn in_memory_changes_not_discarded() {
 						&CHARLIE_ADDR,
 						U256::zero(),
 						vec![],
-						ReentrancyProtection::AllowReentry,
-						false
+						CallProtections::none(),
 					)
 					.map(|_| ctx.ext.last_frame_output().clone()),
 				exec_trapped()
@@ -1591,8 +1966,7 @@ fn in_memory_changes_not_discarded() {
 					&BOB_ADDR,
 					U256::zero(),
 					vec![99],
-					ReentrancyProtection::AllowReentry,
-					false
+					CallProtections::none(),
 				)
 				.is_ok()
 		);
@@ -1622,8 +1996,7 @@ fn in_memory_changes_not_discarded() {
 fn bank_after_invalidate_loads_cache_for_refund_pro_rating() {
 	// Exercises a banked refund: self-reenter, `charge_storage` a removal (no cache reload),
 	// self-reenter again. The second bank fires on an invalidated frame; `load()` reloads so
-	// the removal's pro-rata refund is applied. 30 bytes (not 1) so the refund doesn't round
-	// to 0.
+	// the removal's pro-rata refund is applied.
 	let code_bob = MockLoader::insert(Call, |ctx, _| {
 		if ctx.input_data[0] == 0 {
 			ctx.ext.set_storage(&Key::Fix([1; 32]), Some(vec![1, 2, 3]), false).unwrap();
@@ -1632,8 +2005,7 @@ fn bank_after_invalidate_loads_cache_for_refund_pro_rating() {
 				&BOB_ADDR,
 				U256::zero(),
 				vec![1],
-				ReentrancyProtection::AllowReentry,
-				false,
+				CallProtections::none(),
 			));
 			ctx.ext
 				.charge_storage(&Diff { bytes_removed: 30, ..Default::default() })
@@ -1643,8 +2015,7 @@ fn bank_after_invalidate_loads_cache_for_refund_pro_rating() {
 				&BOB_ADDR,
 				U256::zero(),
 				vec![1],
-				ReentrancyProtection::AllowReentry,
-				false,
+				CallProtections::none(),
 			));
 		}
 		exec_success()
@@ -1669,9 +2040,9 @@ fn bank_after_invalidate_loads_cache_for_refund_pro_rating() {
 		));
 		meter.execute_postponed_deposits(&origin, &exec_config).unwrap();
 
-		// K1 = 35 bytes → deposit 37; 30-byte removal refunds floor(30/35 * 35) = 29 → net 8.
+		// K1 = 35 bytes → deposit 37; 30-byte removal refunds 30/35 of 35 = 30 → net 7.
 		let charged = min_balance * 1000 - get_balance(&ALICE);
-		assert_eq!(charged, 8, "banked removal refund not applied: expected net deposit 8");
+		assert_eq!(charged, 7, "banked removal refund not applied: expected net deposit 7");
 	});
 }
 
@@ -1690,8 +2061,7 @@ fn recursive_call_during_constructor_is_balance_transfer() {
 			&addr,
 			(balance - 1).into(),
 			vec![],
-			ReentrancyProtection::AllowReentry,
-			false
+			CallProtections::none(),
 		));
 
 		// Should also work with call data set as it is ignored when no
@@ -1701,8 +2071,7 @@ fn recursive_call_during_constructor_is_balance_transfer() {
 			&addr,
 			1u32.into(),
 			vec![1, 2, 3, 4],
-			ReentrancyProtection::AllowReentry,
-			false
+			CallProtections::none(),
 		));
 		exec_success()
 	});
@@ -1746,8 +2115,7 @@ fn cannot_send_more_balance_than_available_to_self() {
 				&addr,
 				(balance + 1).into(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false
+				CallProtections::none(),
 			),
 			<Error<Test>>::TransferFailed,
 		);
@@ -1786,8 +2154,11 @@ fn call_reentry_direct_recursion() {
 				&dest,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::Strict,
-				false,
+				CallProtections {
+					reentrancy: ReentrancyProtection::Strict,
+					read_only: false,
+					stipend_limited: false,
+				},
 			)
 			.map(|_| ctx.ext.last_frame_output().clone())
 	});
@@ -1836,8 +2207,11 @@ fn call_deny_reentry() {
 					&CHARLIE_ADDR,
 					U256::zero(),
 					vec![],
-					ReentrancyProtection::Strict,
-					false,
+					CallProtections {
+						reentrancy: ReentrancyProtection::Strict,
+						read_only: false,
+						stipend_limited: false,
+					},
 				)
 				.map(|_| ctx.ext.last_frame_output().clone())
 		} else {
@@ -1848,14 +2222,7 @@ fn call_deny_reentry() {
 	// call BOB with input set to '1'
 	let code_charlie = MockLoader::insert(Call, |ctx, _| {
 		ctx.ext
-			.call(
-				&Default::default(),
-				&BOB_ADDR,
-				U256::zero(),
-				vec![1],
-				ReentrancyProtection::AllowReentry,
-				false,
-			)
+			.call(&Default::default(), &BOB_ADDR, U256::zero(), vec![1], CallProtections::none())
 			.map(|_| ctx.ext.last_frame_output().clone())
 	});
 
@@ -1878,6 +2245,79 @@ fn call_deny_reentry() {
 			.map_err(|e| e.error),
 			<Error<Test>>::ReentranceDenied,
 		);
+	});
+}
+
+#[test]
+fn chain_delegated_call_does_not_leak_strict_reentry() {
+	// A `Strict` call flips the caller's `allows_reentry` to `false` before pushing the new
+	// frame. When frame creation fails (here: chained delegation traps in `new_frame`), the
+	// trailing reset must still run or the caller's frame stays at `false`, denying later
+	// cross-contract callbacks.
+	let code_bob = MockLoader::insert(Call, |ctx, _| {
+		match ctx.input_data[0] {
+			0 => {
+				// Strict call into chain-delegated DJANGO → traps in `new_frame`.
+				assert_err!(
+					ctx.ext
+						.call(
+							&Default::default(),
+							&DJANGO_ADDR,
+							U256::zero(),
+							vec![],
+							CallProtections {
+								reentrancy: ReentrancyProtection::Strict,
+								read_only: false,
+								stipend_limited: false,
+							},
+						)
+						.map_err(|e| e.error),
+					<Error<Test>>::ContractTrapped
+				);
+
+				// CHARLIE will call BOB back; succeeds iff BOB's `allows_reentry` is still true.
+				ctx.ext
+					.call(
+						&Default::default(),
+						&CHARLIE_ADDR,
+						U256::zero(),
+						vec![],
+						CallProtections::none(),
+					)
+					.map(|_| ctx.ext.last_frame_output().clone())
+			},
+			_ => exec_success(),
+		}
+	});
+
+	let code_charlie = MockLoader::insert(Call, |ctx, _| {
+		ctx.ext
+			.call(&Default::default(), &BOB_ADDR, U256::zero(), vec![1], CallProtections::none())
+			.map(|_| ctx.ext.last_frame_output().clone())
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&BOB, code_bob);
+		place_contract(&CHARLIE, code_charlie);
+
+		// DJANGO -> EVE -> any addr: a call to DJANGO is a chained delegation.
+		let eve_target = H160::from([0x99; 20]);
+		crate::storage::AccountInfo::<Test>::set_delegation(&EVE_ADDR, Some(eve_target), &ALICE)
+			.unwrap();
+		crate::storage::AccountInfo::<Test>::set_delegation(&DJANGO_ADDR, Some(EVE_ADDR), &ALICE)
+			.unwrap();
+
+		let origin = Origin::from_account_id(ALICE);
+		let mut meter = TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, 0).unwrap();
+
+		assert_ok!(MockStack::run_call(
+			origin,
+			BOB_ADDR,
+			&mut meter,
+			U256::zero(),
+			vec![0],
+			&ExecConfig::new_substrate_tx(),
+		));
 	});
 }
 
@@ -1961,8 +2401,11 @@ fn nonce() {
 				&addr,
 				U256::zero(),
 				vec![],
-				ReentrancyProtection::Strict,
-				false,
+				CallProtections {
+					reentrancy: ReentrancyProtection::Strict,
+					read_only: false,
+					stipend_limited: false,
+				},
 			)
 			.unwrap();
 
@@ -2105,6 +2548,184 @@ fn set_storage_works() {
 			vec![],
 			&ExecConfig::new_substrate_tx(),
 		));
+	});
+}
+
+#[test]
+fn persistent_state_changes_are_denied_in_a_stipend_limited_frame() {
+	let dummy_ch = MockLoader::insert(Constructor, |_, _| exec_success());
+	let charlie_ch = MockLoader::insert(Call, move |ctx, _| {
+		assert_eq!(
+			ctx.ext.set_storage(&Key::Fix([1; 32]), Some(vec![1]), false),
+			Err(Error::<Test>::OutOfGas.into()),
+			"a stipend-limited callee should not write persistent storage"
+		);
+		assert_eq!(
+			ctx.ext.set_transient_storage(&Key::Fix([1; 32]), Some(vec![1]), false),
+			Ok(WriteOutcome::New),
+			"a stipend-limited callee should still write transient storage"
+		);
+		assert_eq!(
+			ctx.ext.call(
+				&CallResources::NoLimits,
+				&ALICE_ADDR,
+				U256::one(),
+				vec![],
+				CallProtections::none()
+			),
+			Err(Error::<Test>::OutOfGas.into()),
+			"a stipend-limited callee should not move value"
+		);
+		assert_eq!(
+			ctx.ext.instantiate(
+				&CallResources::NoLimits,
+				Code::Existing(dummy_ch),
+				U256::zero(),
+				vec![],
+				Some(&[0; 32])
+			),
+			Err(Error::<Test>::OutOfGas.into()),
+			"a stipend-limited callee should not create a contract"
+		);
+		exec_success()
+	});
+	let bob_ch = MockLoader::insert(Call, |ctx, _| {
+		assert_ok!(ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			vec![],
+			CallProtections {
+				reentrancy: ReentrancyProtection::AllowReentry,
+				read_only: false,
+				stipend_limited: true,
+			},
+		));
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.build()
+		.execute_with(|| {
+			place_contract(&BOB, bob_ch);
+			place_contract(&CHARLIE, charlie_ch);
+			run_root_call(BOB_ADDR, vec![]);
+		});
+}
+
+#[test]
+fn state_changes_are_denied_in_a_read_only_frame() {
+	fn send_value_to_recipients(
+		ext: &mut MockStack<'_>,
+		protections: CallProtections,
+	) -> Vec<(&'static str, Result<(), ExecError>)> {
+		[(DJANGO_ADDR, "a contract"), (ALICE_ADDR, "an account without code")]
+			.into_iter()
+			.map(|(dest, recipient)| {
+				let result =
+					ext.call(&CallResources::NoLimits, &dest, U256::one(), vec![], protections);
+				(recipient, result)
+			})
+			.collect()
+	}
+
+	let dummy_ch = MockLoader::insert(Constructor, |_, _| exec_success());
+	let django_ch = MockLoader::insert(Call, |_, _| exec_success());
+	let charlie_ch = MockLoader::insert(Call, move |ctx, _| {
+		assert_eq!(
+			ctx.ext.set_storage(&Key::Fix([1; 32]), Some(vec![1]), false),
+			Err(Error::<Test>::StateChangeDenied.into()),
+			"a read-only callee should not write persistent storage"
+		);
+		assert_eq!(
+			ctx.ext.set_transient_storage(&Key::Fix([1; 32]), Some(vec![1]), false),
+			Err(Error::<Test>::StateChangeDenied.into()),
+			"a read-only callee should not write transient storage"
+		);
+
+		assert_eq!(
+			ctx.ext.instantiate(
+				&CallResources::NoLimits,
+				Code::Existing(dummy_ch),
+				U256::zero(),
+				vec![],
+				Some(&[0; 32])
+			),
+			Err(Error::<Test>::StateChangeDenied.into()),
+			"a read-only callee should not create a contract"
+		);
+		assert_eq!(
+			ctx.ext.terminate_caller(&ALICE_ADDR),
+			Err(Error::<Test>::StateChangeDenied.into()),
+			"a read-only callee should not terminate its caller"
+		);
+		for (recipient, result) in send_value_to_recipients(ctx.ext, CallProtections::none()) {
+			assert_eq!(
+				result,
+				Err(Error::<Test>::StateChangeDenied.into()),
+				"a read-only callee should not send value to {recipient}"
+			);
+		}
+		exec_success()
+	});
+	let bob_ch = MockLoader::insert(Call, |ctx, _| {
+		let protections = CallProtections { read_only: true, ..CallProtections::none() };
+		for (recipient, result) in send_value_to_recipients(ctx.ext, protections) {
+			assert_eq!(
+				result,
+				Err(Error::<Test>::StateChangeDenied.into()),
+				"a call with `read_only` set should not carry value to {recipient}"
+			);
+		}
+		// A frame that is also stipend-limited must still report the read-only denial.
+		for stipend_limited in [false, true] {
+			assert_ok!(ctx.ext.call(
+				&CallResources::NoLimits,
+				&CHARLIE_ADDR,
+				U256::zero(),
+				vec![],
+				CallProtections {
+					reentrancy: ReentrancyProtection::AllowReentry,
+					read_only: true,
+					stipend_limited,
+				},
+			));
+		}
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.build()
+		.execute_with(|| {
+			place_contract(&BOB, bob_ch);
+			place_contract(&CHARLIE, charlie_ch);
+			place_contract(&DJANGO, django_ch);
+			run_root_call(BOB_ADDR, vec![]);
+		});
+}
+
+#[test]
+fn read_only_call_without_value_to_an_account_without_code_succeeds() {
+	let bob_ch = MockLoader::insert(Call, |ctx, _| {
+		assert_ok!(ctx.ext.call(
+			&CallResources::NoLimits,
+			&ALICE_ADDR,
+			U256::zero(),
+			vec![],
+			CallProtections {
+				reentrancy: ReentrancyProtection::AllowReentry,
+				read_only: true,
+				stipend_limited: false,
+			},
+		));
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&BOB, bob_ch);
+		run_root_call(BOB_ADDR, vec![]);
 	});
 }
 
@@ -2474,8 +3095,7 @@ fn get_transient_storage_works() {
 						&CHARLIE_ADDR,
 						U256::zero(),
 						vec![],
-						ReentrancyProtection::AllowReentry,
-						false,
+						CallProtections::none(),
 					)
 					.map(|_| ctx.ext.last_frame_output().clone()),
 				exec_success()
@@ -2503,8 +3123,7 @@ fn get_transient_storage_works() {
 					&BOB_ADDR,
 					U256::zero(),
 					vec![99],
-					ReentrancyProtection::AllowReentry,
-					false
+					CallProtections::none(),
 				)
 				.is_ok()
 		);
@@ -2585,8 +3204,7 @@ fn rollback_transient_storage_works() {
 						&CHARLIE_ADDR,
 						U256::zero(),
 						vec![],
-						ReentrancyProtection::AllowReentry,
-						false
+						CallProtections::none(),
 					)
 					.map(|_| ctx.ext.last_frame_output().clone()),
 				exec_trapped()
@@ -2610,8 +3228,7 @@ fn rollback_transient_storage_works() {
 					&BOB_ADDR,
 					U256::zero(),
 					vec![99],
-					ReentrancyProtection::AllowReentry,
-					false
+					CallProtections::none(),
 				)
 				.is_ok()
 		);
@@ -2698,8 +3315,7 @@ fn last_frame_output_works_on_instantiate() {
 					&address,
 					Pallet::<Test>::convert_native_to_evm(1),
 					vec![],
-					ReentrancyProtection::AllowReentry,
-					false,
+					CallProtections::none(),
 				)
 				.unwrap();
 			assert_eq!(ctx.ext.last_frame_output(), &Default::default());
@@ -2766,8 +3382,7 @@ fn last_frame_output_works_on_nested_call() {
 					&CHARLIE_ADDR,
 					U256::zero(),
 					vec![],
-					ReentrancyProtection::AllowReentry,
-					false,
+					CallProtections::none(),
 				)
 				.unwrap();
 			assert_eq!(
@@ -2792,8 +3407,7 @@ fn last_frame_output_works_on_nested_call() {
 					&BOB_ADDR,
 					U256::zero(),
 					vec![99],
-					ReentrancyProtection::AllowReentry,
-					false
+					CallProtections::none(),
 				)
 				.is_ok()
 		);
@@ -2837,8 +3451,7 @@ fn last_frame_output_is_always_reset() {
 				&H160::zero(),
 				U256::max_value(),
 				vec![],
-				ReentrancyProtection::AllowReentry,
-				false,
+				CallProtections::none(),
 			),
 			Err(Error::<Test>::BalanceConversionFailed.into())
 		);
@@ -2849,7 +3462,8 @@ fn last_frame_output_is_always_reset() {
 		assert_ok!(ctx.ext.delegate_call(
 			&Default::default(),
 			H160([0xff; 20]),
-			Default::default()
+			Default::default(),
+			CallProtections::none()
 		));
 		assert_eq!(ctx.ext.last_frame_output(), &Default::default());
 
@@ -2958,8 +3572,7 @@ fn correct_immutable_data_in_delegate_call() {
 					&CHARLIE_ADDR,
 					U256::zero(),
 					vec![],
-					ReentrancyProtection::AllowReentry,
-					false,
+					CallProtections::none(),
 				)
 				.map(|_| ctx.ext.last_frame_output().data.clone()),
 			Ok(vec![2]),
@@ -2967,11 +3580,14 @@ fn correct_immutable_data_in_delegate_call() {
 
 		// Also in a delegate call, we should witness the callee immutable data
 		assert_eq!(
-			ctx.ext.delegate_call(&Default::default(), CHARLIE_ADDR, Vec::new()).map(|_| ctx
-				.ext
-				.last_frame_output()
-				.data
-				.clone()),
+			ctx.ext
+				.delegate_call(
+					&Default::default(),
+					CHARLIE_ADDR,
+					Vec::new(),
+					CallProtections::none()
+				)
+				.map(|_| ctx.ext.last_frame_output().data.clone()),
 			Ok(vec![2])
 		);
 
@@ -3179,7 +3795,12 @@ fn delegatecall_tracer_reports_correct_addresses() {
 	let target_ch = MockLoader::insert(Call, |_, _| exec_success());
 
 	let delegate_ch = MockLoader::insert(Call, move |ctx, _| {
-		ctx.ext.delegate_call(&Default::default(), CHARLIE_ADDR, Vec::new())?;
+		ctx.ext.delegate_call(
+			&Default::default(),
+			CHARLIE_ADDR,
+			Vec::new(),
+			CallProtections::none(),
+		)?;
 		exec_success()
 	});
 
@@ -3230,14 +3851,28 @@ fn delegatecall_tracer_reports_correct_addresses() {
 	});
 }
 
+fn warm_slot<E: Ext>(ext: &mut E, key: &Key, op: StorageOp) -> Warmth {
+	ext.warm(ext.slot_access(key, op)).entries()
+}
+
+fn slot_warmth<E: Ext>(ext: &E, key: &Key) -> Warmth {
+	ext.warmth_of(ext.slot_access(key, StorageOp::Read)).entries()
+}
+
 fn is_cold_touch<E: Ext>(ext: &mut E, key: &Key) -> bool {
-	matches!(
-		ext.touch_storage_access(false, key, StorageOp::Read),
-		StorageAccessKind::Persistent(Warmth::Cold { .. })
-	)
+	matches!(warm_slot(ext, key, StorageOp::Read), Warmth::Cold { .. })
 }
 
 fn run_root_call(contract_addr: H160, input: Vec<u8>) {
+	run_root_call_with_value(contract_addr, input, U256::zero(), &ExecConfig::new_substrate_tx());
+}
+
+fn run_root_call_with_value(
+	contract_addr: H160,
+	input: Vec<u8>,
+	value: U256,
+	exec_config: &ExecConfig<Test>,
+) {
 	set_balance(&ALICE, <Test as Config>::Currency::minimum_balance() * 1000);
 	let mut meter =
 		TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>()).unwrap();
@@ -3245,21 +3880,16 @@ fn run_root_call(contract_addr: H160, input: Vec<u8>) {
 		Origin::from_account_id(ALICE),
 		contract_addr,
 		&mut meter,
-		0u32.into(),
+		value,
 		input,
-		&ExecConfig::new_substrate_tx(),
+		exec_config,
 	));
 }
 
 fn run_child_call<E: Ext>(ext: &mut E, to: &H160, input: Vec<u8>) -> Result<(), ExecError> {
-	ext.call(
-		&CallResources::NoLimits,
-		to,
-		U256::zero(),
-		input,
-		ReentrancyProtection::AllowReentry,
-		false,
-	)
+	// Mirror the interpreter: warm the zero-value plain target, then call it.
+	ext.warm(CallItems::new(*to, false));
+	ext.call(&CallResources::NoLimits, to, U256::zero(), input, CallProtections::none())
 }
 
 #[test]
@@ -3359,7 +3989,7 @@ fn cold_hot_delegate_call_marks_parent_slot_hot() {
 
 	let parent_code_hash = MockLoader::insert(Call, |ctx, _| {
 		ctx.ext
-			.delegate_call(&Default::default(), BOB_ADDR, vec![])
+			.delegate_call(&Default::default(), BOB_ADDR, vec![], CallProtections::none())
 			.expect("delegate-call to child must succeed");
 		assert!(
 			!is_cold_touch(ctx.ext, &Key::Fix(SLOT)),
@@ -3381,17 +4011,34 @@ fn cold_hot_revertible_only_inside_nested_frame() {
 
 	let child_code_hash = MockLoader::insert(Call, |ctx, _| {
 		assert_matches!(
-			ctx.ext.touch_storage_access(false, &Key::Fix(SLOT), StorageOp::Read),
-			StorageAccessKind::Persistent(Warmth::Cold { revertible: true }),
+			warm_slot(ctx.ext, &Key::Fix(SLOT), StorageOp::Read),
+			Warmth::Cold { revertible: true },
 			"a cold touch in a nested frame is revertible",
+		);
+
+		// Fill the rest of the cap: the frames' own account and code entries
+		// count against it too, hence starting from the current size.
+		let already_tracked = ctx.ext.access_list_metrics().size;
+		for i in 0..(MAX_ACCESS_LIST_ENTRIES - already_tracked) as u32 {
+			let mut slot = [0u8; 32];
+			slot[..4].copy_from_slice(&i.to_le_bytes());
+			assert_matches!(
+				warm_slot(ctx.ext, &Key::Fix(slot), StorageOp::Read),
+				Warmth::Cold { revertible: true }
+			);
+		}
+		assert_matches!(
+			warm_slot(ctx.ext, &Key::Fix([0xFF; 32]), StorageOp::Read),
+			Warmth::Cold { revertible: false },
+			"past the cap even a nested frame's touch is not revertible",
 		);
 		exec_success()
 	});
 
 	let root_code_hash = MockLoader::insert(Call, |ctx, _| {
 		assert_matches!(
-			ctx.ext.touch_storage_access(false, &Key::Fix(SLOT), StorageOp::Read),
-			StorageAccessKind::Persistent(Warmth::Cold { revertible: false }),
+			warm_slot(ctx.ext, &Key::Fix(SLOT), StorageOp::Read),
+			Warmth::Cold { revertible: false },
 			"a cold touch in the root frame is not revertible",
 		);
 		assert_matches!(run_child_call(ctx.ext, &BOB_ADDR, vec![]), Ok(_));
@@ -3406,82 +4053,23 @@ fn cold_hot_revertible_only_inside_nested_frame() {
 }
 
 #[test]
-fn cold_hot_past_cap_touch_is_not_revertible() {
-	let child_code_hash = MockLoader::insert(Call, |ctx, _| {
-		// Fill the access list to its cap with distinct slots. Each is below the
-		// cap when touched, so it journals and is revertible.
-		for i in 0..MAX_ACCESS_LIST_ENTRIES as u32 {
-			let mut slot = [0u8; 32];
-			slot[..4].copy_from_slice(&i.to_le_bytes());
-			assert_matches!(
-				ctx.ext.touch_storage_access(false, &Key::Fix(slot), StorageOp::Read),
-				StorageAccessKind::Persistent(Warmth::Cold { revertible: true })
-			);
-		}
-		// A further distinct slot is past the cap: cold but not revertible.
-		assert_matches!(
-			ctx.ext.touch_storage_access(false, &Key::Fix([0xFF; 32]), StorageOp::Read),
-			StorageAccessKind::Persistent(Warmth::Cold { revertible: false }),
-			"past-cap touch is cold but not revertible",
-		);
-		exec_success()
-	});
-
-	let root_code_hash = MockLoader::insert(Call, |ctx, _| {
-		assert_matches!(run_child_call(ctx.ext, &BOB_ADDR, vec![]), Ok(_));
-		exec_success()
-	});
-
-	ExtBuilder::default().build().execute_with(|| {
-		place_contract(&BOB, child_code_hash);
-		place_contract(&CHARLIE, root_code_hash);
-		run_root_call(CHARLIE_ADDR, vec![]);
-	});
-}
-
-#[test]
-fn cold_hot_transient_skips_access_list() {
-	let code_hash = MockLoader::insert(Call, |ctx, _| {
-		let key = Key::Fix([42; 32]);
-
-		// `transient: true` classifies as `Transient` without touching the access list.
-		let kind = ctx.ext.touch_storage_access(true, &key, StorageOp::Read);
-		assert!(matches!(kind, StorageAccessKind::Transient));
-
-		// The same key is still cold in the persistent access list.
-		let persistent_kind = ctx.ext.peek_storage_access(false, &key);
-		assert!(
-			matches!(persistent_kind, StorageAccessKind::Persistent(Warmth::Cold { .. })),
-			"transient access must not warm the persistent access list",
-		);
-
-		exec_success()
-	});
-
-	ExtBuilder::default().build().execute_with(|| {
-		place_contract(&BOB, code_hash);
-		run_root_call(BOB_ADDR, vec![]);
-	});
-}
-
-#[test]
 fn cold_hot_child_upgrade_follows_the_frame_outcome() {
 	let code_hash = MockLoader::insert(Call, |ctx, _| {
 		let slot = Key::Fix([1; 32]);
 
 		match ctx.input_data.as_slice() {
 			[1] => {
-				ctx.ext.touch_storage_access(false, &slot, StorageOp::Write);
+				warm_slot(ctx.ext, &slot, StorageOp::Write);
 				return Err("revert after upgrading".into());
 			},
 			[2] => {
-				ctx.ext.touch_storage_access(false, &slot, StorageOp::Write);
+				warm_slot(ctx.ext, &slot, StorageOp::Write);
 				return exec_success();
 			},
 			_ => (),
 		}
 
-		ctx.ext.touch_storage_access(false, &slot, StorageOp::Read);
+		warm_slot(ctx.ext, &slot, StorageOp::Read);
 
 		assert_matches!(
 			run_child_call(ctx.ext, &BOB_ADDR, vec![1]),
@@ -3489,15 +4077,15 @@ fn cold_hot_child_upgrade_follows_the_frame_outcome() {
 			"the child must fail at its own revert",
 		);
 		assert_matches!(
-			ctx.ext.peek_storage_access(false, &slot),
-			StorageAccessKind::Persistent(Warmth::Hot { charged: StorageOp::Read }),
+			slot_warmth(ctx.ext, &slot),
+			Warmth::Hot { charged: StorageOp::Read },
 			"the reverted child's upgrade must roll back, leaving the write unpaid",
 		);
 
 		assert!(run_child_call(ctx.ext, &BOB_ADDR, vec![2]).is_ok(), "the child must succeed");
 		assert_matches!(
-			ctx.ext.peek_storage_access(false, &slot),
-			StorageAccessKind::Persistent(Warmth::Hot { charged: StorageOp::Write }),
+			slot_warmth(ctx.ext, &slot),
+			Warmth::Hot { charged: StorageOp::Write },
 			"the committed child's upgrade must stay",
 		);
 		exec_success()
@@ -3537,6 +4125,337 @@ fn cold_hot_3level_commit_then_revert_drops_committed() {
 		place_contract(&DJANGO, grandchild_code_hash);
 		place_contract(&BOB, a_code_hash);
 		place_contract(&CHARLIE, root_code_hash);
+		run_root_call(CHARLIE_ADDR, vec![]);
+	});
+}
+
+#[test]
+fn cold_hot_first_frame_prewarms_the_called_contract_and_its_transfer() {
+	let exec_config = Pallet::<Test>::substrate_call_exec_config();
+	let root_code_hash = MockLoader::insert(Call, |ctx, _| {
+		assert_matches!(
+			ctx.ext.warmth_of(CallItems::Plain { target: BOB_ADDR }).entries(),
+			CallWarmth::Plain {
+				original_account: Warmth::Hot { .. },
+				account_info: Warmth::Hot { .. }
+			},
+			"the called contract's mapping and contract info are pre-warmed by the first frame",
+		);
+		assert_matches!(
+			ctx.ext
+				.warmth_of(TransferItems { from: ALICE_ADDR, to: BOB_ADDR, dust: false })
+				.entries(),
+			TransferWarmth {
+				receiver_account: Warmth::Cold { .. },
+				sender_account: Warmth::Cold { .. },
+				sender_account_info: Warmth::Cold { .. },
+				receiver_account_info: Warmth::Hot { .. },
+				dust: false,
+			}
+		);
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&BOB, root_code_hash);
+		run_root_call_with_value(BOB_ADDR, vec![], U256::zero(), &exec_config);
+	});
+
+	let value_transfer_root_code_hash = MockLoader::insert(Call, |ctx, _| {
+		assert_matches!(
+			ctx.ext.warmth_of(CallItems::Plain { target: BOB_ADDR }).entries(),
+			CallWarmth::Plain {
+				original_account: Warmth::Hot { .. },
+				account_info: Warmth::Hot { .. }
+			},
+			"the called contract's mapping and contract info are pre-warmed by the first frame",
+		);
+		assert_matches!(
+			ctx.ext
+				.warmth_of(TransferItems { from: ALICE_ADDR, to: BOB_ADDR, dust: false })
+				.entries(),
+			TransferWarmth {
+				receiver_account: Warmth::Hot { .. },
+				sender_account: Warmth::Hot { .. },
+				receiver_account_info: Warmth::Hot { .. },
+				sender_account_info: Warmth::Hot { .. },
+				dust: false,
+			}
+		);
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&BOB, value_transfer_root_code_hash);
+		let value = Pallet::<Test>::convert_native_to_evm(100u128);
+		run_root_call_with_value(BOB_ADDR, vec![], value, &exec_config);
+	});
+}
+
+#[test]
+fn cold_hot_code_entries_warm_only_when_code_is_loaded() {
+	// A call to an address with no code warms its mapping and contract info and nothing else,
+	// so deploying code afterwards still pays a cold load.
+	let django_code_hash = MockLoader::insert(Call, |_, _| exec_success());
+
+	let root_code_hash = MockLoader::insert(Call, move |ctx, _| {
+		assert_matches!(
+			ctx.ext.warmth_of(CallItems::Plain { target: DJANGO_ADDR }).entries(),
+			CallWarmth::Plain {
+				original_account: Warmth::Cold { .. },
+				account_info: Warmth::Cold { .. }
+			},
+			"an uncalled target starts cold",
+		);
+		assert_matches!(
+			ctx.ext
+				.warmth_of(TransferItems { from: ALICE_ADDR, to: DJANGO_ADDR, dust: false })
+				.entries(),
+			TransferWarmth {
+				receiver_account: Warmth::Cold { .. },
+				sender_account: Warmth::Cold { .. },
+				sender_account_info: Warmth::Cold { .. },
+				receiver_account_info: Warmth::Cold { .. },
+				dust: false,
+			}
+		);
+
+		let before = ctx.ext.access_list_metrics();
+		assert_matches!(run_child_call(ctx.ext, &DJANGO_ADDR, vec![]), Ok(_));
+		assert_matches!(
+			ctx.ext.warmth_of(CallItems::Plain { target: DJANGO_ADDR }).entries(),
+			CallWarmth::Plain {
+				original_account: Warmth::Hot { .. },
+				account_info: Warmth::Hot { .. }
+			},
+			"a zero-value call to a plain account warms only its mapping and contract info",
+		);
+		assert_matches!(
+			ctx.ext
+				.warmth_of(TransferItems { from: ALICE_ADDR, to: DJANGO_ADDR, dust: false })
+				.entries(),
+			TransferWarmth {
+				receiver_account: Warmth::Cold { .. },
+				sender_account: Warmth::Cold { .. },
+				sender_account_info: Warmth::Cold { .. },
+				receiver_account_info: Warmth::Hot { .. },
+				dust: false,
+			}
+		);
+		let without_code = ctx.ext.access_list_metrics();
+		assert_eq!(without_code.cold - before.cold, 2, "mapping + contract info; no code entry");
+
+		place_contract(&DJANGO, django_code_hash);
+		assert_matches!(run_child_call(ctx.ext, &DJANGO_ADDR, vec![]), Ok(_));
+		let with_code = ctx.ext.access_list_metrics();
+		assert_eq!(with_code.hot - without_code.hot, 2, "mapping + contract info are already hot");
+		assert_eq!(with_code.cold - without_code.cold, 2, "code info + blob load");
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&CHARLIE, root_code_hash);
+		run_root_call(CHARLIE_ADDR, vec![]);
+	});
+}
+
+#[test]
+fn cold_hot_a_load_warms_both_code_entries() {
+	let dummy_code_hash = MockLoader::insert(Constructor, |_, _| exec_success());
+	let root_code_hash = MockLoader::insert(Call, move |ctx, _| {
+		let own_hash = *ctx.ext.own_code_hash();
+		assert_eq!(
+			ctx.ext.warmth_of(CodeLoadItems::new(own_hash)).entries(),
+			CodeLoadWarmth { info: Warmth::new_read_paid(), blob: Warmth::new_read_paid() },
+			"a call warms the code it loads",
+		);
+
+		let value =
+			Pallet::<Test>::convert_native_to_evm(<Test as Config>::Currency::minimum_balance());
+		ctx.ext
+			.instantiate(
+				&CallResources::NoLimits,
+				Code::Existing(dummy_code_hash),
+				value,
+				vec![],
+				Some(&[0; 32]),
+			)
+			.unwrap();
+		assert_eq!(
+			ctx.ext.warmth_of(CodeLoadItems::new(dummy_code_hash)).entries(),
+			CodeLoadWarmth { info: Warmth::new_write_paid(), blob: Warmth::new_read_paid() },
+			"an instantiate warms the code it loads, and pays for the code info refcount write",
+		);
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.build()
+		.execute_with(|| {
+			place_contract(&BOB, root_code_hash);
+			set_balance(&BOB, <Test as Config>::Currency::minimum_balance() * 100);
+			run_root_call(BOB_ADDR, vec![]);
+		});
+}
+
+#[test]
+fn cold_hot_a_chained_delegation_warms_the_target_it_reads() {
+	use crate::{access_list::KeyFamily, vm::RuntimeCosts};
+
+	fn account_info_warmth(ext: &MockStack, address: H160) -> Warmth {
+		match ext.warmth_of(CallItems::Delegate { target: address }).entries() {
+			CallWarmth::Delegate { account_info } => account_info,
+			CallWarmth::Plain { .. } => unreachable!("a delegate access reads one entry"),
+		}
+	}
+
+	for (frame_type, nested) in [("first frame", false), ("nested frame", true)] {
+		let code_bob = MockLoader::insert(Call, move |ctx, _| {
+			let warmth_before = account_info_warmth(ctx.ext, EVE_ADDR);
+			assert_eq!(
+				warmth_before,
+				Warmth::Cold { revertible: nested },
+				"{frame_type}: nothing reads EVE's account info before the call",
+			);
+			let expected_charge = Token::<Test>::weight(&RuntimeCosts::ChainedDelegationCheck(
+				Summarized::from_warmth(
+					KeyFamily::PalletStorageSlot,
+					warmth_before,
+					StorageOp::Read,
+				),
+			));
+			let weight_before = ctx.ext.frame_meter().weight_consumed();
+
+			let call_django = ctx.ext.call(
+				&Default::default(),
+				&DJANGO_ADDR,
+				U256::zero(),
+				vec![],
+				CallProtections::none(),
+			);
+
+			assert_err!(call_django.map_err(|e| e.error), <Error<Test>>::ContractTrapped);
+			assert_eq!(
+				account_info_warmth(ctx.ext, EVE_ADDR),
+				Warmth::new_read_paid(),
+				"{frame_type}"
+			);
+			assert_eq!(
+				ctx.ext.frame_meter().weight_consumed().saturating_sub(weight_before),
+				expected_charge,
+				"{frame_type}: the caller paid for reading EVE's account info",
+			);
+			exec_success()
+		});
+		let code_charlie = MockLoader::insert(Call, |ctx, _| {
+			ctx.ext.call(
+				&CallResources::NoLimits,
+				&BOB_ADDR,
+				U256::zero(),
+				vec![],
+				CallProtections::none(),
+			)?;
+			exec_success()
+		});
+
+		ExtBuilder::default().build().execute_with(|| {
+			place_contract(&BOB, code_bob);
+			place_contract(&CHARLIE, code_charlie);
+			// DJANGO -> EVE -> ALICE: a call to DJANGO is a chained delegation.
+			crate::storage::AccountInfo::<Test>::set_delegation(
+				&EVE_ADDR,
+				Some(ALICE_ADDR),
+				&ALICE,
+			)
+			.unwrap();
+			crate::storage::AccountInfo::<Test>::set_delegation(
+				&DJANGO_ADDR,
+				Some(EVE_ADDR),
+				&ALICE,
+			)
+			.unwrap();
+
+			run_root_call(if nested { CHARLIE_ADDR } else { BOB_ADDR }, vec![]);
+		});
+	}
+}
+
+#[test]
+fn cold_hot_a_precompile_call_warms_nothing() {
+	use crate::{
+		precompiles::Precompile,
+		tests::{INoInfo, NoInfo, WithInfo, access_list_metrics_of},
+	};
+	use alloy_core::sol_types::SolInterface;
+
+	let callee_code_hash = MockLoader::insert(Call, |_, _| exec_success());
+	let root_code_hash = MockLoader::insert(Call, |ctx, _| {
+		let before = ctx.ext.access_list_metrics();
+
+		// The access list tracks no entries for precompile calls.
+		for precompile in
+			[WithInfo::<Test>::MATCHER.base_address(), NoInfo::<Test>::MATCHER.base_address()]
+		{
+			assert_matches!(
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&H160(precompile),
+					U256::zero(),
+					vec![],
+					CallProtections::none(),
+				),
+				Ok(_)
+			);
+			let after = ctx.ext.access_list_metrics();
+			assert_eq!(
+				(after.cold, after.hot),
+				(before.cold, before.hot),
+				"a nested precompile call warms nothing: {:?}",
+				H160(precompile),
+			);
+		}
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&BOB, root_code_hash);
+		place_contract(&DJANGO, callee_code_hash);
+		run_root_call(BOB_ADDR, vec![]);
+
+		let input =
+			INoInfo::INoInfoCalls::identity(INoInfo::identityCall { number: 1 }).abi_encode();
+		let entry = access_list_metrics_of(|| {
+			run_root_call(H160(NoInfo::<Test>::MATCHER.base_address()), input)
+		});
+		assert_eq!((entry.cold, entry.hot), (0, 0), "a root precompile call warms nothing");
+	});
+}
+
+#[test]
+fn cold_hot_failed_code_load_leaves_code_cold() {
+	let root_code_hash = MockLoader::insert(Call, |ctx, _| {
+		let before = ctx.ext.access_list_metrics();
+		let result = run_child_call(ctx.ext, &DJANGO_ADDR, vec![]);
+		assert_eq!(
+			result,
+			Err(Error::<Test>::CodeNotFound.into()),
+			"the dangling code hash fails to load",
+		);
+		let after = ctx.ext.access_list_metrics();
+		assert_eq!(
+			after.cold - before.cold,
+			2,
+			"mapping + contract info warm up front; the two code entries stay cold",
+		);
+		exec_success()
+	});
+
+	ExtBuilder::default().build().execute_with(|| {
+		place_contract(&CHARLIE, root_code_hash);
+		// DJANGO is a contract whose code hash has no executable: the frame warms
+		// the mapping and contract info, then the code load fails.
+		place_contract(&DJANGO, H256([0xcd; 32]));
 		run_root_call(CHARLIE_ADDR, vec![]);
 	});
 }

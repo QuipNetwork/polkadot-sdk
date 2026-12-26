@@ -19,12 +19,17 @@
 
 #![cfg(feature = "runtime-benchmarks")]
 
+use crate::Config as BenchmarkingConfig;
 use alloc::vec;
+use codec::Encode;
 use frame_benchmarking::{account, v2::*, BenchmarkError};
 use frame_support::{
-	dispatch::{DispatchClass, DispatchInfo, PostDispatchInfo},
+	decode_depth::decode_all_with_depth_limit,
+	dispatch::{CachedCall, DispatchClass, DispatchInfo, PostDispatchInfo},
 	pallet_prelude::Zero,
+	traits::{InherentBuilder, IsSubType},
 	weights::Weight,
+	MAX_EXTRINSIC_DEPTH,
 };
 use frame_system::{
 	pallet_prelude::*, CheckGenesis, CheckMortality, CheckNonZeroSender, CheckNonce,
@@ -32,7 +37,7 @@ use frame_system::{
 	RawOrigin, WeightReclaim,
 };
 use sp_runtime::{
-	generic::Era,
+	generic::{Era, DEFAULT_MAX_CALL_SIZE},
 	traits::{
 		AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchTransaction, Dispatchable, Get,
 	},
@@ -41,8 +46,10 @@ use sp_runtime::{
 pub struct Pallet<T: Config>(System<T>);
 
 #[benchmarks(where
-	T: Send + Sync,
-    T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
+	T: BenchmarkingConfig + Send + Sync,
+	ExtrinsicFor<T>: InherentBuilder<Call = T::RuntimeCall>,
+    T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>
+		+ IsSubType<frame_system::Call<T>>,
 	<T::RuntimeCall as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + AsTransactionAuthorizedOrigin + Clone,
 )]
 mod benchmarks {
@@ -248,7 +255,7 @@ mod benchmarks {
 		assert_eq!(
 			System::<T>::block_weight().total(),
 			initial_block_weight +
-				base_extrinsic +
+				System::<T>::base_extrinsic_weight(DispatchClass::Normal, len) +
 				post_info.actual_weight.unwrap().saturating_add(extension_weight),
 		);
 		Ok(())
@@ -295,6 +302,42 @@ mod benchmarks {
 				base_extrinsic +
 				post_info.actual_weight.unwrap().saturating_add(extension_weight),
 		);
+		Ok(())
+	}
+
+	/// Decodes an extrinsic with a call of about `l` bytes.
+	#[benchmark]
+	fn decode_extrinsic(l: Linear<0, 100_000>) -> Result<(), BenchmarkError> {
+		let length = l as usize;
+		let remark: T::RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
+		let remark_size = remark.encoded_size();
+		// Decoding counts the memory of every call, and of the bytes a `CachedCall` keeps, against
+		// `DEFAULT_MAX_CALL_SIZE`, so batch only as many empty remarks as fit that limit and pad
+		// the first one up to the length.
+		let max_remarks = DEFAULT_MAX_CALL_SIZE.saturating_sub(2 * length) /
+			size_of::<CachedCall<T::RuntimeCall>>();
+		let remarks = (length / remark_size).min(max_remarks);
+		let mut calls = vec![remark; remarks];
+		if let Some(first) = calls.first_mut() {
+			let padding = length.saturating_sub(remarks * remark_size);
+			*first = frame_system::Call::remark { remark: vec![0; padding] }.into();
+		}
+		let call = T::batch_call(calls).unwrap_or_else(|| {
+			frame_system::Call::kill_storage { keys: vec![vec![]; l as usize] }.into()
+		});
+		let encoded = ExtrinsicFor::<T>::new_inherent(call).encode();
+
+		let decoded;
+
+		#[block]
+		{
+			decoded = decode_all_with_depth_limit::<ExtrinsicFor<T>>(
+				MAX_EXTRINSIC_DEPTH,
+				&mut &encoded[..],
+			);
+		}
+
+		assert!(decoded.is_ok());
 		Ok(())
 	}
 

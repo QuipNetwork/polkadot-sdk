@@ -1,0 +1,9 @@
+title: "grandpa: apply warp proof hard forks in set order"
+doc:
+- audience: Node Dev
+  description: |-
+    Warp sync proof verification only applies a configured authority set hard fork when it
+    advances the set id and is not the final target of a finished proof.
+crates:
+- name: sc-consensus-grandpa
+  bump: patch

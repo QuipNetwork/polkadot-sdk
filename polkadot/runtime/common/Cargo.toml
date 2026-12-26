@@ -1,6 +1,6 @@
 [package]
 name = "polkadot-runtime-common"
-version = "34.0.0"
+version = "36.0.0"
 description = "Pallets and constants used in Relay Chain networks."
 authors.workspace = true
 edition.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 bitvec = { features = ["alloc"], workspace = true }
 codec = { features = ["derive"], workspace = true }
 impl-trait-for-tuples = { workspace = true }
+k256 = { features = ["alloc", "ecdsa"], workspace = true }
 log = { workspace = true }
 rustc-hex = { workspace = true }
 scale-info = { features = ["derive"], workspace = true }
@@ -52,7 +53,6 @@ pallet-vesting = { workspace = true }
 frame-benchmarking = { optional = true, workspace = true }
 pallet-babe = { optional = true, workspace = true }
 
-libsecp256k1 = { workspace = true }
 polkadot-primitives = { workspace = true }
 polkadot-runtime-parachains = { workspace = true }
 registrar-primitives = { workspace = true }
@@ -65,7 +65,6 @@ xcm-executor = { optional = true, workspace = true }
 [dev-dependencies]
 frame-support-test = { workspace = true }
 hex-literal = { workspace = true, default-features = true }
-libsecp256k1 = { workspace = true, default-features = true }
 pallet-babe = { workspace = true, default-features = true }
 pallet-treasury = { workspace = true, default-features = true }
 polkadot-primitives-test-helpers = { workspace = true }
@@ -83,7 +82,7 @@ std = [
 	"frame-election-provider-support/std",
 	"frame-support/std",
 	"frame-system/std",
-	"libsecp256k1/std",
+	"k256/std",
 	"log/std",
 	"pallet-asset-rate?/std",
 	"pallet-authorship/std",
@@ -124,8 +123,6 @@ runtime-benchmarks = [
 	"frame-support-test/runtime-benchmarks",
 	"frame-support/runtime-benchmarks",
 	"frame-system/runtime-benchmarks",
-	"libsecp256k1/hmac",
-	"libsecp256k1/static-context",
 	"pallet-asset-rate/runtime-benchmarks",
 	"pallet-babe/runtime-benchmarks",
 	"pallet-balances/runtime-benchmarks",
@@ -141,6 +138,7 @@ runtime-benchmarks = [
 	"pallet-vesting/runtime-benchmarks",
 	"polkadot-primitives/runtime-benchmarks",
 	"polkadot-runtime-parachains/runtime-benchmarks",
+	"registrar-primitives/runtime-benchmarks",
 	"sp-runtime/runtime-benchmarks",
 	"sp-staking/runtime-benchmarks",
 	"xcm-builder/runtime-benchmarks",

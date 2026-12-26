@@ -1,0 +1,29 @@
+title: Move the spec-msg channel, inherent and fetch types into a protocol crate
+doc:
+- audience: [Runtime Dev, Node Dev]
+  description: |-
+    Import channel identifiers, wire formats, the messaging inherent, fetch and runtime API types
+    from the new `cumulus-primitives-spec-messaging-protocol`. Queue origins, commitments and lift
+    verification remain in `cumulus-primitives-spec-messaging`.
+
+    Inclusion requires contiguous intervals and an empty `RequiresLift::advances`.
+    The low-level `stitch` function still verifies a forward proof for each gap.
+
+    Channels follow the single-use lanes of the inclusion tier design: a lane carries data and
+    ends with one `Close`, and the receiver's `Register` reports `Open`, `Closing` or `Closed`.
+    The session handshake (`Hello`, `CloseChannel`, `OpenSession`, `SessionParams`) is removed,
+    and so are the stored lane types, which belong to the runtime that keeps them.
+
+    A fetch is a `Range` or a `Head` request. A range response carries the lift that binds its
+    end to the committed root, so the requester verifies the whole response.
+
+    `ConsumedStreams` and `MessagingInherentData` drop the reserved broadcast `events` maps, and
+    `BroadcastId` and `PrivateKind` are removed. Only `StreamId::Channel` and `StreamId::Ack`
+    decode on the wire and as commitment-tree keys. Each inherent register read carries one payload.
+crates:
+- name: cumulus-primitives-spec-messaging
+  bump: major
+- name: cumulus-primitives-spec-messaging-protocol
+  bump: minor
+- name: polkadot-sdk
+  bump: minor

@@ -43,6 +43,9 @@ fn assets_to_holding<T: crate::Config>(assets: &Assets) -> Result<AssetsInHoldin
 	Ok(holding)
 }
 
+/// The weight to buy in the benchmarks that pay for execution, when the runtime gives no limit.
+const FALLBACK_WEIGHT_TO_BUY: Weight = Weight::from_parts(100_000_000, 100_000);
+
 #[benchmarks]
 mod benchmarks {
 	use super::*;
@@ -128,16 +131,30 @@ mod benchmarks {
 		// fee asset and weight
 		let (fee_asset, weight_limit) = T::worst_case_for_trader()?;
 
+		// An unlimited `BuyExecution` buys nothing, so some weight is bought either way.
+		let weight = match weight_limit {
+			Limited(weight) => weight,
+			Unlimited => FALLBACK_WEIGHT_TO_BUY,
+		};
+		// The weight bought is all surplus, so that the refund below has work to do.
+		executor.set_total_surplus(weight);
+
 		let instruction = Instruction::<XcmCallOf<T>>::BuyExecution {
 			fees: fee_asset,
-			weight_limit: weight_limit.into(),
+			weight_limit: Limited(weight),
 		};
 
 		let xcm = Xcm(vec![instruction]);
+		let outcome;
+		// A paid message is refunded its surplus when it ends, and what is left in its registers
+		// is trapped. None of that is weighed on its own, so the weight of `BuyExecution` includes
+		// it.
 		#[block]
 		{
 			executor.bench_process(xcm)?;
+			outcome = executor.bench_post_process(weight);
 		}
+		assert!(matches!(outcome, Outcome::Complete { .. }));
 
 		Ok(())
 	}
@@ -149,17 +166,26 @@ mod benchmarks {
 		let mut executor = new_executor::<T>(Default::default());
 		executor.set_holding(holding);
 		// Set some weight to be paid for.
-		executor.set_message_weight(Weight::from_parts(100_000_000, 100_000));
+		let message_weight = FALLBACK_WEIGHT_TO_BUY;
+		executor.set_message_weight(message_weight);
+		// The weight bought is all surplus, so that the refund below has work to do.
+		executor.set_total_surplus(message_weight);
 
 		let (fee_asset, _): (Asset, WeightLimit) = T::worst_case_for_trader().unwrap();
 
 		let instruction = Instruction::<XcmCallOf<T>>::PayFees { asset: fee_asset };
 
 		let xcm = Xcm(vec![instruction]);
+		let outcome;
+		// A paid message is refunded its surplus when it ends, and what is left in its registers
+		// is trapped. None of that is weighed on its own, so the weight of `PayFees` includes it.
 		#[block]
 		{
 			executor.bench_process(xcm)?;
+			outcome = executor.bench_post_process(message_weight);
 		}
+		assert!(matches!(outcome, Outcome::Complete { .. }));
+
 		Ok(())
 	}
 

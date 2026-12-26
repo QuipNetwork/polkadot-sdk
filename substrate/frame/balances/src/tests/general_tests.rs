@@ -251,7 +251,7 @@ fn try_state_works() {
 	use crate::{Config, Freezes, Holds};
 	use frame_support::{
 		storage,
-		traits::{Get, Hooks, VariantCount},
+		traits::{Hooks, VariantCount},
 	};
 
 	ExtBuilder::default().auto_try_state(false).build_and_execute_with(|| {
@@ -265,11 +265,9 @@ fn try_state_works() {
 	});
 
 	ExtBuilder::default().auto_try_state(false).build_and_execute_with(|| {
-		let max_freezes: u32 = <Test as Config>::MaxFreezes::get();
-
 		storage::unhashed::put(
 			&Freezes::<Test>::hashed_key_for(1),
-			&vec![0u8; max_freezes as usize + 1],
+			&vec![0u8; <Test as Config>::RuntimeFreezeReason::VARIANT_COUNT as usize + 1],
 		);
 
 		assert!(format!("{:?}", Balances::try_state(0).unwrap_err())

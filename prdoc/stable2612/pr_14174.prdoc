@@ -1,0 +1,20 @@
+title: Update `scale-codec` & `bounded-collections`
+doc:
+- audience: Runtime Dev
+  description: |-
+    Also make the `Input` implementations forward calls to the inner `inputs` and adapt the `spec-messaging` codec code to the `scale-codec` changes.
+crates:
+- name: cumulus-primitives-core
+  bump: minor
+- name: cumulus-primitives-spec-messaging
+  bump: minor
+- name: sp-runtime
+  bump: minor
+- name: pallet-treasury
+  bump: none
+- name: pallet-scheduler
+  bump: none
+- name: snowbridge-pallet-outbound-queue
+  bump: none
+- name: snowbridge-pallet-outbound-queue-v2
+  bump: none

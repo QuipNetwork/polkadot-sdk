@@ -40,6 +40,7 @@ async fn running_the_node_works_and_can_be_interrupted() {
 					.arg(base_path.path())
 					.arg("--db=paritydb")
 					.arg("--no-hardware-benchmarks")
+					.arg("--disable-webrtc")
 					.spawn()
 					.unwrap(),
 			);

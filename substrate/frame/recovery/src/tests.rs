@@ -63,7 +63,7 @@ fn basic_flow_works() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(BalancesCall::transfer_all { dest: FERDIE, keep_alive: false }.into())
+			Box::new(BalancesCall::<Test>::transfer_all { dest: FERDIE, keep_alive: false }.into())
 		));
 
 		// Alice will still have the friend group deposit
@@ -710,7 +710,11 @@ fn control_inherited_account_works() {
 		let call_hash = call.using_encoded(<T as frame_system::Config>::Hashing::hash);
 
 		// Outer call works:
-		assert_ok!(Recovery::control_inherited_account(signed(FERDIE), ALICE, Box::new(call)));
+		assert_ok!(Recovery::control_inherited_account(
+			signed(FERDIE),
+			ALICE,
+			Box::new(call.into())
+		));
 		// Inner call fails:
 		assert_last_event(Event::<T>::RecoveredAccountControlled {
 			recovered: ALICE,
@@ -731,7 +735,7 @@ fn control_inherited_account_not_inheritor_fails() {
 		let call: RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
 
 		assert_noop!(
-			Recovery::control_inherited_account(signed(CHARLIE), ALICE, Box::new(call)),
+			Recovery::control_inherited_account(signed(CHARLIE), ALICE, Box::new(call.into())),
 			Error::<T>::NotInheritor
 		);
 	});
@@ -744,7 +748,7 @@ fn control_inherited_account_no_inheritor_fails() {
 		let call: RuntimeCall = frame_system::Call::remark { remark: vec![] }.into();
 
 		assert_noop!(
-			Recovery::control_inherited_account(signed(BOB), ALICE, Box::new(call)),
+			Recovery::control_inherited_account(signed(BOB), ALICE, Box::new(call.into())),
 			Error::<T>::NoInheritor
 		);
 	});
@@ -1390,7 +1394,7 @@ fn inheritor_can_slash_higher_priority_attempts_and_remove_friend_groups() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(RecoveryCall::slash_attempt { friend_group_index: 0 }.into())
+			Box::new(RecoveryCall::<Test>::slash_attempt { friend_group_index: 0 }.into())
 		));
 
 		// BOB's security deposit must NOT have been slashed
@@ -1409,7 +1413,7 @@ fn inheritor_can_slash_higher_priority_attempts_and_remove_friend_groups() {
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(RecoveryCall::set_friend_groups { friend_groups: vec![] }.into())
+			Box::new(RecoveryCall::<Test>::set_friend_groups { friend_groups: vec![] }.into())
 		));
 
 		// Friend groups must still be intact
@@ -1455,11 +1459,11 @@ fn inheritor_cannot_bypass_filter_via_utility_batch() {
 		// FERDIE wraps the slash inside a utility::batch call to try to bypass the filter
 		let slash_call: RuntimeCall = RecoveryCall::slash_attempt { friend_group_index: 0 }.into();
 		let batch_call: RuntimeCall =
-			pallet_utility::Call::batch { calls: vec![slash_call] }.into();
+			pallet_utility::Call::batch { calls: vec![slash_call.into()] }.into();
 		assert_ok!(Recovery::control_inherited_account(
 			signed(FERDIE),
 			ALICE,
-			Box::new(batch_call),
+			Box::new(batch_call.into()),
 		));
 
 		// The batch dispatched as ALICE, but the inner slash should have still executed
@@ -1475,4 +1479,251 @@ fn inheritor_cannot_bypass_filter_via_utility_batch() {
 			);
 		}
 	});
+}
+
+mod try_state {
+	use super::*;
+	use crate::{pallet::Attempt as AttemptStorage, FriendGroups, Inheritor};
+	use frame::deps::sp_runtime::TryRuntimeError;
+
+	fn setup_one_group_one_attempt() {
+		let fg = FriendGroupOf::<T> {
+			friends: friends([BOB, CHARLIE, DAVE]),
+			friends_needed: 2,
+			inheritor: FERDIE,
+			inheritance_delay: 10,
+			inheritance_priority: 0,
+			cancel_delay: 10,
+		};
+		assert_ok!(Recovery::set_friend_groups(signed(ALICE), vec![fg]));
+		assert_ok!(Recovery::initiate_attempt(signed(BOB), ALICE, 0));
+	}
+
+	#[test]
+	fn passes_on_genesis_state() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Recovery::do_try_state());
+		});
+	}
+
+	#[test]
+	fn passes_on_valid_attempt_state() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			assert_ok!(Recovery::do_try_state());
+		});
+	}
+
+	#[test]
+	fn detects_orphan_attempt() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			FriendGroups::<T>::remove(&ALICE);
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Attempt without matching FriendGroups entry")
+			);
+		});
+	}
+
+	#[test]
+	fn detects_out_of_range_friend_group_index() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// Moves the entry to another key, so `mutate` does not apply here.
+			let entry = AttemptStorage::<T>::take(&ALICE, 0u32).unwrap();
+			AttemptStorage::<T>::insert(&ALICE, 5u32, entry);
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Attempt friend_group_index out of range")
+			);
+		});
+	}
+
+	#[test]
+	fn detects_spurious_approval_bit() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// friends.len() == 3 in setup; bit index 10 is past the end.
+			AttemptStorage::<T>::mutate(&ALICE, 0u32, |entry| {
+				entry.as_mut().unwrap().0.approvals =
+					ApprovalBitfield::default().with_bits([0usize, 10]).unwrap();
+			});
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Attempt approvals has a bit set past friends.len()")
+			);
+		});
+	}
+
+	#[test]
+	fn detects_approvals_exceeding_threshold() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// friends_needed = 2 in setup; three bits exceed the threshold.
+			AttemptStorage::<T>::mutate(&ALICE, 0u32, |entry| {
+				entry.as_mut().unwrap().0.approvals =
+					ApprovalBitfield::default().with_bits([0usize, 1, 2]).unwrap();
+			});
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Attempt approvals count exceeds friends_needed")
+			);
+		});
+	}
+
+	#[test]
+	fn detects_init_block_after_last_approval_block() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			AttemptStorage::<T>::mutate(&ALICE, 0u32, |entry| {
+				let attempt = &mut entry.as_mut().unwrap().0;
+				attempt.init_block = 100;
+				attempt.last_approval_block = 50;
+			});
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Attempt init_block is later than last_approval_block")
+			);
+		});
+	}
+
+	#[test]
+	fn detects_zero_attempt_storage_hold() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// Release the initiator's AttemptStorage hold while leaving the
+			// attempt (and its ticket) in storage.
+			assert_ok!(<T as Config>::Currency::set_balance_on_hold(
+				&crate::HoldReason::AttemptStorage.into(),
+				&BOB,
+				0
+			));
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other(
+					"Attempt ticket exists but depositor has zero AttemptStorage hold"
+				)
+			);
+		});
+	}
+
+	#[test]
+	fn detects_zero_security_deposit_hold() {
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// Release the initiator's SecurityDeposit hold while leaving the
+			// attempt in storage. The AttemptStorage hold is untouched, so the
+			// 5a check passes and the SecurityDeposit check (5b) is what fires.
+			assert_ok!(<T as Config>::Currency::set_balance_on_hold(
+				&crate::HoldReason::SecurityDeposit.into(),
+				&BOB,
+				0
+			));
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other(
+					"Attempt initiator holds less than the stored security deposit"
+				)
+			);
+		});
+	}
+
+	#[test]
+	fn passes_when_stored_deposit_and_hold_are_both_zero() {
+		// `MigrateV0ToV1` stores zero when it cannot hold the deposit for the rescuer.
+		// `cancel_attempt` and `approve_attempt` release via `BestEffort`, so storage
+		// and holds are consistent. The check must accept this state.
+		new_test_ext().execute_with(|| {
+			setup_one_group_one_attempt();
+			// Zero out both the stored deposit and the hold, mirroring MigrateV0ToV1.
+			if let Some((attempt, ticket, _)) = pallet::Attempt::<T>::get(ALICE, 0u32) {
+				pallet::Attempt::<T>::insert(ALICE, 0u32, (attempt, ticket, 0u128));
+			}
+			assert_ok!(<T as Config>::Currency::set_balance_on_hold(
+				&crate::HoldReason::SecurityDeposit.into(),
+				&BOB,
+				0
+			));
+			assert_ok!(Recovery::do_try_state());
+		});
+	}
+
+	#[test]
+	fn detects_zero_friend_groups_hold() {
+		new_test_ext().execute_with(|| {
+			// Configure friend groups without an attempt, so the FriendGroups
+			// hold check (5c) is reached without an attempt-level check firing first.
+			let fg = FriendGroupOf::<T> {
+				friends: friends([BOB, CHARLIE, DAVE]),
+				friends_needed: 2,
+				inheritor: FERDIE,
+				inheritance_delay: 10,
+				inheritance_priority: 0,
+				cancel_delay: 10,
+			};
+			assert_ok!(Recovery::set_friend_groups(signed(ALICE), vec![fg]));
+			assert_ok!(<T as Config>::Currency::set_balance_on_hold(
+				&crate::HoldReason::FriendGroupsStorage.into(),
+				&ALICE,
+				0
+			));
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other(
+					"FriendGroups entry has zero FriendGroupsStorage hold on lost"
+				)
+			);
+		});
+	}
+
+	#[test]
+	fn detects_zero_inheritor_storage_hold() {
+		new_test_ext().execute_with(|| {
+			let fg = FriendGroupOf::<T> {
+				friends: friends([BOB, CHARLIE, DAVE]),
+				friends_needed: 2,
+				inheritor: FERDIE,
+				inheritance_delay: 10,
+				inheritance_priority: 0,
+				cancel_delay: 10,
+			};
+			assert_ok!(Recovery::set_friend_groups(signed(ALICE), vec![fg]));
+			let ticket = Recovery::inheritor_ticket(&FERDIE).unwrap();
+			Inheritor::<T>::insert(&ALICE, (0u32, FERDIE, ticket));
+			// The ticket placed a real InheritorStorage hold on FERDIE; release it.
+			assert_ok!(<T as Config>::Currency::set_balance_on_hold(
+				&crate::HoldReason::InheritorStorage.into(),
+				&FERDIE,
+				0
+			));
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other(
+					"Inheritor ticket exists but depositor has zero InheritorStorage hold"
+				)
+			);
+		});
+	}
+
+	#[test]
+	fn detects_self_inheritor() {
+		new_test_ext().execute_with(|| {
+			let fg = FriendGroupOf::<T> {
+				friends: friends([BOB, CHARLIE, DAVE]),
+				friends_needed: 2,
+				inheritor: ALICE,
+				inheritance_delay: 10,
+				inheritance_priority: 0,
+				cancel_delay: 10,
+			};
+			assert_ok!(Recovery::set_friend_groups(signed(ALICE), vec![fg]));
+			let ticket = Recovery::inheritor_ticket(&ALICE).unwrap();
+			Inheritor::<T>::insert(&ALICE, (0u32, ALICE, ticket));
+			assert_eq!(
+				Recovery::do_try_state().unwrap_err(),
+				TryRuntimeError::Other("Inheritor entry has inheritor == lost")
+			);
+		});
+	}
 }

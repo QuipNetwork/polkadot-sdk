@@ -1,0 +1,19 @@
+title: 'pallet-revive: charge caller for PVM callee frame memory'
+doc:
+- audience:
+  - Runtime Dev
+  - Runtime User
+  description: |-
+    Follow up to #12673: the caller of a PVM contract pays for the memory the callee's code
+    declares. Each time a frame of PVM code starts (a call, a delegate call, a constructor or
+    the first frame of a transaction), its caller is charged per page of read-write data and of
+    stack that the code declares.
+
+    `WeightInfo` has three new required methods: `pvm_memory_rw_data_per_page`,
+    `pvm_memory_rw_data_init_per_page` and `pvm_memory_stack_per_page`. Runtimes with their own
+    `pallet_revive` weights add them by running the pallet's benchmarks.
+crates:
+- name: pallet-revive
+  bump: major
+- name: asset-hub-westend-runtime
+  bump: patch

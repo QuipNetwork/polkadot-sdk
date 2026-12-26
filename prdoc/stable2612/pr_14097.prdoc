@@ -1,0 +1,40 @@
+title: Make XCM refund formula explicit and easier to read
+doc:
+- audience: Runtime Dev
+  description: |-
+    `UsingComponents`, `SwapFirstAssetTrader` and `TakeFirstAssetTrader` refund a surplus as
+    `fee(weight_held) - fee(weight_held - surplus)` instead of `fee(surplus)`, where
+    `weight_held` is the weight bought and not yet refunded. For a linear `WeightToFee` (or
+    `ChargeWeightInFungibles`) the result is the same. For a non-linear one, such as
+    `BlockRatioFee` or the `max` of the ref time and proof size fees, the trader now keeps
+    exactly the fee of the weight it still holds: a surplus in only one dimension can no longer
+    refund the fee paid for the other.
+
+    A surplus is only released along with a non-zero refund. A surplus refunded with nothing
+    stays held, so when the executor offers it again on the next `RefundSurplus` it is priced
+    against the whole weight held. Repeating `RefundSurplus` can't wear down the weight held,
+    and so the fee kept, in the dimension that does not set the fee.
+
+    `SwapFirstAssetTrader` also refunds the whole fee when the whole weight bought is surplus.
+
+    `UsingComponents` and `SwapFirstAssetTrader` cap the refund by the fee held. With a
+    superadditive `WeightToFee` and weight bought in several parts, the fee held can be less than
+    the fee of the weight held; the trader still keeps at least the fee of the weight it holds,
+    instead of refunding the whole fee for a message that used weight.
+
+    The formula is public as `xcm_builder::weight_refund`, for custom `WeightTrader`s to price
+    their refunds the same way.
+
+    No configuration change or migration is needed.
+- audience: Runtime User
+  description: |-
+    On chains whose XCM fee is the larger of the ref time and proof size fees, such as the
+    system parachains, an XCM refund of unused weight is smaller when the unused weight is
+    mostly in the dimension that does not set the fee. For weight bought once, the fee kept is the
+    fee of the weight the message used. On chains with a linear fee, refunds are unchanged.
+crates:
+- name: staging-xcm-builder
+  bump: minor
+  validate: false
+- name: cumulus-primitives-utility
+  bump: patch

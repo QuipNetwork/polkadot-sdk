@@ -280,3 +280,13 @@ fn dust_removal_goes_to_accumulation_account() {
 			assert_eq!(<Balances as Inspect<AccountId>>::balance(&bob), 0);
 		});
 }
+
+/// The trap account migration of `pallet_xcm` funds the trap account and keeps the existing traps
+/// claimable as legacy traps.
+#[test]
+fn pallet_xcm_trap_account_migration_works() {
+	parachains_runtimes_test_utils::test_cases::pallet_xcm_trap_account_migration_works::<Runtime>(
+		collator_session_keys(),
+		1001,
+	)
+}

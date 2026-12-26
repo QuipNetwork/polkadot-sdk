@@ -1,0 +1,14 @@
+title: Benchmark multisig and whitelist with calls up to 100 000 bytes
+doc:
+- audience: Runtime Dev
+  description: |-
+    The benchmarks of `pallet-multisig` and the `defer_dispatch` benchmark of `pallet-whitelist` fit the weight per byte of the call over lengths up to 100 000 bytes instead of 10 000. `defer_dispatch` uses a call made of empty storage keys.
+
+    The weight of `whitelist::dispatch_whitelisted_call_with_preimage` is the larger of its own benchmark and `defer_dispatch`.
+
+    Runtimes should benchmark both pallets again.
+crates:
+- name: pallet-multisig
+  bump: patch
+- name: pallet-whitelist
+  bump: patch

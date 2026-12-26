@@ -1,0 +1,8 @@
+title: Handle `AbridgedInboundMessagesCollection` corner case
+doc:
+- audience: Runtime Dev
+  description: Modify `AbridgedInboundMessagesCollection::into_abridged()` to keep
+    at least one message in full, in order to guarantee progress.
+crates:
+- name: cumulus-pallet-parachain-system
+  bump: patch

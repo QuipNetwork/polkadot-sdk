@@ -1,0 +1,10 @@
+title: 'pallet-revive: explicitly reject any tx from the zero address'
+doc:
+- audience: Runtime Dev
+  description: |-
+    The zero address is generally considered to be a burn address and often used as the owner of contracts denouncing ownership. While native accounts are mapped to addresses by hashing, and there is no known way to sign for the account that maps to the zero address, this check adds an additional layer of defense in-depth.
+crates:
+- name: pallet-revive-fixtures
+  bump: patch
+- name: pallet-revive
+  bump: patch

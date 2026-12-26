@@ -524,9 +524,9 @@ mod test {
 		ReconnectingWebsocketWorker, RelayHeader, RpcDispatcherMessage, StreamExt, TokioSender,
 	};
 	use jsonrpsee::{
-		core::SubscriptionResult,
+		core::{to_json_raw_value, SubscriptionResult},
 		server::{Server, ServerHandle},
-		PendingSubscriptionSink, RpcModule, SubscriptionMessage,
+		PendingSubscriptionSink, RpcModule,
 	};
 	use sp_runtime::traits::Header as _;
 	use tokio::sync::Semaphore;
@@ -566,7 +566,7 @@ mod test {
 			if let Some(gate) = &notification_gate {
 				gate.acquire().await?.forget();
 			}
-			let head = SubscriptionMessage::from_json(&header(best.load(Ordering::SeqCst)))?;
+			let head = to_json_raw_value(&header(best.load(Ordering::SeqCst)))?;
 			if sink.send(head).await.is_err() {
 				return Ok(());
 			}

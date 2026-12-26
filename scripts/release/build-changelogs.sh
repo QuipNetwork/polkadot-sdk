@@ -55,6 +55,7 @@ fi
 if [[ "$NO_RUNTIMES" == "false" && "$CRATES_ONLY" == "false" ]]; then
   ASSET_HUB_WESTEND_DIGEST=${ASSET_HUB_WESTEND_DIGEST:-"$RELEASE_DIR/digests/asset-hub-westend-srtool-digest.json"}
   BRIDGE_HUB_WESTEND_DIGEST=${BRIDGE_HUB_WESTEND_DIGEST:-"$RELEASE_DIR/digests/bridge-hub-westend-srtool-digest.json"}
+  BULLETIN_WESTEND_DIGEST=${BULLETIN_WESTEND_DIGEST:-"$RELEASE_DIR/digests/bulletin-westend-srtool-digest.json"}
   COLLECTIVES_WESTEND_DIGEST=${COLLECTIVES_WESTEND_DIGEST:-"$RELEASE_DIR/digests/collectives-westend-srtool-digest.json"}
   CORETIME_WESTEND_DIGEST=${CORETIME_WESTEND_DIGEST:-"$RELEASE_DIR/digests/coretime-westend-srtool-digest.json"}
   GLUTTON_WESTEND_DIGEST=${GLUTTON_WESTEND_DIGEST:-"$RELEASE_DIR/digests/glutton-westend-srtool-digest.json"}
@@ -64,6 +65,7 @@ if [[ "$NO_RUNTIMES" == "false" && "$CRATES_ONLY" == "false" ]]; then
   jq \
         --slurpfile srtool_asset_hub_westend "$ASSET_HUB_WESTEND_DIGEST" \
         --slurpfile srtool_bridge_hub_westend "$BRIDGE_HUB_WESTEND_DIGEST" \
+        --slurpfile srtool_bulletin_westend "$BULLETIN_WESTEND_DIGEST" \
         --slurpfile srtool_collectives_westend "$COLLECTIVES_WESTEND_DIGEST" \
         --slurpfile srtool_coretime_westend "$CORETIME_WESTEND_DIGEST" \
         --slurpfile srtool_glutton_westend "$GLUTTON_WESTEND_DIGEST" \
@@ -74,10 +76,11 @@ if [[ "$NO_RUNTIMES" == "false" && "$CRATES_ONLY" == "false" ]]; then
               { order: 10, name: "Westend", data: $srtool_westend[0] },
               { order: 11, name: "Westend AssetHub", data: $srtool_asset_hub_westend[0] },
               { order: 12, name: "Westend BridgeHub", data: $srtool_bridge_hub_westend[0] },
-              { order: 13, name: "Westend Collectives", data: $srtool_collectives_westend[0] },
-              { order: 14, name: "Westend Coretime", data: $srtool_coretime_westend[0] },
-              { order: 15, name: "Westend Glutton", data: $srtool_glutton_westend[0] },
-              { order: 16, name: "Westend People", data: $srtool_people_westend[0] }
+              { order: 13, name: "Westend Bulletin", data: $srtool_bulletin_westend[0] },
+              { order: 14, name: "Westend Collectives", data: $srtool_collectives_westend[0] },
+              { order: 15, name: "Westend Coretime", data: $srtool_coretime_westend[0] },
+              { order: 16, name: "Westend Glutton", data: $srtool_glutton_westend[0] },
+              { order: 17, name: "Westend People", data: $srtool_people_westend[0] }
         ] }' > "$WORKDIR/context.json"
 else
   echo '{}' > "$WORKDIR/context.json"

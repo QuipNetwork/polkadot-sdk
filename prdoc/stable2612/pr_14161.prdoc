@@ -1,0 +1,18 @@
+title: 'statement-store: add a short hash index and a walk by topic that returns hashes'
+doc:
+- audience: Node Dev
+  description: |-
+    The `StatementStore` trait gets two methods that read no statement body, and a custom store
+    has to implement both. `known_short_hashes` answers for each short hash, the first 12 bytes of
+    a statement hash, whether the store holds such a statement or has removed one and still
+    refuses it. `hashes_by_topic` walks the index by topic from a cursor, asks the caller once per
+    topic, skips over a declined topic, and stops after a limit of rows with a cursor to resume
+    from. `ShortHash` moves from `sc-network-statement` to `sp-statement-store`. Nothing calls the
+    methods yet.
+crates:
+- name: sp-statement-store
+  bump: major
+- name: sc-statement-store
+  bump: minor
+- name: sc-network-statement
+  bump: patch

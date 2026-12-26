@@ -30,7 +30,7 @@ use frame_support::{
 };
 use mock::*;
 use pallet_nomination_pools::{
-	BondExtra, BondedPools, CommissionChangeRate, ConfigOp, Error as PoolsError,
+	BondExtra, BondedPools, CommissionChangeRate, ConfigOp, DefensiveError, Error as PoolsError,
 	Event as PoolsEvent, LastPoolId, PoolMember, PoolMembers, PoolState,
 };
 use pallet_staking_async::{
@@ -945,6 +945,76 @@ fn pool_slash_non_proportional_bonded_pool_and_chunks() {
 				PoolsEvent::UnbondingPoolSlashed { pool_id: 1, era: 127, balance: 10 },
 				// out of 40, all was taken.
 				PoolsEvent::PoolSlashed { pool_id: 1, balance: 0 }
+			]
+		);
+	});
+}
+
+#[test]
+fn pool_withdraw_unbonded_cannot_kill_pool_stash() {
+	new_test_ext().execute_with(|| {
+		ExistentialDeposit::set(1);
+		BondingDuration::set(28);
+		assert_active_era(0);
+
+		// GIVEN pool 1 with depositor 10 (40) and member 20 (20).
+		assert_ok!(Pools::create(RuntimeOrigin::signed(10), 40, 10, 10, 10));
+		let bond = 20;
+		assert_ok!(Pools::join(RuntimeOrigin::signed(20), bond, 1));
+
+		// AND member 20 unbonds everything in era 99, unlocking at era 127.
+		Staking::set_era(99);
+		assert_ok!(Pools::unbond(RuntimeOrigin::signed(20), 20, bond));
+
+		// AND a slash in era 100 leaves the pool with no active stake and a chunk of 10.
+		Staking::set_era(100);
+		pallet_staking_async::slashing::do_slash::<Runtime>(
+			&POOL1_BONDED,
+			50,
+			&mut Default::default(),
+			&mut Default::default(),
+			100,
+		);
+		let ledger = pallet_staking_async::Ledger::<Runtime>::get(POOL1_BONDED).unwrap();
+		assert_eq!((ledger.active, ledger.total), (0, 10));
+		assert_eq!(
+			ledger.unlocking.into_inner(),
+			vec![pallet_staking_async::UnlockChunk { value: 10, era: 127 }]
+		);
+		staking_events_since_last_call();
+		pool_events_since_last_call();
+
+		// WHEN the chunk unlocks and `pool_withdraw_unbonded` is called.
+		Staking::set_era(127);
+
+		// THEN the call fails and the pool stash is kept.
+		assert_noop!(
+			Pools::pool_withdraw_unbonded(RuntimeOrigin::signed(99), 1, 0),
+			PoolsError::<Runtime>::Defensive(DefensiveError::BondedStashKilledPrematurely)
+		);
+		assert!(pallet_staking_async::Ledger::<Runtime>::contains_key(POOL1_BONDED));
+		assert!(pallet_staking_async::VirtualStakers::<Runtime>::contains_key(POOL1_BONDED));
+
+		// WHEN the depositor destroys the pool and withdraws for member 20.
+		assert_ok!(Pools::set_state(RuntimeOrigin::signed(10), 1, PoolState::Destroying));
+		assert_ok!(Pools::withdraw_unbonded(RuntimeOrigin::signed(10), 20, 0));
+
+		// THEN member 20 gets the 10 left after the slash and nothing stays held.
+		assert_eq!(Balances::total_balance_on_hold(&20), 0);
+		assert_eq!(Balances::free_balance(20), 100 - 10);
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![
+				StakingEvent::StakerRemoved { stash: POOL1_BONDED },
+				StakingEvent::Withdrawn { stash: POOL1_BONDED, amount: 10 },
+			]
+		);
+		assert_eq!(
+			pool_events_since_last_call(),
+			vec![
+				PoolsEvent::StateChanged { pool_id: 1, new_state: PoolState::Destroying },
+				PoolsEvent::Withdrawn { member: 20, pool_id: 1, balance: 10, points: 20 },
+				PoolsEvent::MemberRemoved { pool_id: 1, member: 20, released_balance: 0 },
 			]
 		);
 	});

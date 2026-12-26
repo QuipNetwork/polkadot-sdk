@@ -90,17 +90,18 @@ where
 	}
 }
 
-impl<T> TransactionExtension<T::RuntimeCall> for VerifySignature<T>
+impl<Call, T> TransactionExtension<Call> for VerifySignature<T>
 where
+	Call: Dispatchable<RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin>,
 	T: Config + Send + Sync,
-	<T::RuntimeCall as Dispatchable>::RuntimeOrigin: AsTransactionAuthorizedOrigin,
+	<Call as Dispatchable>::RuntimeOrigin: AsTransactionAuthorizedOrigin,
 {
 	const IDENTIFIER: &'static str = "VerifyMultiSignature";
 	type Implicit = ();
 	type Val = ();
 	type Pre = ();
 
-	fn weight(&self, _call: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _call: &Call) -> Weight {
 		match &self {
 			// The benchmarked weight of the payload construction and signature checking.
 			Self::Signed { .. } => T::WeightInfo::verify_signature(),
@@ -111,15 +112,15 @@ where
 
 	fn validate(
 		&self,
-		mut origin: <T::RuntimeCall as Dispatchable>::RuntimeOrigin,
-		_call: &T::RuntimeCall,
-		_info: &DispatchInfoOf<T::RuntimeCall>,
+		mut origin: <Call as Dispatchable>::RuntimeOrigin,
+		_call: &Call,
+		_info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_: (),
 		inherited_implication: &impl Encode,
 		_source: TransactionSource,
 	) -> Result<
-		(ValidTransaction, Self::Val, <T::RuntimeCall as Dispatchable>::RuntimeOrigin),
+		(ValidTransaction, Self::Val, <Call as Dispatchable>::RuntimeOrigin),
 		TransactionValidityError,
 	> {
 		// If the extension is disabled, return early.
@@ -158,5 +159,5 @@ where
 		Ok((ValidTransaction::default(), (), origin))
 	}
 
-	impl_tx_ext_default!(T::RuntimeCall; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }

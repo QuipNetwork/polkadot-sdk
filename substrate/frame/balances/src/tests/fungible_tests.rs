@@ -340,6 +340,27 @@ fn frozen_hold_balance_cannot_be_moved_without_force() {
 }
 
 #[test]
+fn zero_value_transfer_emits_no_event() {
+	ExtBuilder::default()
+		.existential_deposit(1)
+		.monied(true)
+		.build_and_execute_with(|| {
+			let _ = events();
+
+			assert_ok!(<Balances as Mutate<_>>::transfer(&1, &2, 0, Preserve));
+			assert_ok!(Balances::transfer_allow_death(Some(1).into(), 2, 0));
+			assert_eq!(events(), []);
+
+			// A non-zero transfer still emits `Transfer`.
+			assert_ok!(<Balances as Mutate<_>>::transfer(&1, &2, 1, Preserve));
+			assert_eq!(
+				events(),
+				[RuntimeEvent::Balances(crate::Event::Transfer { from: 1, to: 2, amount: 1 })]
+			);
+		});
+}
+
+#[test]
 fn transfer_and_hold() {
 	ExtBuilder::default()
 		.existential_deposit(1)
@@ -417,6 +438,24 @@ fn burn_held() {
 			assert_eq!(Balances::total_balance(&account), 6);
 			assert_eq!(Balances::total_issuance(), 106);
 		});
+}
+
+#[test]
+fn best_effort_release_below_ed_does_not_lose_funds() {
+	ExtBuilder::default().existential_deposit(10).build_and_execute_with(|| {
+		// Another provider lets the free balance drop below ED while funds are held.
+		System::inc_providers(&1);
+		Balances::set_balance(&1, 15);
+		assert_ok!(Balances::hold(&TestId::Foo, &1, 15));
+		assert_ok!(Balances::burn_held(&TestId::Foo, &1, 11, Exact, Polite));
+		assert_eq!(Balances::balance(&1), 0);
+		assert_eq!(Balances::balance_on_hold(&TestId::Foo, &1), 4);
+		assert_eq!(Balances::total_issuance(), 4);
+
+		// Only 4 are held, which is below ED, so nothing can be released.
+		assert_noop!(Balances::release(&TestId::Foo, &1, 10, BestEffort), TokenError::CannotCreate);
+		assert_eq!(Balances::total_balance(&1), Balances::total_issuance());
+	});
 }
 
 #[test]

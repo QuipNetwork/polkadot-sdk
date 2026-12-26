@@ -1,0 +1,40 @@
+[package]
+name = "cumulus-aura-authorizer-utils"
+version = "0.2.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+publish = true
+description = "AURA authorization types, signing payloads, and collator proofs for JAM parachains"
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+binary-merkle-tree = { workspace = true }
+blake2b_simd = { workspace = true }
+codec = { workspace = true, features = ["derive", "max-encoded-len"] }
+hash-db = { workspace = true }
+hash256-std-hasher = { workspace = true }
+jam-codec = { workspace = true, features = ["derive"] }
+jam-types = { workspace = true }
+polkadot-parachain-primitives = { workspace = true }
+primitive-types = { workspace = true, features = ["codec"] }
+sp-crypto-hashing = { workspace = true }
+
+[features]
+default = []
+std = [
+	"binary-merkle-tree/std",
+	"blake2b_simd/std",
+	"codec/std",
+	"hash-db/std",
+	"hash256-std-hasher/std",
+	"jam-codec/std",
+	"jam-types/std",
+	"polkadot-parachain-primitives/std",
+	"primitive-types/std",
+	"sp-crypto-hashing/std",
+]

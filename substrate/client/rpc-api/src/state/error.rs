@@ -18,7 +18,9 @@
 
 //! State RPC errors.
 
-use jsonrpsee::types::error::{ErrorObject, ErrorObjectOwned};
+use jsonrpsee::types::error::{
+	ErrorObject, ErrorObjectOwned, OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG,
+};
 
 /// State RPC Result type.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -56,6 +58,12 @@ pub enum Error {
 	/// A recorded runtime call was denied because unsafe RPC methods are disabled on this node.
 	#[error("Recorded runtime calls are unsafe and disabled on this node")]
 	CallRecordedDenied,
+	/// The response exceeds the maximum response size.
+	#[error("Response exceeds the maximum size of {max} bytes")]
+	ResponseTooBig {
+		/// Maximum response size in bytes.
+		max: u32,
+	},
 }
 
 /// Base code for all state errors.
@@ -84,6 +92,12 @@ impl From<Error> for ErrorObjectOwned {
 			Error::CallRecordedDenied => {
 				ErrorObject::owned(CALL_RECORDED_DENIED_ERROR_CODE, e.to_string(), None::<()>)
 			},
+			// The same error the rpc server reports for a response that is too big.
+			Error::ResponseTooBig { max } => ErrorObject::owned(
+				OVERSIZED_RESPONSE_CODE,
+				OVERSIZED_RESPONSE_MSG,
+				Some(format!("Exceeded max limit of {max}")),
+			),
 			e => ErrorObject::owned(BASE_ERROR + 3, e.to_string(), None::<()>),
 		}
 	}

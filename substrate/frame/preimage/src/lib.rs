@@ -341,6 +341,9 @@ impl<T: Config> Pallet<T> {
 		// We take a deposit only if there is a provided depositor and the preimage was not
 		// previously requested. This also allows the tx to pay no fee.
 		let status = match (RequestStatusFor::<T>::get(hash), maybe_depositor) {
+			(Some(RequestStatus::Requested { maybe_len: Some(_), .. }), Some(_)) => {
+				return Err(Error::<T>::AlreadyNoted.into())
+			},
 			(Some(RequestStatus::Requested { maybe_ticket, count, .. }), _) => {
 				RequestStatus::Requested { maybe_ticket, count, maybe_len: Some(len) }
 			},

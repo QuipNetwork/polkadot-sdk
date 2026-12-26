@@ -71,6 +71,15 @@ fn generate_unscrupulous_account<T: Config<I>, I: 'static>(index: u32) -> T::Acc
 	funded_account::<T, I>("unscrupulous", index)
 }
 
+/// Hash identifying a motion in the underlying collective, see
+/// `pallet_collective::Pallet::proposal_hash`.
+fn proposal_hash<T: Config<I>, I: 'static>(
+	proposal: &<T as Config<I>>::Proposal,
+	threshold: u32,
+) -> T::Hash {
+	T::Hashing::hash_of(&(proposal, threshold))
+}
+
 fn set_members<T: Config<I>, I: 'static>() {
 	let fellows: BoundedVec<_, T::MaxMembersCount> =
 		BoundedVec::try_from(vec![fellow::<T, I>(1), fellow::<T, I>(2)]).unwrap();
@@ -119,7 +128,7 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal),
+				Box::new(CachedCall::new(proposal)),
 				bytes_in_storage,
 			)?;
 		}
@@ -131,11 +140,11 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(proposer.clone()),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(CachedCall::new(proposal.clone())),
 			bytes_in_storage,
 		);
 
-		let proposal_hash = T::Hashing::hash_of(&proposal);
+		let proposal_hash = proposal_hash::<T, I>(&proposal, threshold);
 		assert_eq!(T::ProposalProvider::proposal_of(proposal_hash), Some(proposal));
 		Ok(())
 	}
@@ -166,10 +175,10 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				b,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = proposal_hash::<T, I>(&proposal, threshold);
 		}
 
 		let index = p - 1;
@@ -232,10 +241,10 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = proposal_hash::<T, I>(&proposal, threshold);
 			assert_eq!(T::ProposalProvider::proposal_of(last_hash), Some(proposal));
 		}
 
@@ -303,10 +312,10 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = proposal_hash::<T, I>(&proposal, threshold);
 			assert_eq!(T::ProposalProvider::proposal_of(last_hash), Some(proposal));
 		}
 
@@ -380,10 +389,10 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = proposal_hash::<T, I>(&proposal, threshold);
 			assert_eq!(T::ProposalProvider::proposal_of(last_hash), Some(proposal));
 		}
 
@@ -447,10 +456,10 @@ mod benchmarks {
 			Alliance::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(CachedCall::new(proposal.clone())),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = proposal_hash::<T, I>(&proposal, threshold);
 			assert_eq!(T::ProposalProvider::proposal_of(last_hash), Some(proposal));
 		}
 

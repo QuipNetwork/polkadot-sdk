@@ -226,6 +226,8 @@ pub struct Config {
 	pub execute_worker_spawn_timeout: Duration,
 	/// The maximum number of execute workers that can run at the same time.
 	pub execute_workers_max_num: usize,
+	/// Whether to enable logging for PVFs.
+	pub enable_pvf_logging: bool,
 }
 
 impl Config {
@@ -239,6 +241,7 @@ impl Config {
 		execute_workers_max_num: usize,
 		prepare_workers_soft_max_num: usize,
 		prepare_workers_hard_max_num: usize,
+		enable_pvf_logging: bool,
 	) -> Self {
 		Self {
 			cache_path,
@@ -253,6 +256,7 @@ impl Config {
 			execute_worker_program_path,
 			execute_worker_spawn_timeout: Duration::from_secs(3),
 			execute_workers_max_num,
+			enable_pvf_logging,
 		}
 	}
 }
@@ -333,6 +337,7 @@ pub async fn start(
 		config.execute_worker_spawn_timeout,
 		config.node_version,
 		security_status,
+		config.enable_pvf_logging,
 	);
 
 	let (to_sweeper_tx, to_sweeper_rx) = mpsc::channel(100);
@@ -1919,5 +1924,60 @@ pub(crate) mod tests {
 		drop(result_rx);
 
 		test.poll_ensure_to_execute_queue_is_empty().await;
+	}
+
+	#[tokio::test]
+	async fn execute_queue_keeps_draining_host_requests_while_artifact_removal_is_pending() {
+		// Far more than fit into the execute queue channel, so the host blocks while dispatching
+		// them.
+		const WAITING_EXECUTIONS: usize = 30;
+		let mut test = Builder::default().build();
+		let mut host = test.host_handle();
+		let pvd = Arc::new(PersistedValidationData::default());
+		let pov = Arc::new(PoV { block_data: BlockData(b"pov".to_vec()) });
+
+		let mut waiting_result_rxs = Vec::new();
+		for _ in 0..WAITING_EXECUTIONS {
+			let (result_tx, result_rx) = oneshot::channel();
+			run_until(
+				&mut test.run,
+				host.execute_pvf(
+					PvfPrepData::from_discriminator(1),
+					test_validation_context(pvd.clone(), pov.clone()),
+					Priority::Normal,
+					PvfExecKind::Approval,
+					result_tx,
+				)
+				.boxed(),
+			)
+			.await
+			.unwrap();
+			waiting_result_rxs.push(result_rx);
+		}
+		test.from_prepare_queue_tx
+			.send(prepare::FromQueue {
+				artifact_id: artifact_id(1),
+				result: Ok(PrepareSuccess::default()),
+			})
+			.await
+			.unwrap();
+		assert!(futures::poll!(&mut test.run).is_pending());
+
+		let (result_tx, result_rx) = oneshot::channel();
+		let mut run_queue = execute::run_queue_with_runtime_construction_error(
+			test.to_execute_queue_rx,
+			test.from_execute_queue_tx,
+			artifact_id(1),
+			result_tx,
+		)
+		.await
+		.boxed();
+		assert!(futures::poll!(&mut run_queue).is_pending());
+
+		let mut host_and_queue = futures::future::select(test.run, run_queue).map(|_| ());
+		assert_matches!(
+			run_until(&mut host_and_queue, result_rx).await,
+			Ok(Err(ValidationError::PossiblyInvalid(PossiblyInvalidError::RuntimeConstruction(_))))
+		);
 	}
 }

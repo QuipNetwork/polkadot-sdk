@@ -39,7 +39,10 @@ use sc_service::{
 use sc_transaction_pool_api::TransactionPool;
 use sp_blockchain::HeaderBackend;
 use sp_runtime::traits::Block as BlockT;
-use std::{iter, net::Ipv4Addr, pin::Pin, sync::Arc, task::Context, thread, time::Duration};
+use std::{
+	iter, net::Ipv4Addr, num::NonZeroU32, pin::Pin, sync::Arc, task::Context, thread,
+	time::Duration,
+};
 use tempfile::TempDir;
 use tokio::{runtime::Runtime, time};
 
@@ -72,7 +75,7 @@ pub trait TestNetNode: Clone + Future<Output = Result<(), Error>> + Send + 'stat
 	type Backend: Backend<Self::Block>;
 	type Executor: CallExecutor<Self::Block> + Send + Sync;
 	type RuntimeApi: Send + Sync;
-	type TransactionPool: TransactionPool<Block = Self::Block>;
+	type TransactionPool: TransactionPool<Block = Self::Block> + ?Sized;
 
 	fn client(&self) -> Arc<Client<Self::Backend, Self::Executor, Self::Block, Self::RuntimeApi>>;
 	fn transaction_pool(&self) -> Arc<Self::TransactionPool>;
@@ -81,7 +84,7 @@ pub trait TestNetNode: Clone + Future<Output = Result<(), Error>> + Send + 'stat
 	fn spawn_handle(&self) -> SpawnTaskHandle;
 }
 
-pub struct TestNetComponents<TBl: BlockT, TBackend, TExec, TRtApi, TExPool> {
+pub struct TestNetComponents<TBl: BlockT, TBackend, TExec, TRtApi, TExPool: ?Sized> {
 	task_manager: Arc<Mutex<TaskManager>>,
 	client: Arc<Client<TBackend, TExec, TBl, TRtApi>>,
 	transaction_pool: Arc<TExPool>,
@@ -89,7 +92,7 @@ pub struct TestNetComponents<TBl: BlockT, TBackend, TExec, TRtApi, TExPool> {
 	sync: Arc<SyncingService<TBl>>,
 }
 
-impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool>
+impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool: ?Sized>
 	TestNetComponents<TBl, TBackend, TExec, TRtApi, TExPool>
 {
 	pub fn new(
@@ -109,7 +112,7 @@ impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool>
 	}
 }
 
-impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool> Clone
+impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool: ?Sized> Clone
 	for TestNetComponents<TBl, TBackend, TExec, TRtApi, TExPool>
 {
 	fn clone(&self) -> Self {
@@ -123,7 +126,7 @@ impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool> Clone
 	}
 }
 
-impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool> Future
+impl<TBl: BlockT, TBackend, TExec, TRtApi, TExPool: ?Sized> Future
 	for TestNetComponents<TBl, TBackend, TExec, TRtApi, TExPool>
 {
 	type Output = Result<(), Error>;
@@ -140,7 +143,7 @@ where
 	TBackend: sc_client_api::Backend<TBl> + Send + Sync + 'static,
 	TExec: CallExecutor<TBl> + Send + Sync + 'static,
 	TRtApi: Send + Sync + 'static,
-	TExPool: TransactionPool<Block = TBl> + Send + Sync + 'static,
+	TExPool: TransactionPool<Block = TBl> + Send + Sync + 'static + ?Sized,
 {
 	type Block = TBl;
 	type Backend = TBackend;
@@ -251,7 +254,7 @@ fn node_config<E: ChainSpecExtension + Clone + 'static + Send + Sync>(
 			id_provider: Default::default(),
 			max_subs_per_conn: Default::default(),
 			port: 9944,
-			message_buffer_capacity: Default::default(),
+			message_buffer_capacity: NonZeroU32::new(64).expect("64 is non-zero; qed"),
 			batch_config: RpcBatchRequestConfig::Unlimited,
 			rate_limit: None,
 			rate_limit_whitelisted_ips: Default::default(),

@@ -20,6 +20,8 @@
 //! Structured after `polkadot/xcm/xcm-simulator/example/src/parachain`, trimmed to what the
 //! registrar needs and with `ParentAsSuperuser` added to the origin converter so the relay
 //! chain's `Superuser` reports land as `Root` here.
+//!
+//! The managed para runs this same runtime, as ParaA and ParaB do in that example.
 
 use frame_support::{
 	construct_runtime, derive_impl, parameter_types,
@@ -30,19 +32,20 @@ use frame_support::{
 	weights::Weight,
 };
 use frame_system::EnsureRoot;
+use polkadot_primitives::{AbridgedHostConfiguration, AsyncBackingParams};
 use sp_runtime::{traits::IdentityLookup, AccountId32};
 use xcm::latest::prelude::*;
 use xcm_builder::{
 	AccountId32Aliases, AllowUnpaidExecutionFrom, DescribeAllTerminal, DescribeFamily,
 	EnsureDecodableXcm, EnsureXcmOrigin, FixedWeightBounds, FrameTransactionalProcessor,
-	FungibleAdapter, HashedDescription, IsConcrete, ParentAsSuperuser, SignedAccountId32AsNative,
-	SignedToAccountId32, SovereignSignedViaLocation,
+	FungibleAdapter, HashedDescription, IsConcrete, ParentAsSuperuser, SiblingParachainAsNative,
+	SignedAccountId32AsNative, SignedToAccountId32, SovereignSignedViaLocation,
 };
 use xcm_executor::XcmExecutor;
 use xcm_simulator::mock_message_queue;
 
 use crate::{
-	senders::{ParaSendToRelay, PARA_ID},
+	senders::{EnsureSiblingPara, ParaSendToRelay},
 	MAX_CODE_SIZE, MAX_HEAD_SIZE, MIN_CODE_SIZE,
 };
 
@@ -78,11 +81,19 @@ impl mock_message_queue::Config for Runtime {
 	type XcmExecutor = XcmExecutor<XcmConfig>;
 }
 
+impl cumulus_pallet_xcm::Config for Runtime {
+	type RuntimeEvent = RuntimeEvent;
+	type XcmExecutor = XcmExecutor<XcmConfig>;
+}
+
 parameter_types! {
 	pub const RelayLocation: Location = Location::parent();
 	pub const RelayNetwork: NetworkId = ByGenesis([0; 32]);
-	pub UniversalLocation: InteriorLocation =
-		[GlobalConsensus(RelayNetwork::get()), Parachain(PARA_ID)].into();
+	pub UniversalLocation: InteriorLocation = [
+		GlobalConsensus(RelayNetwork::get()),
+		Parachain(mock_message_queue::ParachainId::<Runtime>::get().into()),
+	]
+	.into();
 	pub const BaseXcmWeight: Weight = Weight::from_parts(1_000, 1_000);
 	pub const MaxInstructions: u32 = 100;
 	pub const MaxAssetsIntoHolding: u32 = 64;
@@ -98,10 +109,12 @@ pub type LocalAssetTransactor =
 
 /// Note `ParentAsSuperuser`: it is what turns the relay chain's `OriginKind::Superuser` report
 /// into `Root` here, which is what `pallet-registrar-para`'s `RelayOrigin` accepts.
+/// `SiblingParachainAsNative` gives a sibling's own call the origin `ParachainOrigin` accepts.
 pub type OriginConverter = (
 	SovereignSignedViaLocation<LocationConverter, RuntimeOrigin>,
 	SignedAccountId32AsNative<RelayNetwork, RuntimeOrigin>,
 	ParentAsSuperuser<RuntimeOrigin>,
+	SiblingParachainAsNative<cumulus_pallet_xcm::Origin, RuntimeOrigin>,
 	pallet_xcm::XcmPassthrough<RuntimeOrigin>,
 );
 
@@ -162,12 +175,36 @@ impl pallet_xcm::Config for Runtime {
 	type CurrencyMatcher = ();
 	type TrustedLockers = ();
 	type SovereignAccountOf = LocationConverter;
+	type TrapAccountLocation = pallet_xcm::AccountId32TrapLocation;
 	type MaxLockers = ConstU32<8>;
 	type MaxRemoteLockConsumers = ConstU32<0>;
 	type RemoteLockConsumerIdentifier = ();
 	type WeightInfo = pallet_xcm::TestWeightInfo;
 	type AdminOrigin = EnsureRoot<AccountId>;
 	type AuthorizedAliasConsideration = Disabled;
+}
+
+parameter_types! {
+	/// What parachain-system would report: the same limits the relay chain's genesis uses.
+	pub static HostConfig: Option<AbridgedHostConfiguration> = Some(AbridgedHostConfiguration {
+		max_code_size: MAX_CODE_SIZE,
+		max_head_data_size: MAX_HEAD_SIZE,
+		max_upward_queue_count: 0,
+		max_upward_queue_size: 0,
+		max_upward_message_size: 0,
+		max_upward_message_num_per_candidate: 0,
+		hrmp_max_message_num_per_candidate: 0,
+		validation_upgrade_cooldown: 0,
+		validation_upgrade_delay: 0,
+		async_backing_params: AsyncBackingParams { allowed_ancestry_len: 0, max_candidate_depth: 0 },
+	});
+}
+
+#[cfg(feature = "runtime-benchmarks")]
+impl pallet_registrar_para::BenchmarkHelper for HostConfig {
+	fn set_host_configuration(config: AbridgedHostConfiguration) {
+		HostConfig::set(Some(config));
+	}
 }
 
 parameter_types! {
@@ -196,15 +233,18 @@ impl pallet_registrar_para::Config for Runtime {
 	// The relay chain reports with `OriginKind::Superuser`, which `ParentAsSuperuser` turns into
 	// `Root`. Nothing else on this chain can produce a `Root` origin in these tests.
 	type RelayOrigin = EnsureRoot<AccountId>;
+	type ParachainOrigin = EnsureSiblingPara;
+	type ForceOrigin = EnsureRoot<AccountId>;
 	type FirstPublicParaId = ConstU32<FIRST_PARA_ID>;
 	type MinCodeSize = ConstU32<MIN_CODE_SIZE>;
-	type MaxCodeSize = ConstU32<MAX_CODE_SIZE>;
-	type MaxHeadDataSize = ConstU32<MAX_HEAD_SIZE>;
+	type HostConfiguration = HostConfig;
 	type PendingDeadline = ConstU64<PENDING_DEADLINE>;
 	// No parachain-system in this simulator; production runtimes should use
 	// `cumulus_pallet_parachain_system::RelaychainDataProvider`.
 	type BlockNumberProvider = System;
 	type WeightInfo = ();
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = HostConfig;
 }
 
 use frame_support::traits::ConstU64;
@@ -218,5 +258,6 @@ construct_runtime!(
 		MsgQueue: mock_message_queue,
 		PolkadotXcm: pallet_xcm,
 		Registrar: pallet_registrar_para,
+		CumulusXcm: cumulus_pallet_xcm,
 	}
 );

@@ -1,0 +1,15 @@
+title: 'staking-async: candidate unbonding duration and active era slashes on withdraw'
+doc:
+- audience: [Runtime Dev, Runtime User]
+  description: |-
+    `unbond` uses the full `BondingDuration` for validator candidates and for stashes that were
+    candidates in the last `BondingDuration` eras. Nominators that were never candidates keep
+    `NominatorFastUnbondDuration`.
+
+    `withdraw_unbonded` also waits until the slashes of the active era are applied. Until then
+    it fails with the new `UnappliedSlashesInActiveEra` error.
+crates:
+- name: pallet-staking-async
+  bump: major
+- name: asset-hub-westend-runtime
+  bump: patch

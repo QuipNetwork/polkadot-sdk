@@ -18,10 +18,16 @@
 
 use self::error::Error;
 use super::*;
-use crate::testing::{allow_unsafe, deny_unsafe, test_executor, timeout_secs};
+use crate::{
+	testing::{allow_unsafe, deny_unsafe, test_executor, timeout_secs},
+	MaxResponseSize,
+};
 use assert_matches::assert_matches;
 use futures::executor;
-use jsonrpsee::{core::EmptyServerParams as EmptyParams, MethodsError as RpcError};
+use jsonrpsee::{
+	core::EmptyServerParams as EmptyParams, types::error::OVERSIZED_RESPONSE_CODE,
+	MethodsError as RpcError,
+};
 use sc_block_builder::BlockBuilderBuilder;
 use sp_consensus::BlockOrigin;
 use sp_core::{hash::H256, storage::ChildInfo};
@@ -111,7 +117,12 @@ async fn should_return_storage_entries() {
 	let keys = &[StorageKey(KEY1.to_vec()), StorageKey(KEY2.to_vec())];
 	assert_eq!(
 		child
-			.storage_entries(prefixed_storage_key(), keys.to_vec(), Some(genesis_hash).into())
+			.storage_entries(
+				&allow_unsafe(),
+				prefixed_storage_key(),
+				keys.to_vec(),
+				Some(genesis_hash).into(),
+			)
 			.map(|x| x.into_iter().map(|x| x.map(|x| x.0.len()).unwrap()).sum::<usize>())
 			.unwrap(),
 		CHILD_VALUE1.len() + CHILD_VALUE2.len()
@@ -122,7 +133,12 @@ async fn should_return_storage_entries() {
 	failing_keys.extend_from_slice(keys);
 	assert_matches!(
 		child
-			.storage_entries(prefixed_storage_key(), failing_keys, Some(genesis_hash).into())
+			.storage_entries(
+				&allow_unsafe(),
+				prefixed_storage_key(),
+				failing_keys,
+				Some(genesis_hash).into(),
+			)
 			.map(|x| x.iter().all(|x| x.is_some())),
 		Ok(false)
 	);
@@ -173,7 +189,12 @@ async fn should_return_child_storage_entries() {
 	let keys = vec![StorageKey(b"key1".to_vec()), StorageKey(b"key2".to_vec())];
 
 	let res = child
-		.storage_entries(child_key.clone(), keys.clone(), Some(genesis_hash).into())
+		.storage_entries(
+			&allow_unsafe(),
+			child_key.clone(),
+			keys.clone(),
+			Some(genesis_hash).into(),
+		)
 		.unwrap();
 
 	assert_matches!(
@@ -502,7 +523,7 @@ async fn should_query_storage() {
 		);
 
 		// single block range
-		let result = api.query_storage_at(keys.clone(), Some(block1_hash));
+		let result = api.query_storage_at(&ext, keys.clone(), Some(block1_hash));
 
 		assert_eq!(
 			result.unwrap(),
@@ -585,6 +606,36 @@ async fn wildcard_storage_subscriptions_are_rpc_unsafe() {
 }
 
 #[tokio::test]
+async fn get_keys_is_rpc_unsafe() {
+	let client = Arc::new(substrate_test_runtime_client::new());
+	let (api, child) = new_full(client, test_executor(), None);
+	let mut api_rpc = api.into_rpc();
+	let mut child_rpc = child.into_rpc();
+	let prefix = StorageKey(Vec::new());
+	let child_params = (prefixed_storage_key(), prefix.clone());
+
+	api_rpc.extensions_mut().insert(DenyUnsafe::Yes);
+	child_rpc.extensions_mut().insert(DenyUnsafe::Yes);
+
+	let err = api_rpc.call::<_, Vec<StorageKey>>("state_getKeys", [prefix.clone()]).await;
+	assert_matches!(err, Err(RpcError::JsonRpc(e)) if e.message() == "RPC call is unsafe to be called externally");
+	let err = child_rpc
+		.call::<_, Vec<StorageKey>>("childstate_getKeys", child_params.clone())
+		.await;
+	assert_matches!(err, Err(RpcError::JsonRpc(e)) if e.message() == "RPC call is unsafe to be called externally");
+
+	api_rpc.extensions_mut().insert(DenyUnsafe::No);
+	child_rpc.extensions_mut().insert(DenyUnsafe::No);
+
+	let keys = api_rpc.call::<_, Vec<StorageKey>>("state_getKeys", [prefix]).await.unwrap();
+	assert!(!keys.is_empty());
+	assert!(child_rpc
+		.call::<_, Vec<StorageKey>>("childstate_getKeys", child_params)
+		.await
+		.is_ok());
+}
+
+#[tokio::test]
 async fn concrete_storage_subscriptions_are_rpc_safe() {
 	let client = Arc::new(substrate_test_runtime_client::new());
 	let (api, _child) = new_full(client, test_executor(), None);
@@ -595,4 +646,286 @@ async fn concrete_storage_subscriptions_are_rpc_safe() {
 	let sub = api_rpc.subscribe_unbounded("state_subscribeStorage", [[key]]).await;
 
 	assert!(sub.is_ok());
+}
+
+/// The length of `bytes` as a quoted hex string.
+fn hex_size(bytes: &[u8]) -> u32 {
+	bytes.len() as u32 * 2 + 4
+}
+
+#[tokio::test]
+async fn subscribe_storage_deduplicates_initial_keys() {
+	let client = Arc::new(
+		TestClientBuilder::new()
+			.add_extra_storage(b":a".to_vec(), vec![1])
+			.add_extra_storage(b":b".to_vec(), vec![2])
+			.build(),
+	);
+	let (api, _child) = new_full(client, test_executor(), None);
+	let mut api_rpc = api.into_rpc();
+	api_rpc.extensions_mut().insert(DenyUnsafe::Yes);
+
+	let key_a = StorageKey(b":a".to_vec());
+	let key_b = StorageKey(b":b".to_vec());
+	let missing = StorageKey(b":missing".to_vec());
+	let keys = vec![
+		key_a.clone(),
+		key_b.clone(),
+		key_a.clone(),
+		missing.clone(),
+		key_b.clone(),
+		missing.clone(),
+	];
+
+	let mut sub = api_rpc.subscribe_unbounded("state_subscribeStorage", [keys]).await.unwrap();
+	let (initial, _) = timeout_secs(10, sub.next::<StorageChangeSet<H256>>())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+
+	assert_eq!(
+		initial.changes,
+		vec![
+			(key_a, Some(StorageData(vec![1]))),
+			(key_b, Some(StorageData(vec![2]))),
+			(missing, None),
+		],
+	);
+}
+
+#[tokio::test]
+async fn subscribe_storage_limits_initial_notification_size() {
+	use jsonrpsee::{
+		core::id_providers::RandomStringIdProvider,
+		types::{Id, Params},
+		BoundedSubscriptions, MethodCallback, MethodSink, SubscriptionState,
+	};
+
+	const VALUE_A: &[u8] = &[0xaa; 100];
+	const VALUE_B: &[u8] = &[0xbb; 50];
+
+	let client = Arc::new(
+		TestClientBuilder::new()
+			.add_extra_storage(b":a".to_vec(), VALUE_A.to_vec())
+			.add_extra_storage(b":b".to_vec(), VALUE_B.to_vec())
+			.build(),
+	);
+	let (api, _child) = new_full(client, test_executor(), None);
+	let api_rpc = api.into_rpc();
+	let Some(MethodCallback::Subscription(callback)) = api_rpc.method("state_subscribeStorage")
+	else {
+		panic!("state_subscribeStorage is a registered subscription");
+	};
+
+	// Use fixed-length IDs so successive notifications have the same encoded size.
+	let ids = RandomStringIdProvider::new(16);
+	let subscribe = async |policy: DenyUnsafe, limit: u32, params: &str| {
+		let mut ext = Extensions::new();
+		ext.insert(policy);
+		ext.insert(MaxResponseSize(limit));
+		let state = SubscriptionState {
+			conn_id: Default::default(),
+			id_provider: &ids,
+			subscription_permit: BoundedSubscriptions::new(1)
+				.acquire()
+				.expect("one free slot; qed"),
+		};
+		let (tx, rx) = tokio::sync::mpsc::channel(2);
+		let response =
+			callback(Id::Number(1), Params::new(Some(params)), MethodSink::new(tx), state, ext)
+				.await;
+		(response, rx)
+	};
+
+	let keys =
+		[StorageKey(b":a".to_vec()), StorageKey(b":b".to_vec()), StorageKey(b":missing".to_vec())];
+	let params = serde_json::to_string(&[keys]).expect("storage keys serialize; qed");
+
+	// Measure the initial notification.
+	let (response, mut messages) = subscribe(DenyUnsafe::Yes, u32::MAX, &params).await;
+	assert!(response.is_success());
+	messages.recv().await.expect("subscription acknowledgement; qed");
+	let notification = timeout_secs(10, messages.recv())
+		.await
+		.expect("initial notification arrives in time; qed")
+		.expect("subscription is open; qed");
+	let size = u32::try_from(notification.get().len()).expect("test notification fits u32; qed");
+
+	// The limit applies whether or not unsafe RPCs are allowed.
+	for policy in [DenyUnsafe::Yes, DenyUnsafe::No] {
+		let (response, _) = subscribe(policy, size, &params).await;
+		assert!(response.is_success());
+		let (response, _) = subscribe(policy, size - 1, &params).await;
+		assert_eq!(response.as_error_code(), Some(OVERSIZED_RESPONSE_CODE));
+	}
+
+	// Without keys there is no initial notification that could be too big.
+	let (response, _) = subscribe(DenyUnsafe::Yes, 64, "[[]]").await;
+	assert!(response.is_success());
+}
+
+#[tokio::test]
+async fn query_storage_limits_response_size() {
+	const VALUE_A: &[u8] = &[0xaa; 100];
+	const VALUE_B: &[u8] = &[0xbb; 50];
+
+	let client = Arc::new(
+		TestClientBuilder::new()
+			.add_extra_storage(b":a".to_vec(), VALUE_A.to_vec())
+			.add_extra_storage(b":b".to_vec(), VALUE_B.to_vec())
+			.build(),
+	);
+	let genesis_hash = client.genesis_hash();
+	let (api, _child) = new_full(client, test_executor(), None);
+	let key_a = StorageKey(b":a".to_vec());
+	let key_b = StorageKey(b":b".to_vec());
+	let missing = StorageKey(b":missing".to_vec());
+	// Repeated keys don't count.
+	let keys = vec![key_a.clone(), key_b.clone(), missing.clone(), key_a.clone()];
+	// The size of a change as `[key,value]`.
+	let change_size = |key: &[u8], value: Option<&[u8]>| {
+		b"[,]".len() as u32 + hex_size(key) + value.map_or(b"null".len() as u32, hex_size)
+	};
+	let size = change_size(b":a", Some(VALUE_A)) +
+		change_size(b":b", Some(VALUE_B)) +
+		change_size(b":missing", None);
+
+	let mut ext = allow_unsafe();
+	ext.insert(MaxResponseSize(size));
+	let expected = vec![StorageChangeSet {
+		block: genesis_hash,
+		changes: vec![
+			(key_a, Some(StorageData(VALUE_A.to_vec()))),
+			(key_b, Some(StorageData(VALUE_B.to_vec()))),
+			(missing, None),
+		],
+	}];
+	assert_eq!(api.query_storage_at(&ext, keys.clone(), None).unwrap(), expected);
+	assert_eq!(api.query_storage(&ext, keys.clone(), genesis_hash, None).unwrap(), expected);
+
+	ext.insert(MaxResponseSize(size - 1));
+	assert_matches!(
+		api.query_storage_at(&ext, keys.clone(), None),
+		Err(Error::ResponseTooBig { max }) if max == size - 1
+	);
+	assert_matches!(
+		api.query_storage(&ext, keys, genesis_hash, None),
+		Err(Error::ResponseTooBig { max }) if max == size - 1
+	);
+}
+
+#[tokio::test]
+async fn child_storage_entries_limits_response_size() {
+	const VALUE: &[u8] = &[0xaa; 100];
+
+	let child_info = ChildInfo::new_default(STORAGE_KEY);
+	let client = Arc::new(
+		TestClientBuilder::new()
+			.add_extra_child_storage(&child_info, b"key".to_vec(), VALUE.to_vec())
+			.build(),
+	);
+	let (_api, child) = new_full(client, test_executor(), None);
+	let key = StorageKey(b"key".to_vec());
+	let missing = StorageKey(b"missing".to_vec());
+	let value = Some(StorageData(VALUE.to_vec()));
+	let mut ext = allow_unsafe();
+
+	for (keys, expected) in [
+		(vec![key.clone(), missing.clone(), key], vec![value.clone(), None, value]),
+		(vec![missing.clone(), missing], vec![None, None]),
+		(vec![], vec![]),
+	] {
+		let size =
+			serde_json::to_vec(&expected).expect("storage entries serialize; qed").len() as u32;
+		ext.insert(MaxResponseSize(size));
+		assert_eq!(
+			child
+				.storage_entries(&ext, prefixed_storage_key(), keys.clone(), None)
+				.expect("result fits the exact limit; qed"),
+			expected,
+		);
+
+		ext.insert(MaxResponseSize(size - 1));
+		assert_matches!(
+			child.storage_entries(&ext, prefixed_storage_key(), keys, None),
+			Err(Error::ResponseTooBig { max }) if max == size - 1
+		);
+	}
+}
+
+#[tokio::test]
+async fn read_proof_limits_response_size() {
+	use sc_client_api::ProofProvider;
+
+	const VALUE_A: &[u8] = &[0xaa; 100];
+	const VALUE_B: &[u8] = &[0xbb; 50];
+
+	let child_info = ChildInfo::new_default(STORAGE_KEY);
+	let client = Arc::new(
+		TestClientBuilder::new()
+			.add_extra_storage(b":a".to_vec(), VALUE_A.to_vec())
+			.add_extra_storage(b":b".to_vec(), VALUE_B.to_vec())
+			.add_extra_child_storage(&child_info, b":a".to_vec(), VALUE_A.to_vec())
+			.add_extra_child_storage(&child_info, b":b".to_vec(), VALUE_B.to_vec())
+			.build(),
+	);
+	let genesis_hash = client.genesis_hash();
+	let (api, child) = new_full(client.clone(), test_executor(), None);
+	let raw_keys: [&[u8]; 3] = [b":a", b":b", b":missing"];
+	// Repeated keys don't change the proof.
+	let keys: Vec<_> = raw_keys
+		.iter()
+		.chain(&raw_keys[..1])
+		.map(|key| StorageKey(key.to_vec()))
+		.collect();
+	let to_read_proof = |nodes: Vec<Vec<u8>>| ReadProof {
+		at: genesis_hash,
+		proof: nodes.into_iter().map(Into::into).collect(),
+	};
+	// The order of the proof nodes is unspecified.
+	let sorted = |mut read_proof: ReadProof<H256>| {
+		read_proof.proof.sort_by(|a, b| a.0.cmp(&b.0));
+		read_proof
+	};
+
+	let expected = to_read_proof(
+		client
+			.read_proof(genesis_hash, &mut raw_keys.iter().copied())
+			.unwrap()
+			.into_iter_nodes()
+			.collect(),
+	);
+	let size = serde_json::to_vec(&expected).unwrap().len() as u32;
+	let mut ext = allow_unsafe();
+	ext.insert(MaxResponseSize(size));
+	assert_eq!(sorted(api.read_proof(&ext, keys.clone(), None).unwrap()), expected);
+	ext.insert(MaxResponseSize(size - 1));
+	assert_matches!(
+		api.read_proof(&ext, keys.clone(), None),
+		Err(Error::ResponseTooBig { max }) if max == size - 1
+	);
+
+	let expected = to_read_proof(
+		client
+			.read_child_proof(genesis_hash, &child_info, &mut raw_keys.iter().copied())
+			.unwrap()
+			.into_iter_nodes()
+			.collect(),
+	);
+	let size = serde_json::to_vec(&expected).unwrap().len() as u32;
+	ext.insert(MaxResponseSize(size));
+	assert_eq!(
+		sorted(
+			child
+				.read_child_proof(&ext, prefixed_storage_key(), keys.clone(), None)
+				.unwrap()
+		),
+		expected,
+	);
+	ext.insert(MaxResponseSize(size - 1));
+	assert_matches!(
+		child.read_child_proof(&ext, prefixed_storage_key(), keys, None),
+		Err(Error::ResponseTooBig { max }) if max == size - 1
+	);
 }

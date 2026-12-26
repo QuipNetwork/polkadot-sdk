@@ -208,6 +208,26 @@ fn requested_then_user_noted_preimage_is_free() {
 }
 
 #[test]
+fn requested_and_noted_preimage_cannot_be_noted_again_by_user() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Preimage::request_preimage(RuntimeOrigin::signed(1), hashed([1])));
+		let res = Preimage::note_preimage(RuntimeOrigin::signed(2), vec![1]).unwrap();
+		assert_eq!(res.pays_fee, Pays::No);
+
+		assert_noop!(
+			Preimage::note_preimage(RuntimeOrigin::signed(2), vec![1]),
+			Error::<Test>::AlreadyNoted
+		);
+		assert_noop!(
+			Preimage::note_preimage(RuntimeOrigin::signed(3), vec![1]),
+			Error::<Test>::AlreadyNoted
+		);
+		// The manager can still note it again.
+		assert_ok!(Preimage::note_preimage(RuntimeOrigin::signed(1), vec![1]));
+	});
+}
+
+#[test]
 fn request_user_note_order_makes_no_difference() {
 	let one_way = new_test_ext().execute_with(|| {
 		assert_ok!(Preimage::request_preimage(RuntimeOrigin::signed(1), hashed([1])));
@@ -502,6 +522,10 @@ fn ensure_updated_works() {
 	#![allow(deprecated)]
 	new_test_ext().execute_with(|| {
 		let alice = 2;
+		// every round below re-inserts the same 100 un-migrated preimages, each reserving a
+		// deposit of 123, and nothing releases the deposits or tickets of the records it
+		// overwrites. Fund alice for all of them.
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), alice, 100 * 100 * 123));
 
 		for i in 0..100 {
 			let hashes =

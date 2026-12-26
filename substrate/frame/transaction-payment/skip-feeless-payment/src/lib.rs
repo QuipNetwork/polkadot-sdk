@@ -120,10 +120,11 @@ pub enum Intermediate<T, O> {
 }
 use Intermediate::*;
 
-impl<T: Config + Send + Sync, S: TransactionExtension<T::RuntimeCall>>
-	TransactionExtension<T::RuntimeCall> for SkipCheckIfFeeless<T, S>
+impl<Call, T: Config + Send + Sync, S: TransactionExtension<Call>> TransactionExtension<Call>
+	for SkipCheckIfFeeless<T, S>
 where
-	T::RuntimeCall: CheckIfFeeless<Origin = frame_system::pallet_prelude::OriginFor<T>>,
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = frame_system::pallet_prelude::OriginFor<T>>
+		+ CheckIfFeeless<Origin = frame_system::pallet_prelude::OriginFor<T>>,
 {
 	// From the outside this extension should be "invisible", because it just extends the wrapped
 	// extension with an extra check in `pre_dispatch` and `post_dispatch`. Thus, we should forward
@@ -139,25 +140,23 @@ where
 	fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
 		self.0.implicit()
 	}
-	type Val =
-		Intermediate<S::Val, <DispatchOriginOf<T::RuntimeCall> as OriginTrait>::PalletsOrigin>;
-	type Pre =
-		Intermediate<S::Pre, <DispatchOriginOf<T::RuntimeCall> as OriginTrait>::PalletsOrigin>;
+	type Val = Intermediate<S::Val, <DispatchOriginOf<Call> as OriginTrait>::PalletsOrigin>;
+	type Pre = Intermediate<S::Pre, <DispatchOriginOf<Call> as OriginTrait>::PalletsOrigin>;
 
-	fn weight(&self, call: &T::RuntimeCall) -> frame_support::weights::Weight {
+	fn weight(&self, call: &Call) -> frame_support::weights::Weight {
 		self.0.weight(call)
 	}
 
 	fn validate(
 		&self,
-		origin: DispatchOriginOf<T::RuntimeCall>,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		origin: DispatchOriginOf<Call>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		self_implicit: S::Implicit,
 		inherited_implication: &impl Implication,
 		source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
 		if call.is_feeless(&origin) {
 			Ok((Default::default(), Skip(origin.caller().clone()), origin))
 		} else {
@@ -177,9 +176,9 @@ where
 	fn prepare(
 		self,
 		val: Self::Val,
-		origin: &DispatchOriginOf<T::RuntimeCall>,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		origin: &DispatchOriginOf<Call>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		match val {
@@ -190,8 +189,8 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
