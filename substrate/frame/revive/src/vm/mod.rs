@@ -591,7 +591,7 @@ pub fn charge_call_transfer<E: Ext>(
 				TransferAccessKind::Tracked { warmth, callee_has_ed: None },
 			))?;
 		// Look the account up only after the charge has paid for reading it.
-		let callee_has_ed = Some(!ext.transfer_needs_ed(&callee));
+		let callee_has_ed = Some(!ext.transfer_needs_ed(&callee, value));
 		ext.frame_meter_mut().adjust_weight(
 			charged,
 			RuntimeCosts::CallTransferSurcharge(TransferAccessKind::Tracked {

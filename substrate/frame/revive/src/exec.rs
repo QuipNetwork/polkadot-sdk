@@ -320,11 +320,11 @@ pub trait Ext: PrecompileWithInfoExt + BuiltinPrecompileExt {
 	/// Note: Requires &mut self to access the contract info.
 	fn set_immutable_data(&mut self, data: ImmutableData) -> Result<(), DispatchError>;
 
-	/// Returns whether value sent to `address` needs the existential deposit from the origin.
+	/// Returns whether `value` sent to `address` needs the existential deposit from the origin.
 	///
 	/// The value transfer decides by the same condition whether the origin pays the existential
-	/// deposit of `address`.
-	fn transfer_needs_ed(&self, address: &H160) -> bool;
+	/// deposit of `address`. It depends on `value`, see [`Stack::needs_ed_from_origin`].
+	fn transfer_needs_ed(&self, address: &H160, value: U256) -> bool;
 }
 
 /// Environment functions available to builtin pre-compiles and host functions, but not to
@@ -1039,6 +1039,7 @@ where
 					Some(transaction_meter),
 					exec_config,
 					true,
+					false,
 				)
 				.map(|_| Default::default())
 			};
@@ -1446,7 +1447,7 @@ where
 			entry_point == ExportedFunction::Call &&
 			delegate.is_none() &&
 			!value_transferred.is_zero() &&
-			Self::needs_ed_from_origin(&account_id);
+			Self::needs_ed_from_origin(&account_id, Self::native_part(value_transferred), false);
 		if ed_charged_to_caller {
 			// The meter records the charge before it checks that the gas covers it.
 			meter
@@ -1710,6 +1711,7 @@ where
 					(!frame.ed_charged_to_caller).then_some(&mut frame.frame_meter),
 					self.exec_config,
 					is_first_frame && entry_point == ExportedFunction::Call,
+					entry_point == ExportedFunction::Constructor,
 				)? {
 				frame.ed_paid_by_origin.insert(account_id.clone());
 			}
@@ -2058,8 +2060,8 @@ where
 	///
 	/// This is a no-op for zero `value`, avoiding events to be emitted for zero balance transfers.
 	///
-	/// If [`Self::needs_ed_from_origin`] holds for `to`, the existential deposit (ED) is
-	/// transferred from `origin` to the destination on top of `value`. This makes the ED fully
+	/// If [`Self::needs_ed_from_origin`] holds for `to` and `value`, the existential deposit (ED)
+	/// is transferred from `origin` to the destination on top of `value`. This makes the ED fully
 	/// transparent for contracts.
 	///
 	/// The ED transfer is executed atomically with the actual transfer, avoiding the possibility of
@@ -2089,9 +2091,35 @@ where
 		to: &T::AccountId,
 		value: U256,
 		preservation: Preservation,
+		meter: Option<&mut ResourceMeter<T, S>>,
+		exec_config: &ExecConfig<T>,
+		charge_top_up_weight: bool,
+	) -> Result<bool, DispatchError> {
+		Self::transfer_classified(
+			origin,
+			from,
+			to,
+			value,
+			preservation,
+			meter,
+			exec_config,
+			charge_top_up_weight,
+			false,
+		)
+	}
+
+	/// [`Self::transfer`], where `to_created` says that `to` was created in this transaction by a
+	/// constructor frame (see [`Self::ed_follows_frame_lifecycle`]).
+	fn transfer_classified<S: State>(
+		origin: &Origin<T>,
+		from: &T::AccountId,
+		to: &T::AccountId,
+		value: U256,
+		preservation: Preservation,
 		mut meter: Option<&mut ResourceMeter<T, S>>,
 		exec_config: &ExecConfig<T>,
 		charge_top_up_weight: bool,
+		to_created: bool,
 	) -> Result<bool, DispatchError> {
 		let value = BalanceWithDust::<BalanceOf<T>>::from_value::<T>(value)
 			.map_err(|_| Error::<T>::BalanceConversionFailed)?;
@@ -2099,7 +2127,8 @@ where
 			return Ok(false);
 		}
 
-		if !Self::needs_ed_from_origin(to) {
+		let (native, _dust) = value.deconstruct();
+		if !Self::needs_ed_from_origin(to, native, to_created) {
 			return transfer_with_dust::<T>(from, to, value, preservation).map(|()| false);
 		}
 
@@ -2121,25 +2150,67 @@ where
 		})
 	}
 
-	/// Returns whether value sent to `to` needs the existential deposit (ED) from the origin.
+	/// Returns whether a transfer whose native part is `native` to `to` needs the existential
+	/// deposit (ED) from the origin. `to_created` says that a constructor frame created `to` in
+	/// this transaction.
 	///
-	/// It does if `to` cannot have a free balance yet: it does not exist, or a provider reference
-	/// keeps it alive while its free balance is below the ED. The latter is the state of a
-	/// contract account that never held native currency, or that moved its ED away.
+	/// For an account revive's frame lifecycle provides for (see
+	/// [`Self::ed_follows_frame_lifecycle`]) it does if `to` cannot have a free balance yet: a
+	/// provider reference keeps it alive while its free balance is below the ED. That is the state
+	/// of a contract account that never held native currency, or that moved its ED away.
 	///
-	/// A destination that exists on sufficient references alone (it holds another asset, but no
-	/// native currency) needs no ED from the origin. A transfer to it has to reach the ED by
-	/// itself.
+	/// For any other account, QUI-2810's rule: it does unless `to` exists and its free balance
+	/// plus `native` reaches the ED, which is exactly when the currency would accept the plain
+	/// transfer. So the ED is paid for an account that does not exist, and for one that exists but
+	/// would stay below the ED: one a runtime keeps alive with its own provider reference after it
+	/// was emptied (Quip keeps every account that has signed), with or without held funds, and one
+	/// that exists on sufficient references alone. Free balance decides, as in the currency, and
+	/// only the native part of the value counts. An existing account whose free balance plus
+	/// `native` reaches the ED gets no top-up, even if it held nothing before.
+	///
+	/// At step A the rule never met a contract account: the account did not exist yet when its
+	/// constructor's value arrived. stable2612 gives the account its provider first, so the rule
+	/// is scoped to the accounts it was written for (step B, C1).
 	///
 	/// The ED top-up in [`Self::transfer`], the charge in [`Self::new_frame`] (see
 	/// [`Frame::ed_charged_to_caller`]) and the weight of a value transfer (see
 	/// [`Ext::transfer_needs_ed`]) all decide by this.
-	fn needs_ed_from_origin(to: &T::AccountId) -> bool {
-		if T::Currency::balance(to) >= <T as Config>::Currency::minimum_balance() {
-			return false;
+	fn needs_ed_from_origin(to: &T::AccountId, native: BalanceOf<T>, to_created: bool) -> bool {
+		let ed = <T as Config>::Currency::minimum_balance();
+		if Self::ed_follows_frame_lifecycle(to, to_created) {
+			if T::Currency::balance(to) >= ed {
+				return false;
+			}
+			let account = frame_system::Account::<T>::get(to);
+			return account.providers > 0 || account.sufficients == 0;
 		}
-		let account = frame_system::Account::<T>::get(to);
-		account.providers > 0 || account.sufficients == 0
+		!(<System<T>>::account_exists(to) && T::Currency::balance(to).saturating_add(native) >= ed)
+	}
+
+	/// Whether revive's frame lifecycle gives `to` its provider reference: an existing contract
+	/// (a contract terminated earlier in this transaction stays one until the transaction ends),
+	/// a contract created in this transaction (`to_created`, the constructor frame before its own
+	/// value transfer included), or a precompile account. Their ED follows stable2612's
+	/// predicate in [`Self::needs_ed_from_origin`].
+	fn ed_follows_frame_lifecycle(to: &T::AccountId, to_created: bool) -> bool {
+		if to_created {
+			return true;
+		}
+		let address = T::AddressMapper::to_address(to);
+		AccountInfo::<T>::is_contract(&address) || is_precompile::<T, E>(&address)
+	}
+
+	/// Whether a frame of this call stack created `account` as a contract in this transaction.
+	fn created_in_transaction(&self, account: &T::AccountId) -> bool {
+		self.frames().any(|frame| frame.contracts_created.contains_key(account))
+	}
+
+	/// The native part of `value`, or zero if it does not convert (the transfer itself then
+	/// fails with `BalanceConversionFailed`).
+	fn native_part(value: U256) -> BalanceOf<T> {
+		BalanceWithDust::<BalanceOf<T>>::from_value::<T>(value)
+			.map(|value| value.deconstruct().0)
+			.unwrap_or_default()
 	}
 
 	/// Refunds `meter` the charge for an existential deposit that [`Self::new_frame`] made on it,
@@ -2185,6 +2256,7 @@ where
 		meter: Option<&mut ResourceMeter<T, S>>,
 		exec_config: &ExecConfig<T>,
 		charge_top_up_weight: bool,
+		to_created: bool,
 	) -> Result<bool, ExecError> {
 		// If the from address is root there is no account to transfer from, and therefore we can't
 		// take any `value` other than 0.
@@ -2193,7 +2265,7 @@ where
 			Origin::Root if value.is_zero() => return Ok(false),
 			Origin::Root => return Err(DispatchError::RootNotAllowed.into()),
 		};
-		Self::transfer(
+		Self::transfer_classified(
 			origin,
 			from,
 			to,
@@ -2202,6 +2274,7 @@ where
 			meter,
 			exec_config,
 			charge_top_up_weight,
+			to_created,
 		)
 		.map_err(Into::into)
 	}
@@ -2680,8 +2753,13 @@ where
 		Ok(())
 	}
 
-	fn transfer_needs_ed(&self, address: &H160) -> bool {
-		Self::needs_ed_from_origin(&account_id_of::<T, E>(address))
+	fn transfer_needs_ed(&self, address: &H160, value: U256) -> bool {
+		let account = account_id_of::<T, E>(address);
+		Self::needs_ed_from_origin(
+			&account,
+			Self::native_part(value),
+			self.created_in_transaction(&account),
+		)
 	}
 }
 
@@ -2861,6 +2939,7 @@ where
 					Ok(Default::default())
 				} else {
 					let account_id = self.account_id().clone();
+					let dest_created = self.created_in_transaction(&dest);
 					let frame = top_frame_mut!(self);
 					Self::transfer_from_origin(
 						&self.origin,
@@ -2870,6 +2949,7 @@ where
 						Some(&mut frame.frame_meter),
 						self.exec_config,
 						false,
+						dest_created,
 					)
 					.map(|ed_paid| {
 						if ed_paid {

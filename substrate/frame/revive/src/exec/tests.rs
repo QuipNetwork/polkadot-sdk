@@ -377,8 +377,9 @@ fn transfer_to_existing_account_below_the_ed_is_topped_up() {
 				to,
 				value,
 				Preservation::Preserve,
-				&mut meter,
+				Some(&mut meter),
 				&config,
+				false,
 			);
 			let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
 			(result, charged, 100 * ed - get_balance(&ALICE))
@@ -467,6 +468,147 @@ fn transfer_to_existing_account_below_the_ed_is_topped_up() {
 			crate::AccountInfo::<Test>::total_balance(AccountIdOrAddress::AccountId(heidi.clone()));
 		assert_eq!((get_balance(&heidi), heidi_total.deconstruct()), (ed, (ed, 1)));
 		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + 1));
+	});
+}
+
+/// A transfer from ALICE with a fresh meter: the result, the deposit charged and what ALICE paid.
+fn qui_2810_transfer(
+	to: &AccountIdOf<Test>,
+	value: U256,
+) -> (Result<bool, DispatchError>, StorageDeposit<u128>, u128) {
+	let ed = <Test as Config>::Currency::minimum_balance();
+	let origin = Origin::from_account_id(ALICE);
+	let config = ExecConfig::new_substrate_tx();
+	let mut meter =
+		TransactionMeter::<Test>::new_from_limits(Default::default(), u128::MAX).unwrap();
+	set_balance(&ALICE, 100 * ed);
+	let result = MockStack::transfer(
+		&origin,
+		&ALICE,
+		to,
+		value,
+		Preservation::Preserve,
+		Some(&mut meter),
+		&config,
+		false,
+	);
+	let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
+	(result, charged, 100 * ed - get_balance(&ALICE))
+}
+
+#[test]
+fn transfer_to_sufficient_only_account_below_the_ed_is_topped_up() {
+	// QUI-2810's rule for an account outside revive's frame lifecycle (step B, C1): an account
+	// that exists on sufficient references alone, with no native balance, gets the ED top-up when
+	// free balance plus the native value stays below the ED (upstream #14151 would send the plain
+	// transfer and let the currency refuse it), and none when it reaches the ED.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let sufficient_only = |who: &AccountIdOf<Test>| {
+			System::inc_sufficients(who);
+			let account = frame_system::Account::<Test>::get(who);
+			assert_eq!((account.providers, account.sufficients), (0, 1));
+			assert_eq!(<Test as Config>::Currency::total_balance(who), 0);
+		};
+
+		sufficient_only(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed - 1, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed - 1));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		sufficient_only(&CHARLIE);
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&CHARLIE, native(ed));
+		assert_eq!(result, Ok(false));
+		assert_eq!(get_balance(&CHARLIE), ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed));
+	});
+}
+
+#[test]
+fn accounts_of_the_frame_lifecycle_follow_the_upstream_ed_predicate() {
+	// Step B, C1: an account revive's frame lifecycle gives a provider keeps stable2612's #14151
+	// predicate. It gets the ED from the origin while its free balance is below the ED, even when
+	// the value alone would reach it, where an ordinary account (QUI-2810) would not.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let empty_with_provider = |who: &AccountIdOf<Test>| {
+			set_balance(who, 0);
+			System::inc_providers(who);
+			assert!(System::account_exists(who));
+			assert_eq!(get_balance(who), 0);
+		};
+
+		// An existing contract whose balance is below the ED, sent the ED.
+		place_contract(&BOB, H256::repeat_byte(0xb0));
+		empty_with_provider(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A precompile account in the same state.
+		let precompile = <Test as Config>::AddressMapper::to_account_id(&H160::from_low_u64_be(1));
+		empty_with_provider(&precompile);
+		assert!(MockStack::needs_ed_from_origin(&precompile, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&precompile, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A contract created in this transaction: its constructor frame gave it a provider
+		// before its value arrives.
+		empty_with_provider(&CHARLIE);
+		assert!(MockStack::needs_ed_from_origin(&CHARLIE, ed, true));
+		// The same account outside the frame lifecycle follows QUI-2810: the ED alone suffices.
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+
+		// A contract terminated earlier in this transaction is only deleted when the transaction
+		// ends, so it is still a contract and keeps the upstream predicate.
+		place_contract(&DJANGO, H256::repeat_byte(0xd0));
+		empty_with_provider(&DJANGO);
+		assert!(MockStack::needs_ed_from_origin(&DJANGO, ed, false));
+	});
+}
+
+#[test]
+fn the_ed_decision_matches_the_transfer_in_every_case() {
+	// Weight-path parity (step B, C1): `transfer_needs_ed` and the frame charge decide by
+	// `needs_ed_from_origin`; the transfer pays the ED exactly when it says so.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let cases: Vec<(AccountIdOf<Test>, u128, &str)> = {
+			// An empty account kept by a provider (QUI-2810), receiving below and at the ED.
+			System::inc_providers(&BOB);
+			let eve = AccountId32::new([5u8; 32]);
+			System::inc_providers(&eve);
+			// An existing contract below the ED (upstream).
+			place_contract(&CHARLIE, H256::repeat_byte(0xc0));
+			set_balance(&CHARLIE, 0);
+			System::inc_providers(&CHARLIE);
+			let frank = AccountId32::new([6u8; 32]);
+			System::inc_sufficients(&frank);
+			vec![
+				(BOB, ed - 1, "provider-kept, below"),
+				(eve, ed, "provider-kept, at the ED"),
+				(CHARLIE, ed, "contract, at the ED"),
+				(DJANGO, ed, "does not exist"),
+				(frank, ed - 1, "sufficient-only, below"),
+			]
+		};
+		for (who, value, case) in cases {
+			let decided = MockStack::needs_ed_from_origin(&who, value, false);
+			let (result, charged, _) = qui_2810_transfer(&who, native(value));
+			assert_eq!(result, Ok(decided), "{case}");
+			let expected =
+				if decided { StorageDeposit::Charge(ed) } else { StorageDeposit::Charge(0) };
+			assert_eq!(charged, expected, "{case}");
+		}
 	});
 }
 

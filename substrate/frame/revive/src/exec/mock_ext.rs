@@ -321,7 +321,7 @@ impl<T: Config> Ext for MockExt<T> {
 		panic!("MockExt::set_immutable_data")
 	}
 
-	fn transfer_needs_ed(&self, _address: &H160) -> bool {
+	fn transfer_needs_ed(&self, _address: &H160, _value: U256) -> bool {
 		panic!("MockExt::transfer_needs_ed")
 	}
 }
