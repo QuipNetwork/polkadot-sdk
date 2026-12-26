@@ -57,7 +57,10 @@ impl<T: Config + Send + Sync> core::fmt::Debug for CheckMortality<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMortality<T> {
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckMortality<T>
+where
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = T::RuntimeOrigin>,
+{
 	const IDENTIFIER: &'static str = "CheckMortality";
 	type Implicit = T::Hash;
 
@@ -73,7 +76,7 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMort
 	type Pre = ();
 	type Val = ();
 
-	fn weight(&self, _: &T::RuntimeCall) -> sp_weights::Weight {
+	fn weight(&self, _: &Call) -> sp_weights::Weight {
 		if self.0.is_immortal() {
 			// All immortal transactions will always read the hash of the genesis block, so to avoid
 			// charging this multiple times in a block we manually set the proof size to 0.
@@ -87,13 +90,13 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMort
 	fn validate(
 		&self,
 		origin: <T as Config>::RuntimeOrigin,
-		_call: &T::RuntimeCall,
-		_info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		_info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
 		let current_u64 = <Pallet<T>>::block_number().saturated_into::<u64>();
 		let valid_till = self.0.death(current_u64);
 		Ok((
@@ -105,7 +108,7 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMort
 			origin,
 		))
 	}
-	impl_tx_ext_default!(T::RuntimeCall; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }
 
 #[cfg(test)]
@@ -126,14 +129,23 @@ mod tests {
 		new_test_ext().execute_with(|| {
 			// future
 			assert_eq!(
-				CheckMortality::<Test>::from(Era::mortal(4, 2)).implicit().err().unwrap(),
+				TransactionExtension::<<Test as Config>::RuntimeCall>::implicit(&CheckMortality::<
+					Test,
+				>::from(
+					Era::mortal(4, 2)
+				))
+				.err()
+				.unwrap(),
 				InvalidTransaction::AncientBirthBlock.into(),
 			);
 
 			// correct
 			System::set_block_number(13);
 			<BlockHash<Test>>::insert(12, H256::repeat_byte(1));
-			assert!(CheckMortality::<Test>::from(Era::mortal(4, 12)).implicit().is_ok());
+			assert!(TransactionExtension::<<Test as Config>::RuntimeCall>::implicit(
+				&CheckMortality::<Test>::from(Era::mortal(4, 12))
+			)
+			.is_ok());
 		})
 	}
 

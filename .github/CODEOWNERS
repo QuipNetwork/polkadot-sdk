@@ -64,7 +64,6 @@
 /substrate/primitives/merkle-mountain-range/ @acatangiu
 
 # Contracts
-/substrate/frame/contracts/ @paritytech/smart-contracts @paritytech/docs-audit
 /substrate/frame/revive/ @paritytech/smart-contracts @paritytech/docs-audit
 
 # NPoS and election
@@ -74,3 +73,6 @@
 /substrate/frame/nomination-pools/ @paritytech/staking-core @paritytech/docs-audit
 /substrate/frame/staking/ @paritytech/staking-core @paritytech/docs-audit
 /substrate/primitives/npos-elections/ @paritytech/staking-core @paritytech/docs-audit
+
+# Bulletin
+/substrate/frame/bulletin/ @paritytech/xcm

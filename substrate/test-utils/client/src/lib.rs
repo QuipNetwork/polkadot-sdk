@@ -35,6 +35,7 @@ use futures::{future::Future, stream::StreamExt};
 use sc_client_api::BlockchainEvents;
 use sc_service::client::{ClientConfig, LocalCallExecutor};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use sp_core::{storage::ChildInfo, testing::TaskExecutor};
 use sp_runtime::{
 	codec::Encode,
@@ -87,7 +88,7 @@ impl<Block: BlockT, ExecutorDispatch, G: GenesisInit>
 {
 	/// Create new `TestClientBuilder` with default backend.
 	pub fn with_default_backend() -> Self {
-		let backend = Arc::new(Backend::new_test(std::u32::MAX, std::u64::MAX));
+		let backend = Arc::new(Backend::new_test(u32::MAX, u64::MAX));
 		Self::with_backend(backend)
 	}
 
@@ -279,15 +280,15 @@ impl<Block: BlockT, H, Backend, G: GenesisInit>
 
 /// The output of an RPC transaction.
 pub struct RpcTransactionOutput {
-	/// The output string of the transaction if any.
-	pub result: String,
+	/// The JSON-RPC response to the transaction.
+	pub result: Box<RawValue>,
 	/// An async receiver if data will be returned via a callback.
-	pub receiver: tokio::sync::mpsc::Receiver<String>,
+	pub receiver: tokio::sync::mpsc::Receiver<Box<RawValue>>,
 }
 
 impl std::fmt::Debug for RpcTransactionOutput {
 	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-		write!(f, "RpcTransactionOutput {{ result: {:?}, receiver }}", self.result)
+		write!(f, "RpcTransactionOutput {{ result: {:?}, receiver }}", self.result.get())
 	}
 }
 
@@ -341,11 +342,11 @@ impl RpcHandlersExt for RpcHandlers {
 }
 
 pub(crate) fn parse_rpc_result(
-	result: String,
-	receiver: tokio::sync::mpsc::Receiver<String>,
+	result: Box<RawValue>,
+	receiver: tokio::sync::mpsc::Receiver<Box<RawValue>>,
 ) -> Result<RpcTransactionOutput, RpcTransactionError> {
 	let json: serde_json::Value =
-		serde_json::from_str(&result).expect("the result can only be a JSONRPC string; qed");
+		serde_json::from_str(result.get()).expect("the result can only be a JSONRPC string; qed");
 	let error = json.as_object().expect("JSON result is always an object; qed").get("error");
 
 	if let Some(error) = error {
@@ -394,31 +395,33 @@ where
 
 #[cfg(test)]
 mod tests {
+	fn raw(json: &str) -> Box<serde_json::value::RawValue> {
+		serde_json::value::RawValue::from_string(json.to_string()).expect("valid JSON")
+	}
+
 	#[test]
 	fn parses_error_properly() {
 		let (_, rx) = tokio::sync::mpsc::channel(1);
 		assert!(super::parse_rpc_result(
-			r#"{
+			raw(r#"{
 				"jsonrpc": "2.0",
 				"result": 19,
 				"id": 1
-			}"#
-			.to_string(),
+			}"#),
 			rx
 		)
 		.is_ok());
 
 		let (_, rx) = tokio::sync::mpsc::channel(1);
 		let error = super::parse_rpc_result(
-			r#"{
+			raw(r#"{
 				"jsonrpc": "2.0",
 				"error": {
 					"code": -32601,
 					"message": "Method not found"
 				},
 				"id": 1
-			}"#
-			.to_string(),
+			}"#),
 			rx,
 		)
 		.unwrap_err();
@@ -428,7 +431,7 @@ mod tests {
 
 		let (_, rx) = tokio::sync::mpsc::channel(1);
 		let error = super::parse_rpc_result(
-			r#"{
+			raw(r#"{
 				"jsonrpc": "2.0",
 				"error": {
 					"code": -32601,
@@ -436,8 +439,7 @@ mod tests {
 					"data": 42
 				},
 				"id": 1
-			}"#
-			.to_string(),
+			}"#),
 			rx,
 		)
 		.unwrap_err();

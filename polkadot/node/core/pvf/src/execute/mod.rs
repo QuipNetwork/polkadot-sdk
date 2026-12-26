@@ -24,3 +24,6 @@ mod queue;
 mod worker_interface;
 
 pub use queue::{start, FromQueue, PendingExecutionRequest, ToQueue};
+
+#[cfg(test)]
+pub(crate) use queue::tests::run_queue_with_runtime_construction_error;

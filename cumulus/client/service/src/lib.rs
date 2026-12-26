@@ -23,7 +23,7 @@ use cumulus_client_cli::CollatorOptions;
 use cumulus_client_network::AssumeSybilResistance;
 use cumulus_client_pov_recovery::{PoVRecovery, RecoveryDelayRange, RecoveryHandle};
 use cumulus_client_proof_size_recording::load_proof_size_recording;
-use cumulus_primitives_core::{CollectCollationInfo, ParaId};
+use cumulus_primitives_core::ParaId;
 pub use cumulus_primitives_proof_size_hostfunction::storage_proof_size;
 use cumulus_relay_chain_inprocess_interface::build_inprocess_relay_chain;
 use cumulus_relay_chain_interface::{RelayChainInterface, RelayChainResult};
@@ -33,7 +33,7 @@ use polkadot_primitives::{CandidateEvent, CollatorPair, OccupiedCoreAssumption};
 use prometheus::{Histogram, HistogramOpts, Registry};
 use sc_client_api::{
 	AuxStore, Backend as BackendT, BlockBackend, BlockchainEvents, CallExecutor, ExecutorProvider,
-	Finalizer, ProofProvider, UsageProvider,
+	Finalizer, PartialStateImport, ProofProvider, UsageProvider,
 };
 use sc_consensus::{
 	import_queue::{ImportQueue, ImportQueueService},
@@ -55,7 +55,7 @@ use sp_api::{ApiExt, Core, ProofRecorder, ProvideRuntimeApi};
 use sp_blockchain::{HeaderBackend, HeaderMetadata};
 use sp_core::{traits::CallContext, Decode};
 use sp_runtime::{
-	traits::{Block as BlockT, BlockIdTo, HashingFor, Header},
+	traits::{Block as BlockT, HashingFor, Header},
 	SaturatedConversion, Saturating,
 };
 use sp_state_machine::OverlayedChanges;
@@ -265,23 +265,16 @@ pub async fn build_relay_chain_interface(
 pub struct BuildNetworkParams<
 	'a,
 	Block: BlockT,
-	Client: ProvideRuntimeApi<Block>
-		+ BlockBackend<Block>
-		+ HeaderMetadata<Block, Error = sp_blockchain::Error>
-		+ HeaderBackend<Block>
-		+ BlockIdTo<Block>
-		+ 'static,
+	Client,
 	Network: NetworkBackend<Block, <Block as BlockT>::Hash>,
 	RCInterface,
 	IQ,
-> where
-	Client::Api: sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block>,
-{
+> {
 	pub parachain_config: &'a Configuration,
 	pub net_config:
 		sc_network::config::FullNetworkConfiguration<Block, <Block as BlockT>::Hash, Network>,
 	pub client: Arc<Client>,
-	pub transaction_pool: Arc<sc_transaction_pool::TransactionPoolHandle<Block, Client>>,
+	pub transaction_pool: Arc<sc_transaction_pool::TransactionPoolHandle<Block>>,
 	pub para_id: ParaId,
 	pub relay_chain_interface: RCInterface,
 	pub spawn_handle: SpawnTaskHandle,
@@ -317,21 +310,15 @@ pub async fn build_network<'a, Block, Client, RCInterface, IQ, Network>(
 )>
 where
 	Block: BlockT,
-	Client: UsageProvider<Block>
-		+ HeaderBackend<Block>
-		+ sp_consensus::block_validation::Chain<Block>
-		+ Send
-		+ Sync
-		+ BlockBackend<Block>
-		+ BlockchainEvents<Block>
-		+ ProvideRuntimeApi<Block>
+	Client: ProvideRuntimeApi<Block>
 		+ HeaderMetadata<Block, Error = sp_blockchain::Error>
-		+ BlockIdTo<Block, Error = sp_blockchain::Error>
+		+ sp_consensus::block_validation::Chain<Block>
+		+ BlockBackend<Block>
 		+ ProofProvider<Block>
+		+ PartialStateImport<Block>
+		+ HeaderBackend<Block>
+		+ BlockchainEvents<Block>
 		+ 'static,
-	Client::Api: CollectCollationInfo<Block>
-		+ sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block>,
-	for<'b> &'b Client: BlockImport<Block>,
 	RCInterface: RelayChainInterface + Clone + 'static,
 	IQ: ImportQueue<Block> + 'static,
 	Network: NetworkBackend<Block, <Block as BlockT>::Hash>,

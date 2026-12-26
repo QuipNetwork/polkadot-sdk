@@ -51,7 +51,7 @@ mod benchmarks {
 
 	/// `z`: Transaction Length
 	#[benchmark]
-	fn as_multi_threshold_1(z: Linear<0, 10_000>) -> Result<(), BenchmarkError> {
+	fn as_multi_threshold_1(z: Linear<0, 100_000>) -> Result<(), BenchmarkError> {
 		let max_signatories = T::MaxSignatories::get().into();
 		let (mut signatories, _) = setup_multi::<T>(max_signatories, z)?;
 		let call: <T as Config>::RuntimeCall =
@@ -62,7 +62,7 @@ mod benchmarks {
 		add_to_whitelist(caller_key.into());
 
 		#[extrinsic_call]
-		_(RawOrigin::Signed(caller.clone()), signatories, Box::new(call));
+		_(RawOrigin::Signed(caller.clone()), signatories, Box::new(call.into()));
 
 		// If the benchmark resolves, then the call was dispatched successfully.
 		Ok(())
@@ -73,7 +73,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_create(
 		s: Linear<2, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);
@@ -84,7 +84,14 @@ mod benchmarks {
 		add_to_whitelist(caller_key.into());
 
 		#[extrinsic_call]
-		as_multi(RawOrigin::Signed(caller), s as u16, signatories, None, call, Weight::zero());
+		as_multi(
+			RawOrigin::Signed(caller),
+			s as u16,
+			signatories,
+			None,
+			Box::new((*call).into()),
+			Weight::zero(),
+		);
 
 		assert!(Multisigs::<T>::contains_key(multi_account_id, call_hash));
 
@@ -96,7 +103,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_approve(
 		s: Linear<3, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);
@@ -111,7 +118,7 @@ mod benchmarks {
 			s as u16,
 			signatories,
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero(),
 		)?;
 		let caller2 = signatories2.remove(0);
@@ -125,7 +132,7 @@ mod benchmarks {
 			s as u16,
 			signatories2,
 			Some(timepoint),
-			call,
+			Box::new((*call).into()),
 			Weight::zero(),
 		);
 
@@ -141,7 +148,7 @@ mod benchmarks {
 	#[benchmark]
 	fn as_multi_complete(
 		s: Linear<2, { T::MaxSignatories::get() }>,
-		z: Linear<0, 10_000>,
+		z: Linear<0, 100_000>,
 	) -> Result<(), BenchmarkError> {
 		let (mut signatories, call) = setup_multi::<T>(s, z)?;
 		let call_hash = call.using_encoded(blake2_256);
@@ -156,7 +163,7 @@ mod benchmarks {
 			s as u16,
 			signatories,
 			None,
-			call.clone(),
+			Box::new((*call.clone()).into()),
 			Weight::zero(),
 		)?;
 		// Everyone except the first person approves
@@ -169,7 +176,7 @@ mod benchmarks {
 				s as u16,
 				signatories_loop,
 				Some(timepoint),
-				call.clone(),
+				Box::new((*call.clone()).into()),
 				Weight::zero(),
 			)?;
 		}
@@ -185,7 +192,7 @@ mod benchmarks {
 			s as u16,
 			signatories2,
 			Some(timepoint),
-			call,
+			Box::new((*call).into()),
 			Weight::MAX,
 		);
 
@@ -245,7 +252,7 @@ mod benchmarks {
 			s as u16,
 			signatories,
 			None,
-			call,
+			Box::new((*call).into()),
 			Weight::zero(),
 		)?;
 		let caller2 = signatories2.remove(0);
@@ -282,7 +289,14 @@ mod benchmarks {
 		let timepoint = Multisig::<T>::timepoint();
 		// Create the multi
 		let o = RawOrigin::Signed(caller.clone()).into();
-		Multisig::<T>::as_multi(o, s as u16, signatories.clone(), None, call, Weight::zero())?;
+		Multisig::<T>::as_multi(
+			o,
+			s as u16,
+			signatories.clone(),
+			None,
+			Box::new((*call).into()),
+			Weight::zero(),
+		)?;
 		assert!(Multisigs::<T>::contains_key(&multi_account_id, call_hash));
 		// Whitelist caller account from further DB operations.
 		let caller_key = frame_system::Account::<T>::hashed_key_for(&caller);
@@ -311,7 +325,7 @@ mod benchmarks {
 			s as u16,
 			signatories.clone(),
 			None,
-			call,
+			Box::new((*call).into()),
 			Weight::zero(),
 		)?;
 

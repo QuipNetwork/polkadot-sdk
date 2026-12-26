@@ -40,6 +40,9 @@ mod trie_stream;
 pub mod proof_size_extension;
 
 #[cfg(feature = "std")]
+pub mod state_sync;
+
+#[cfg(feature = "std")]
 pub use std::hash::RandomState;
 
 #[cfg(not(feature = "std"))]
@@ -66,9 +69,10 @@ pub use trie_db::{
 	nibble_ops,
 	node::{NodePlan, ValuePlan},
 	triedb::{TrieDBDoubleEndedIterator, TrieDBKeyDoubleEndedIterator},
-	CError, DBValue, Query, Recorder, Trie, TrieCache, TrieConfiguration, TrieDBIterator,
-	TrieDBKeyIterator, TrieDBNodeDoubleEndedIterator, TrieDBRawIterator, TrieLayout, TrieMut,
-	TrieRecorder,
+	CError, DBValue, DetachedTrieDBMut, InvalidSnapshot, Query, Recorder,
+	TransactionalTrieDBMutBuilder, Trie, TrieCache, TrieConfiguration, TrieDBIterator,
+	TrieDBKeyIterator, TrieDBMutSnapshot, TrieDBNodeDoubleEndedIterator, TrieDBRawIterator,
+	TrieLayout, TrieMut, TrieRecorder,
 };
 pub use trie_db::{proof::VerifyError, MerkleValue};
 /// The Substrate format implementation of `TrieStream`.
@@ -317,6 +321,74 @@ where
 	verify_proof::<L, _, _, _>(root, proof, items)
 }
 
+/// Removes keys from an in-memory trie and records the nodes it touches.
+///
+/// The caller keeps `trie` between calls. So removals spread over several calls collapse the same
+/// nodes as one removal of all keys would. After an error or a panic `trie` can be partly modified.
+/// Rolling back to a snapshot taken before the call restores it. `db` is only read.
+pub fn remove_trie_keys_from_delta<L: TrieConfiguration, I, A, DB>(
+	db: &DB,
+	delta: I,
+	trie: &mut DetachedTrieDBMut<L>,
+	recorder: Option<&mut dyn trie_db::TrieRecorder<TrieHash<L>>>,
+	cache: Option<&mut dyn TrieCache<L::Codec>>,
+) -> Result<(), Box<TrieError<L>>>
+where
+	I: IntoIterator<Item = A>,
+	A: Borrow<[u8]>,
+	DB: hash_db::HashDBRef<L::Hash, trie_db::DBValue>,
+{
+	let mut trie = TransactionalTrieDBMutBuilder::<L>::from_detached(db, trie)
+		.with_optional_cache(cache)
+		.with_optional_recorder(recorder)
+		.build();
+
+	for key in delta {
+		trie.remove(key.borrow())?;
+	}
+	// The storage root computation reads the empty root before an insert into an emptied trie.
+	if trie.is_empty() {
+		trie.get(&[])?;
+	}
+
+	Ok(())
+}
+
+/// Executes a trie node accesses based on the provided delta, recording the nodes for proof size
+/// calculation.
+///
+/// This function replicates the trie operations that would occur for the given delta, recording
+/// trie nodes accessed. It is intended for calculating proof size without altering the actual trie
+/// storage.
+///
+/// Only the value hash is looked up: an insert overwrites the old value without reading it, so a
+/// hashed-out old value must not end up in the proof.
+pub fn read_trie_keys_from_delta<L: TrieConfiguration, I, A, DB>(
+	db: &DB,
+	root: TrieHash<L>,
+	delta: I,
+	recorder: Option<&mut dyn trie_db::TrieRecorder<TrieHash<L>>>,
+	cache: Option<&mut dyn TrieCache<L::Codec>>,
+) -> Result<(), Box<TrieError<L>>>
+where
+	I: IntoIterator<Item = A>,
+	A: Borrow<[u8]>,
+	DB: hash_db::HashDBRef<L::Hash, trie_db::DBValue>,
+{
+	{
+		let trie = TrieDBBuilder::<L>::new(db, &root)
+			.with_optional_cache(cache)
+			.with_optional_recorder(recorder)
+			.build();
+
+		for key in delta {
+			trie.get_hash(key.borrow())?;
+		}
+	}
+
+	Ok(())
+}
+
 /// Determine a trie root given a hash DB and delta values.
 pub fn delta_trie_root<L: TrieConfiguration, I, A, B, DB, V>(
 	db: &mut DB,
@@ -445,6 +517,47 @@ where
 
 	let mut db = KeySpacedDBMut::new(db, keyspace);
 	delta_trie_root::<L, _, _, _, _, _>(&mut db, root, delta, recorder, cache)
+}
+
+/// Child trie variant of [`remove_trie_keys_from_delta`].
+pub fn child_remove_trie_keys_from_delta<L: TrieConfiguration, I, A, DB>(
+	keyspace: &[u8],
+	db: &DB,
+	delta: I,
+	trie: &mut DetachedTrieDBMut<L>,
+	recorder: Option<&mut dyn trie_db::TrieRecorder<TrieHash<L>>>,
+	cache: Option<&mut dyn TrieCache<L::Codec>>,
+) -> Result<(), Box<TrieError<L>>>
+where
+	I: IntoIterator<Item = A>,
+	A: Borrow<[u8]>,
+	DB: hash_db::HashDBRef<L::Hash, trie_db::DBValue>,
+{
+	let db = KeySpacedDB::new(db, keyspace);
+	remove_trie_keys_from_delta::<L, _, _, _>(&db, delta, trie, recorder, cache)
+}
+
+/// Child trie variant of [`read_trie_keys_from_delta`].
+pub fn child_read_trie_keys_from_delta<L: TrieConfiguration, I, A, DB, RD>(
+	keyspace: &[u8],
+	db: &DB,
+	root_data: RD,
+	delta: I,
+	recorder: Option<&mut dyn trie_db::TrieRecorder<TrieHash<L>>>,
+	cache: Option<&mut dyn TrieCache<L::Codec>>,
+) -> Result<(), Box<TrieError<L>>>
+where
+	I: IntoIterator<Item = A>,
+	A: Borrow<[u8]>,
+	RD: AsRef<[u8]>,
+	DB: hash_db::HashDB<L::Hash, trie_db::DBValue> + hash_db::HashDBRef<L::Hash, trie_db::DBValue>,
+{
+	let mut root = TrieHash::<L>::default();
+	// root is fetched from DB, not writable by runtime, so it's always valid.
+	root.as_mut().copy_from_slice(root_data.as_ref());
+
+	let db = KeySpacedDB::new(db, keyspace);
+	read_trie_keys_from_delta::<L, _, _, _>(&db, root, delta, recorder, cache)
 }
 
 /// Read a value from the child trie.
@@ -649,6 +762,7 @@ mod tests {
 	use codec::{Compact, Decode, Encode};
 	use hash_db::{HashDB, Hasher};
 	use sp_core::Blake2Hasher;
+	use std::collections::BTreeSet;
 	use trie_db::{DBValue, NodeCodec as NodeCodecT, Trie, TrieMut};
 	use trie_standardmap::{Alphabet, StandardMap, ValueMode};
 
@@ -1157,5 +1271,99 @@ mod tests {
 			Some(trie_db::node::Value::Inline(b"value"[..].into())),
 		);
 		assert!(NodeCodec::<Blake2Hasher>::decode(branch.as_slice()).is_err());
+	}
+
+	const FIRST_SIBLING: &[u8] = &[0xaa, 0x01];
+	const SECOND_SIBLING: &[u8] = &[0xaa, 0x02];
+	const LAST_SIBLING: &[u8] = &[0xaa, 0x03];
+	const UNRELATED_KEY: &[u8] = &[0xbb];
+	const ALL_KEYS: [&[u8]; 4] = [FIRST_SIBLING, SECOND_SIBLING, LAST_SIBLING, UNRELATED_KEY];
+
+	// Distinct and too big to inline, so every leaf is a separate node in the recorded proof.
+	fn long_value(key: &[u8]) -> Vec<u8> {
+		key.repeat(40)
+	}
+
+	fn removal_test_trie<L: TrieConfiguration<Hash = Blake2Hasher>>(
+	) -> (MemoryDB<Blake2Hasher>, TrieHash<L>) {
+		let values = ALL_KEYS.map(long_value);
+		let data: Vec<(&[u8], &[u8])> = ALL_KEYS
+			.into_iter()
+			.zip(&values)
+			.map(|(key, value)| (key, &value[..]))
+			.collect();
+		create_trie::<L>(&data)
+	}
+
+	fn record_removals<L: TrieConfiguration<Hash = Blake2Hasher>>(
+		removal_calls: &[&[&[u8]]],
+	) -> BTreeSet<Vec<u8>> {
+		let (db, root) = removal_test_trie::<L>();
+		let recorder = recorder::Recorder::<Blake2Hasher>::default();
+		let mut trie = DetachedTrieDBMut::<L>::new(root);
+		for keys in removal_calls {
+			remove_trie_keys_from_delta::<L, _, _, _>(
+				&db,
+				keys.iter().copied(),
+				&mut trie,
+				Some(&mut recorder.as_trie_recorder(root)),
+				None,
+			)
+			.unwrap();
+		}
+		recorder.drain_storage_proof().into_nodes()
+	}
+
+	/// The size estimation removes keys one extrinsic at a time, while the storage root
+	/// computation removes them all at once. The second removal collapses the branch and loads
+	/// `LAST_SIBLING`, which only happens if the first removal is remembered.
+	#[test]
+	fn removals_split_over_calls_record_the_same_nodes_as_one_call() {
+		assert_eq!(
+			record_removals::<LayoutV0>(&[&[FIRST_SIBLING], &[SECOND_SIBLING]]),
+			record_removals::<LayoutV0>(&[&[FIRST_SIBLING, SECOND_SIBLING]]),
+		);
+		assert_eq!(
+			record_removals::<LayoutV1>(&[&[FIRST_SIBLING], &[SECOND_SIBLING]]),
+			record_removals::<LayoutV1>(&[&[FIRST_SIBLING, SECOND_SIBLING]]),
+		);
+	}
+
+	/// The storage root computation reads the empty root node before it inserts into an emptied
+	/// trie, so the estimation must record it too.
+	#[test]
+	fn removing_every_key_records_the_empty_root_node() {
+		let empty_node = NodeCodec::<Blake2Hasher>::empty_node();
+		assert!(record_removals::<LayoutV0>(&[&ALL_KEYS]).contains(empty_node));
+		assert!(record_removals::<LayoutV1>(&[&ALL_KEYS]).contains(empty_node));
+	}
+
+	#[test]
+	fn removing_some_keys_does_not_record_the_empty_root_node() {
+		let empty_node = NodeCodec::<Blake2Hasher>::empty_node();
+		assert!(!record_removals::<LayoutV0>(&[&ALL_KEYS[1..]]).contains(empty_node));
+		assert!(!record_removals::<LayoutV1>(&[&ALL_KEYS[1..]]).contains(empty_node));
+	}
+
+	/// The runtime may delete keys that were never set.
+	#[test]
+	fn removing_an_absent_key_keeps_the_stored_keys() {
+		let (db, root) = removal_test_trie::<LayoutV1>();
+		let mut trie = DetachedTrieDBMut::<LayoutV1>::new(root);
+		let absent_sibling: &[u8] = &[0xaa, 0x04];
+
+		remove_trie_keys_from_delta::<LayoutV1, _, _, _>(
+			&db,
+			[absent_sibling],
+			&mut trie,
+			None,
+			None,
+		)
+		.unwrap();
+
+		let trie = TransactionalTrieDBMutBuilder::<LayoutV1>::from_detached(&db, &mut trie).build();
+		for key in ALL_KEYS {
+			assert_eq!(trie.get(key).unwrap(), Some(long_value(key)));
+		}
 	}
 }

@@ -48,6 +48,10 @@ impl From<&Asset> for AssetTypes {
 
 trait WeighAssets {
 	fn weigh_assets(&self, balances_weight: Weight) -> Weight;
+
+	fn weigh_assets_with_base(&self, base: Weight, per_asset: Weight) -> Weight {
+		base.saturating_add(self.weigh_assets(per_asset))
+	}
 }
 
 // Rococo only knows about one asset, the balances pallet.
@@ -112,7 +116,10 @@ impl<RuntimeCall> XcmWeightInfo<RuntimeCall> for RococoXcmWeight<RuntimeCall> {
 		assets.weigh_assets(XcmBalancesWeight::<Runtime>::transfer_asset())
 	}
 	fn transfer_reserve_asset(assets: &Assets, _dest: &Location, _xcm: &Xcm<()>) -> Weight {
-		assets.weigh_assets(XcmBalancesWeight::<Runtime>::transfer_reserve_asset())
+		assets.weigh_assets_with_base(
+			XcmBalancesWeight::<Runtime>::transfer_reserve_asset(),
+			XcmBalancesWeight::<Runtime>::transfer_asset(),
+		)
 	}
 	fn transact(
 		_origin_kind: &OriginKind,
@@ -151,7 +158,10 @@ impl<RuntimeCall> XcmWeightInfo<RuntimeCall> for RococoXcmWeight<RuntimeCall> {
 		assets.weigh_assets(XcmBalancesWeight::<Runtime>::deposit_asset())
 	}
 	fn deposit_reserve_asset(assets: &AssetFilter, _dest: &Location, _xcm: &Xcm<()>) -> Weight {
-		assets.weigh_assets(XcmBalancesWeight::<Runtime>::deposit_reserve_asset())
+		assets.weigh_assets_with_base(
+			XcmBalancesWeight::<Runtime>::deposit_reserve_asset(),
+			XcmBalancesWeight::<Runtime>::transfer_asset(),
+		)
 	}
 	fn exchange_asset(_give: &AssetFilter, _receive: &Assets, _maximal: &bool) -> Weight {
 		// Rococo does not currently support exchange asset operations
@@ -162,10 +172,16 @@ impl<RuntimeCall> XcmWeightInfo<RuntimeCall> for RococoXcmWeight<RuntimeCall> {
 		_reserve: &Location,
 		_xcm: &Xcm<()>,
 	) -> Weight {
-		assets.weigh_assets(XcmBalancesWeight::<Runtime>::initiate_reserve_withdraw())
+		assets.weigh_assets_with_base(
+			XcmBalancesWeight::<Runtime>::initiate_reserve_withdraw(),
+			XcmBalancesWeight::<Runtime>::transfer_asset(),
+		)
 	}
 	fn initiate_teleport(assets: &AssetFilter, _dest: &Location, _xcm: &Xcm<()>) -> Weight {
-		assets.weigh_assets(XcmBalancesWeight::<Runtime>::initiate_teleport())
+		assets.weigh_assets_with_base(
+			XcmBalancesWeight::<Runtime>::initiate_teleport(),
+			XcmBalancesWeight::<Runtime>::transfer_asset(),
+		)
 	}
 	fn initiate_transfer(
 		_dest: &Location,
@@ -174,16 +190,13 @@ impl<RuntimeCall> XcmWeightInfo<RuntimeCall> for RococoXcmWeight<RuntimeCall> {
 		assets: &BoundedVec<AssetTransferFilter, MaxAssetTransferFilters>,
 		_xcm: &Xcm<()>,
 	) -> Weight {
-		let mut weight = if let Some(remote_fees) = remote_fees {
-			let fees = remote_fees.inner();
-			fees.weigh_assets(XcmBalancesWeight::<Runtime>::initiate_transfer())
-		} else {
-			Weight::zero()
-		};
+		let per_asset = XcmBalancesWeight::<Runtime>::transfer_asset();
+		let mut weight = XcmBalancesWeight::<Runtime>::initiate_transfer();
+		if let Some(remote_fees) = remote_fees {
+			weight = weight.saturating_add(remote_fees.inner().weigh_assets(per_asset));
+		}
 		for asset_filter in assets {
-			let assets = asset_filter.inner();
-			let extra = assets.weigh_assets(XcmBalancesWeight::<Runtime>::initiate_transfer());
-			weight = weight.saturating_add(extra);
+			weight = weight.saturating_add(asset_filter.inner().weigh_assets(per_asset));
 		}
 		weight
 	}

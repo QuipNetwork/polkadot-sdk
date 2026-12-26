@@ -115,6 +115,8 @@ pub(crate) struct ReplayBatch {
 	pub(crate) done: bool,
 }
 
+type FilterResultReceiver = async_channel::Receiver<std::result::Result<(), AddFilterError>>;
+
 /// A handle that attaches, removes, and inspects filters for one multi-filter subscription
 #[derive(Clone)]
 pub struct SubscriptionHandle {
@@ -127,20 +129,57 @@ pub struct SubscriptionHandle {
 pub(crate) struct SubscriptionHandleInner {
 	active_filter_ids: HashSet<FilterId>,
 	next_filter_id: u64,
+	/// Held by `add_filter` from enqueueing a filter until the matcher answers, so a subscription
+	/// has at most one registration in flight.
+	registration_gate: Arc<futures::lock::Mutex<()>>,
 }
 
 impl SubscriptionHandleInner {
 	pub(crate) fn new() -> Self {
-		Self { active_filter_ids: HashSet::new(), next_filter_id: 0 }
+		Self {
+			active_filter_ids: HashSet::new(),
+			next_filter_id: 0,
+			registration_gate: Arc::new(futures::lock::Mutex::new(())),
+		}
 	}
 }
 
 impl SubscriptionHandle {
 	/// Attaches a filter and returns its id
-	pub fn add_filter(
+	///
+	/// Registrations of one subscription are processed one at a time. If the returned future is
+	/// dropped after the filter was enqueued, the filter is removed again.
+	pub async fn add_filter(
 		&self,
 		filter: OptimizedTopicFilter,
 	) -> std::result::Result<FilterId, AddFilterError> {
+		let gate = self.inner.lock().registration_gate.clone();
+		let _in_flight = gate.lock().await;
+		let (filter_id, result_rx) = self.enqueue_filter(filter)?;
+		// Removes the filter again when this future is dropped while waiting. A removal of a
+		// filter the matcher rejected is a no-op there.
+		let mut cancel_guard = CancelRegistration { handle: self, filter_id, armed: true };
+		// The matcher may be busy with another replay, so wait without blocking the
+		// thread or holding the lock.
+		let result = result_rx.recv().await.unwrap_or(Err(AddFilterError::Stopped));
+		cancel_guard.armed = false;
+		if result.is_err() {
+			self.inner.lock().active_filter_ids.remove(&filter_id);
+			return result.map(|()| filter_id);
+		}
+		// `remove_filter` may have removed the id while the matcher was still answering.
+		if !self.inner.lock().active_filter_ids.contains(&filter_id) {
+			return Err(AddFilterError::Stopped);
+		}
+		Ok(filter_id)
+	}
+
+	/// Sends the filter to the matcher and reserves its id, which counts towards the limit while
+	/// the matcher's answer is pending.
+	fn enqueue_filter(
+		&self,
+		filter: OptimizedTopicFilter,
+	) -> std::result::Result<(FilterId, FilterResultReceiver), AddFilterError> {
 		let mut inner = self.inner.lock();
 		if inner.active_filter_ids.len() >= MAX_FILTERS_PER_SUBSCRIPTION {
 			return Err(AddFilterError::LimitReached);
@@ -173,13 +212,9 @@ impl SubscriptionHandle {
 		else {
 			return Err(AddFilterError::Stopped);
 		};
-		match result_rx.recv_blocking() {
-			Ok(result) => result?,
-			Err(_) => return Err(AddFilterError::Stopped),
-		}
 		inner.next_filter_id = inner.next_filter_id.wrapping_add(1);
 		inner.active_filter_ids.insert(filter_id);
-		Ok(filter_id)
+		Ok((filter_id, result_rx))
 	}
 
 	/// Removes a filter from this subscription
@@ -193,6 +228,20 @@ impl SubscriptionHandle {
 			MatcherMessage::RemoveFilter { sub_id: self.sub_id, filter_id },
 		);
 		true
+	}
+}
+
+struct CancelRegistration<'a> {
+	handle: &'a SubscriptionHandle,
+	filter_id: FilterId,
+	armed: bool,
+}
+
+impl Drop for CancelRegistration<'_> {
+	fn drop(&mut self) {
+		if self.armed {
+			self.handle.remove_filter(self.filter_id);
+		}
 	}
 }
 
@@ -375,6 +424,39 @@ enum MatcherMessage {
 	Unsubscribe(SeqID),
 }
 
+// Topics each live subscription holds.
+#[derive(Clone, Default)]
+struct SubscriptionTopics {
+	by_sub_id: Arc<Mutex<HashMap<SeqID, Vec<Topic>>>>,
+}
+
+impl SubscriptionTopics {
+	// The concrete topics a filter references.
+	fn filter_topics(filter: &OptimizedTopicFilter) -> Vec<Topic> {
+		match filter {
+			OptimizedTopicFilter::Any => Vec::new(), // matches everything and so names no topic.
+			OptimizedTopicFilter::MatchAll(topics) | OptimizedTopicFilter::MatchAny(topics) => {
+				topics.iter().copied().collect()
+			},
+		}
+	}
+
+	fn insert(&self, sub_id: SeqID, filter: &OptimizedTopicFilter) {
+		let topics = Self::filter_topics(filter);
+		if !topics.is_empty() {
+			self.by_sub_id.lock().insert(sub_id, topics);
+		}
+	}
+
+	fn remove(&self, sub_id: SeqID) {
+		self.by_sub_id.lock().remove(&sub_id);
+	}
+
+	fn snapshot(&self) -> HashSet<Topic> {
+		self.by_sub_id.lock().values().flatten().copied().collect()
+	}
+}
+
 // Handle to manage all subscriptions.
 pub struct SubscriptionsHandle {
 	// Sequence generator for subscription IDs, atomic for thread safety.
@@ -382,6 +464,8 @@ pub struct SubscriptionsHandle {
 	id_sequence: AtomicU64,
 	//  Subscriptions matchers handlers.
 	matchers: SubscriptionsMatchersHandlers,
+	// Topics of all live subscriptions.
+	topics: SubscriptionTopics,
 }
 
 impl SubscriptionsHandle {
@@ -458,6 +542,7 @@ impl SubscriptionsHandle {
 		SubscriptionsHandle {
 			id_sequence: AtomicU64::new(0),
 			matchers: SubscriptionsMatchersHandlers::new(subscriptions_matchers_senders),
+			topics: SubscriptionTopics::default(),
 		}
 	}
 
@@ -483,12 +568,15 @@ impl SubscriptionsHandle {
 		};
 		let subscription_tx = tx.clone();
 
+		self.topics.insert(subscription_info.seq_id, &topic_filter);
+
 		let result = (
 			tx,
 			SubscriptionStatementsStream {
 				rx,
 				sub_id: subscription_info.seq_id,
 				matchers: self.matchers.clone(),
+				topics: self.topics.clone(),
 			},
 		);
 
@@ -521,6 +609,11 @@ impl SubscriptionsHandle {
 
 	pub(crate) fn matchers(&self) -> SubscriptionsMatchersHandlers {
 		self.matchers.clone()
+	}
+
+	/// The topics across all live subscriptions, for advertising topic affinity.
+	pub(crate) fn subscription_topics(&self) -> HashSet<Topic> {
+		self.topics.snapshot()
 	}
 }
 
@@ -1095,6 +1188,8 @@ pub struct SubscriptionStatementsStream {
 	sub_id: SeqID,
 	// Reference to the matchers for cleanup.
 	matchers: SubscriptionsMatchersHandlers,
+	// Shared affinity map.
+	topics: SubscriptionTopics,
 }
 
 // When the stream is dropped, unsubscribe from the matchers.
@@ -1102,6 +1197,7 @@ impl Drop for SubscriptionStatementsStream {
 	fn drop(&mut self) {
 		self.matchers
 			.send_by_seq_id(self.sub_id, MatcherMessage::Unsubscribe(self.sub_id));
+		self.topics.remove(self.sub_id);
 	}
 }
 
@@ -1122,6 +1218,7 @@ mod tests {
 	use crate::tests::signed_statement;
 
 	use super::*;
+	use futures::FutureExt;
 	use sp_core::Decode;
 	use sp_statement_store::Topic;
 	use std::{
@@ -1301,7 +1398,9 @@ mod tests {
 			snapshot_provider: provider,
 		};
 
-		let add_filter = thread::spawn(move || handle.add_filter(OptimizedTopicFilter::Any));
+		let add_filter = thread::spawn(move || {
+			futures::executor::block_on(handle.add_filter(OptimizedTopicFilter::Any))
+		});
 		scan_started_rx.recv().expect("snapshot scan starts");
 
 		// Both post-watermark live events wait behind replay.
@@ -1355,7 +1454,7 @@ mod tests {
 		let (result_tx, result_rx) = mpsc::sync_channel(1);
 		let add_filter = thread::spawn(move || {
 			result_tx
-				.send(handle.add_filter(OptimizedTopicFilter::Any))
+				.send(futures::executor::block_on(handle.add_filter(OptimizedTopicFilter::Any)))
 				.expect("test receiver remains open");
 		});
 
@@ -1364,6 +1463,68 @@ mod tests {
 		continue_load_tx.send(()).expect("replay load is still waiting");
 		add_filter.join().expect("add-filter thread does not panic");
 		assert_eq!(result, Ok(Ok(FilterId::new(0))));
+	}
+
+	#[test]
+	fn add_filter_does_not_block_while_matcher_is_busy() {
+		let subscriptions =
+			SubscriptionsHandle::new(Box::new(sp_core::testing::TaskExecutor::new()), 1);
+		let (load_started_tx, load_started_rx) = mpsc::sync_channel(2);
+		let (continue_load_tx, continue_load_rx) = mpsc::sync_channel(2);
+		let provider = Arc::new(ReplayLoadBlockingProvider {
+			body: signed_statement(43).encode(),
+			load_started: load_started_tx,
+			continue_load: StdMutex::new(continue_load_rx),
+		});
+		let (sub_id, _stream) = subscriptions.subscribe_empty(provider.clone());
+		let handle = SubscriptionHandle {
+			sub_id,
+			inner: Arc::new(Mutex::new(SubscriptionHandleInner::new())),
+			matchers: subscriptions.matchers(),
+			snapshot_provider: provider,
+		};
+		let first = futures::executor::block_on(handle.add_filter(OptimizedTopicFilter::Any));
+		load_started_rx.recv().expect("matcher starts loading replay");
+
+		let mut second = Box::pin(handle.add_filter(OptimizedTopicFilter::Any));
+		assert!(second.as_mut().now_or_never().is_none());
+		// The pending call must not keep the subscription locked.
+		assert!(handle.remove_filter(first.expect("first filter attaches")));
+
+		continue_load_tx.send(()).expect("replay load is still waiting");
+		// Unblocks the replay of the second filter.
+		continue_load_tx.send(()).expect("test receiver remains open");
+		assert_eq!(futures::executor::block_on(second), Ok(FilterId::new(1)));
+	}
+
+	#[test]
+	fn dropped_add_filter_removes_the_filter() {
+		let subscriptions =
+			SubscriptionsHandle::new(Box::new(sp_core::testing::TaskExecutor::new()), 1);
+		let (load_started_tx, load_started_rx) = mpsc::sync_channel(2);
+		let (continue_load_tx, continue_load_rx) = mpsc::sync_channel(2);
+		let provider = Arc::new(ReplayLoadBlockingProvider {
+			body: signed_statement(43).encode(),
+			load_started: load_started_tx,
+			continue_load: StdMutex::new(continue_load_rx),
+		});
+		let (sub_id, _stream) = subscriptions.subscribe_empty(provider.clone());
+		let handle = SubscriptionHandle {
+			sub_id,
+			inner: Arc::new(Mutex::new(SubscriptionHandleInner::new())),
+			matchers: subscriptions.matchers(),
+			snapshot_provider: provider,
+		};
+		let first = futures::executor::block_on(handle.add_filter(OptimizedTopicFilter::Any));
+		load_started_rx.recv().expect("matcher starts loading replay");
+		assert!(first.is_ok());
+
+		let mut second = Box::pin(handle.add_filter(OptimizedTopicFilter::Any));
+		assert!(second.as_mut().now_or_never().is_none());
+		drop(second);
+
+		assert!(!handle.remove_filter(FilterId::new(1)));
+		continue_load_tx.send(()).expect("replay load is still waiting");
 	}
 
 	#[test]
@@ -1570,6 +1731,52 @@ mod tests {
 			ReadyEventDelivery::Closed
 		));
 		assert!(!state.stopped);
+	}
+
+	#[test]
+	fn filter_topics_maps_each_variant() {
+		let t1 = Topic::from([1u8; 32]);
+		let t2 = Topic::from([2u8; 32]);
+		assert!(SubscriptionTopics::filter_topics(&OptimizedTopicFilter::Any).is_empty());
+		assert_eq!(
+			SubscriptionTopics::filter_topics(&OptimizedTopicFilter::MatchAll(
+				[t1, t2].into_iter().collect()
+			))
+			.into_iter()
+			.collect::<HashSet<_>>(),
+			HashSet::from([t1, t2])
+		);
+		assert_eq!(
+			SubscriptionTopics::filter_topics(&OptimizedTopicFilter::MatchAny(
+				[t1].into_iter().collect()
+			)),
+			vec![t1]
+		);
+	}
+
+	#[test]
+	fn handle_tracks_live_subscription_topics() {
+		let handle = SubscriptionsHandle::new(Box::new(sp_core::testing::TaskExecutor::new()), 1);
+		let t1 = Topic::from([1u8; 32]);
+		let t2 = Topic::from([2u8; 32]);
+
+		let (_tx1, stream1) =
+			handle.subscribe(OptimizedTopicFilter::MatchAny([t1, t2].into_iter().collect()), 0);
+		assert_eq!(handle.subscription_topics(), HashSet::from([t1, t2]));
+
+		// A second subscription on t1 keeps it after the first drops.
+		let (_tx2, stream2) =
+			handle.subscribe(OptimizedTopicFilter::MatchAny([t1].into_iter().collect()), 0);
+		drop(stream1);
+		assert_eq!(handle.subscription_topics(), HashSet::from([t1]));
+
+		// An `Any` subscription contributes no topics.
+		let (_tx3, stream3) = handle.subscribe(OptimizedTopicFilter::Any, 0);
+		assert_eq!(handle.subscription_topics(), HashSet::from([t1]));
+
+		drop(stream2);
+		drop(stream3);
+		assert!(handle.subscription_topics().is_empty());
 	}
 
 	#[test]
@@ -2237,61 +2444,5 @@ mod tests {
 		let received3 = unwrap_statement(stream3.next().await.expect("stream3 should receive"));
 		let decoded3: Statement = Statement::decode(&mut &received3.0[..]).unwrap();
 		assert_eq!(decoded3, statement2);
-	}
-
-	#[test]
-	fn test_statement_without_topics_matches_only_any_filter() {
-		let mut subscriptions = SubscriptionsInfo::new();
-
-		let (tx_match_all, rx_match_all) = async_channel::bounded::<StatementEvent>(10);
-		let (tx_match_any, rx_match_any) = async_channel::bounded::<StatementEvent>(10);
-		let (tx_any, rx_any) = async_channel::bounded::<StatementEvent>(10);
-
-		let topic1 = Topic::from([8u8; 32]);
-		let topic2 = Topic::from([9u8; 32]);
-
-		// Subscribe with MatchAll filter.
-		let sub_match_all = fixed_subscription(
-			1,
-			OptimizedTopicFilter::MatchAll(vec![topic1, topic2].into_iter().collect()),
-		);
-		subscriptions.subscribe(sub_match_all, tx_match_all);
-
-		// Subscribe with MatchAny filter.
-		let sub_match_any = fixed_subscription(
-			2,
-			OptimizedTopicFilter::MatchAny(vec![topic1, topic2].into_iter().collect()),
-		);
-		subscriptions.subscribe(sub_match_any, tx_match_any);
-
-		// Subscribe with Any filter.
-		let sub_any = fixed_subscription(3, OptimizedTopicFilter::Any);
-		subscriptions.subscribe(sub_any, tx_any);
-
-		// Create a statement without any topics set.
-		let statement = signed_statement(1);
-		assert!(statement.topics().is_empty(), "Statement should have no topics");
-
-		// Notify all matching filters.
-		subscriptions.notify_matching_filters(0, &statement);
-
-		// Any should receive (matches all statements regardless of topics).
-		let received =
-			unwrap_statement(rx_any.try_recv().expect("Any filter should receive statement"));
-		let decoded_statement: Statement =
-			Statement::decode(&mut &received.0[..]).expect("Should decode statement");
-		assert_eq!(decoded_statement, statement);
-
-		// MatchAll should NOT receive (statement has no topics, filter requires topic1 AND topic2).
-		assert!(
-			rx_match_all.try_recv().is_err(),
-			"MatchAll should not receive statement without topics"
-		);
-
-		// MatchAny should NOT receive (statement has no topics, filter requires topic1 OR topic2).
-		assert!(
-			rx_match_any.try_recv().is_err(),
-			"MatchAny should not receive statement without topics"
-		);
 	}
 }

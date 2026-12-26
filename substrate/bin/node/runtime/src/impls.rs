@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 use frame_support::{
+	dispatch::CachedCall,
 	pallet_prelude::*,
 	traits::{
 		fungibles::{Balanced, Credit},
@@ -84,7 +85,7 @@ impl ProposalProvider<AccountId, Hash, RuntimeCall> for AllianceProposalProvider
 	fn propose_proposal(
 		who: AccountId,
 		threshold: u32,
-		proposal: Box<RuntimeCall>,
+		proposal: Box<CachedCall<RuntimeCall>>,
 		length_bound: u32,
 	) -> Result<(u32, u32), DispatchError> {
 		AllianceMotion::do_propose_proposed(who, threshold, proposal, length_bound)

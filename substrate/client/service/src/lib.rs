@@ -39,7 +39,7 @@ use std::{
 
 use codec::{Decode, Encode};
 use futures::{pin_mut, FutureExt, StreamExt};
-use jsonrpsee::RpcModule;
+use jsonrpsee::{core::JsonRawValue, RpcModule};
 use log::{debug, error, trace, warn};
 use sc_client_api::{blockchain::HeaderBackend, BlockBackend, BlockchainEvents, ProofProvider};
 use sc_network::{
@@ -62,8 +62,9 @@ pub use self::{
 		gen_rpc_module, init_telemetry, new_client, new_db_backend, new_full_client,
 		new_full_parts, new_full_parts_record_import, new_full_parts_with_genesis_builder,
 		new_wasm_executor, propagate_transaction_notifications, spawn_tasks,
-		BuildNetworkAdvancedParams, BuildNetworkParams, DefaultSyncingEngineConfig,
-		KeystoreContainer, SpawnTasksParams, TFullBackend, TFullCallExecutor, TFullClient,
+		BuildNetworkAdvancedParams, BuildNetworkParams, ClientForService,
+		DefaultSyncingEngineConfig, KeystoreContainer, SpawnTasksParams, TFullBackend,
+		TFullCallExecutor, TFullClient,
 	},
 	client::{ClientConfig, LocalCallExecutor},
 	error::Error,
@@ -132,7 +133,10 @@ impl RpcHandlers {
 	pub async fn rpc_query(
 		&self,
 		json_query: &str,
-	) -> Result<(String, tokio::sync::mpsc::Receiver<String>), serde_json::Error> {
+	) -> Result<
+		(Box<JsonRawValue>, tokio::sync::mpsc::Receiver<Box<JsonRawValue>>),
+		serde_json::Error,
+	> {
 		// Because `tokio::sync::mpsc::channel` is used under the hood
 		// it will panic if it's set to usize::MAX.
 		//
@@ -154,7 +158,14 @@ impl RpcHandlers {
 }
 
 /// An incomplete set of chain components, but enough to run the chain ops subcommands.
-pub struct PartialComponents<Client, Backend, SelectChain, ImportQueue, TransactionPool, Other> {
+pub struct PartialComponents<
+	Client,
+	Backend,
+	SelectChain,
+	ImportQueue,
+	TransactionPool: ?Sized,
+	Other,
+> {
 	/// A shared client instance.
 	pub client: Arc<Client>,
 	/// A shared backend instance.
@@ -464,12 +475,12 @@ pub fn start_rpc_servers(
 }
 
 /// Transaction pool adapter.
-pub struct TransactionPoolAdapter<C, P> {
+pub struct TransactionPoolAdapter<C, P: ?Sized> {
 	pool: Arc<P>,
 	client: Arc<C>,
 }
 
-impl<C, P> TransactionPoolAdapter<C, P> {
+impl<C, P: ?Sized> TransactionPoolAdapter<C, P> {
 	/// Constructs a new instance of [`TransactionPoolAdapter`].
 	pub fn new(pool: Arc<P>, client: Arc<C>) -> Self {
 		Self { pool, client }
@@ -481,7 +492,7 @@ impl<C, P> TransactionPoolAdapter<C, P> {
 /// Function extracted to simplify the test and prevent creating `ServiceFactory`.
 fn transactions_to_propagate<Pool, B, H, E>(pool: &Pool) -> Vec<(H, Arc<B::Extrinsic>)>
 where
-	Pool: TransactionPool<Block = B, Hash = H, Error = E>,
+	Pool: TransactionPool<Block = B, Hash = H, Error = E> + ?Sized,
 	B: BlockT,
 	H: std::hash::Hash + Eq + sp_runtime::traits::Member + sp_runtime::traits::MaybeSerialize,
 	E: IntoPoolError + From<sc_transaction_pool_api::error::Error>,
@@ -506,7 +517,7 @@ where
 		+ Send
 		+ Sync
 		+ 'static,
-	Pool: 'static + TransactionPool<Block = B, Hash = H, Error = E>,
+	Pool: 'static + TransactionPool<Block = B, Hash = H, Error = E> + ?Sized,
 	B: BlockT,
 	H: std::hash::Hash + Eq + sp_runtime::traits::Member + sp_runtime::traits::MaybeSerialize,
 	E: 'static + IntoPoolError + From<sc_transaction_pool_api::error::Error>,

@@ -17,6 +17,7 @@
 //! Contains functionality related to PVFs that is shared by the PVF host and the PVF workers.
 #![deny(unused_crate_dependencies)]
 
+mod custom_host_functions;
 pub mod error;
 pub mod execute;
 pub mod executor_interface;
@@ -45,6 +46,36 @@ pub mod tests {
 
 	pub const TEST_EXECUTION_TIMEOUT: Duration = Duration::from_secs(3);
 	pub const TEST_PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
+}
+
+#[cfg(all(test, not(feature = "test-utils")))]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn default_secure_status() {
+		let status = SecurityStatus::default();
+		assert!(
+			!status.secure_validator_mode,
+			"secure_validator_mode is false for default security status"
+		);
+		assert!(
+			!status.can_enable_landlock,
+			"can_enable_landlock is false for default security status"
+		);
+		assert!(
+			!status.can_enable_seccomp,
+			"can_enable_seccomp is false for default security status"
+		);
+		assert!(
+			!status.can_unshare_user_namespace_and_change_root,
+			"can_unshare_user_namespace_and_change_root is false for default security status"
+		);
+		assert!(
+			!status.can_do_secure_clone,
+			"can_do_secure_clone is false for default security status"
+		);
+	}
 }
 
 /// Status of security features on the current system.
@@ -96,34 +127,4 @@ pub struct ArtifactChecksum(H256);
 /// Compute the checksum of the given artifact.
 pub fn compute_checksum(data: &[u8]) -> ArtifactChecksum {
 	ArtifactChecksum(H256::from_slice(&sp_crypto_hashing::twox_256(data)))
-}
-
-#[cfg(all(test, not(feature = "test-utils")))]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn default_secure_status() {
-		let status = SecurityStatus::default();
-		assert!(
-			!status.secure_validator_mode,
-			"secure_validator_mode is false for default security status"
-		);
-		assert!(
-			!status.can_enable_landlock,
-			"can_enable_landlock is false for default security status"
-		);
-		assert!(
-			!status.can_enable_seccomp,
-			"can_enable_seccomp is false for default security status"
-		);
-		assert!(
-			!status.can_unshare_user_namespace_and_change_root,
-			"can_unshare_user_namespace_and_change_root is false for default security status"
-		);
-		assert!(
-			!status.can_do_secure_clone,
-			"can_do_secure_clone is false for default security status"
-		);
-	}
 }

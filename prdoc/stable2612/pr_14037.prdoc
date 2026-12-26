@@ -1,0 +1,12 @@
+title: 'pallet-revive: build with alloy-trie 0.9.9'
+doc:
+  - audience: Runtime Dev
+    description: |
+      `pallet-revive` now compiles with `alloy-trie` 0.9.9. That release adds the public field
+      `all_branch_nodes` to `HashBuilder`. `pallet-revive` sets it explicitly, and the minimum
+      `alloy-trie` version is now 0.9.9.
+crates:
+  - name: pallet-revive
+    bump: minor
+  - name: snowbridge-verification-primitives
+    bump: minor

@@ -15,10 +15,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! This crate is intended for use by runtime code (e.g. pallet-contracts) to spawn PolkaVM
-//! instances and execute calls into them. Its purpose is to add one layer of abstraction so that
-//! it works transparently from the actual runtime (via the host functions defined in this crate)
-//! but also from tests (which run natively).
+//! This crate is intended for use by runtime code to spawn PolkaVM instances and execute calls
+//! into them. Its purpose is to add one layer of abstraction so that it works transparently from
+//! the actual runtime (via the host functions defined in this crate) but also from tests (which
+//! run natively).
 //!
 //! The crate exposes the runtime-side forwarder API and the [`#[runtime_interface]`] declaration
 //! plus the [`VirtManagerBackend`] trait that backs it. The concrete polkavm-driven backend lives

@@ -1,0 +1,12 @@
+title: 'statement-store: index only Kademlia peers in the DHT index'
+doc:
+- audience: Node Dev
+  description: |-
+    A node with the statement DHT takes a peer into its DHT index on identify only when the peer
+    lists both a DHT statement protocol and the Kademlia protocol of the chain. A light client
+    that sync refuses because the light slots are full never opens a statement substream, so it
+    stayed in the index as a replica candidate. Every full node serves Kademlia and no light client
+    does.
+crates:
+- name: sc-network-statement
+  bump: patch

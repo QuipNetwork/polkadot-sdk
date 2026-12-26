@@ -478,6 +478,9 @@ pub trait SendXcm {
 	fn deliver(ticket: Self::Ticket) -> result::Result<XcmHash, SendError>;
 
 	/// Ensure `[Self::delivery]` is successful for the given `location` when called in benchmarks.
+	///
+	/// Where applicable, this also sets up the most costly delivery path, so that benchmarks
+	/// measure the worst case. Senders that don't handle `location` do nothing.
 	#[cfg(feature = "runtime-benchmarks")]
 	fn ensure_successful_delivery(_location: Option<Location>) {}
 }
@@ -523,8 +526,9 @@ impl SendXcm for Tuple {
 
 	#[cfg(feature = "runtime-benchmarks")]
 	fn ensure_successful_delivery(location: Option<Location>) {
+		// Each sender ignores locations it doesn't handle.
 		for_tuples!( #(
-			return Tuple::ensure_successful_delivery(location.clone());
+			Tuple::ensure_successful_delivery(location.clone());
 		)* );
 	}
 }

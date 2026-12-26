@@ -36,7 +36,9 @@ extern crate self as frame_support;
 extern crate alloc;
 
 /// Maximum nesting level for extrinsics.
-pub const MAX_EXTRINSIC_DEPTH: u32 = 256;
+///
+/// Decodes nested in the extrinsic decode are charged against it, see [`decode_depth`].
+pub const MAX_EXTRINSIC_DEPTH: u32 = 64;
 
 /// Private exports that are being used by macros.
 ///
@@ -82,6 +84,7 @@ pub mod __private {
 #[macro_use]
 pub mod dispatch;
 pub mod crypto;
+pub mod decode_depth;
 pub mod dispatch_context;
 mod hash;
 pub mod inherent;
@@ -123,9 +126,7 @@ pub use self::{
 		StorageMap, StorageNMap, StoragePrefixedMap, StorageValue,
 	},
 };
-pub use sp_runtime::{
-	self, print, traits::Printable, ConsensusEngineId, MAX_MODULE_ERROR_ENCODED_SIZE,
-};
+pub use sp_runtime::{self, ConsensusEngineId, MAX_MODULE_ERROR_ENCODED_SIZE};
 
 use codec::{Decode, Encode};
 use scale_info::TypeInfo;
@@ -955,6 +956,9 @@ pub mod pallet_macros {
 	/// Defines constants that are added to the constant field of
 	/// [`PalletMetadata`](frame_metadata::v15::PalletMetadata) struct for this pallet.
 	///
+	/// Multiple `#[pallet::extra_constants]` blocks are allowed. Constants from all blocks are
+	/// included in metadata in declaration order, after the constants defined in `Config`.
+	///
 	/// Must be defined like:
 	///
 	/// ```
@@ -1278,6 +1282,8 @@ pub mod pallet_macros {
 	/// View functions methods must be read-only and always return some output. A
 	/// `view_functions` impl block only allows methods to be defined inside of
 	/// it.
+	/// Only one `#[pallet::view_functions]` block is allowed per pallet. Define all view
+	/// functions in that block.
 	///
 	/// ## Example
 	/// ```

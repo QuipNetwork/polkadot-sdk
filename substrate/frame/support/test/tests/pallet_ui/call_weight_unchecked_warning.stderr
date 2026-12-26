@@ -20,12 +20,3 @@ error: associated function `error_metadata` is never used
    |
    = note: `-D dead-code` implied by `-D warnings`
    = help: to override `-D warnings` add `#[allow(dead_code)]`
-
-error: associated function `new_call_variant_foo` is never used
-  --> tests/pallet_ui/call_weight_unchecked_warning.rs:33:10
-   |
-29 |     #[pallet::call]
-   |               ---- associated function in this implementation
-...
-33 |         pub fn foo(_: OriginFor<T>, _unused: u64) -> DispatchResult { Ok(()) }
-   |                ^^^

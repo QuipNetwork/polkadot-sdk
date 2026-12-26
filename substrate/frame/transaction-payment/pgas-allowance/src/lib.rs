@@ -30,6 +30,7 @@ extern crate alloc;
 const LOG_TARGET: &str = "runtime::pgas-allowance";
 
 use codec::{Decode, DecodeWithMemTracking, Encode};
+use core::borrow::Borrow;
 use frame_support::{
 	dispatch::{DispatchInfo, DispatchResult, PostDispatchInfo},
 	pallet_prelude::TransactionSource,
@@ -195,13 +196,18 @@ pub enum Pre<InnerPre, T: Config> {
 	},
 }
 
-impl<T: Config + Send + Sync, S: TransactionExtension<T::RuntimeCall>>
-	TransactionExtension<T::RuntimeCall> for ChargePGAS<T, S>
+impl<Call, T: Config + Send + Sync, S: TransactionExtension<Call>> TransactionExtension<Call>
+	for ChargePGAS<T, S>
 where
+	Call: Dispatchable<
+			RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+			Info = DispatchInfo,
+			PostInfo = PostDispatchInfo,
+		> + Borrow<T::RuntimeCall>,
 	T::RuntimeCall: Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
 	BalanceOf<T>: Send + Sync,
 	AssetIdOf<T>: Send + Sync,
-	<T::RuntimeCall as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
+	<Call as Dispatchable>::RuntimeOrigin: AsSystemOriginSigner<T::AccountId> + Clone,
 {
 	const IDENTIFIER: &'static str = S::IDENTIFIER;
 	type Implicit = S::Implicit;
@@ -216,12 +222,12 @@ where
 		S::metadata()
 	}
 
-	fn weight(&self, call: &T::RuntimeCall) -> Weight {
+	fn weight(&self, call: &Call) -> Weight {
 		let inner = self.inner.weight(call);
 		if self.skip_pgas {
 			return inner;
 		}
-		if T::CallFilter::contains(call) {
+		if T::CallFilter::contains(call.borrow()) {
 			<T as Config>::WeightInfo::charge_pgas()
 				.max(inner.saturating_add(<T as Config>::WeightInfo::charge_pgas_skip()))
 		} else {
@@ -232,18 +238,18 @@ where
 	fn validate(
 		&self,
 		origin: OriginFor<T>,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 		self_implicit: S::Implicit,
 		inherited_implication: &impl Implication,
 		source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
 		// PGAS path: signed origin, call passes the filter, and caller holds at least `fee`.
 		// Skipped entirely when the extension was constructed with `new_skip_pgas`.
 		if !self.skip_pgas &&
 			let Some(who) = origin.as_system_origin_signer().cloned() &&
-			T::CallFilter::contains(call)
+			T::CallFilter::contains(call.borrow())
 		{
 			let fee = pallet_transaction_payment::Pallet::<T>::compute_fee(
 				len as u32,
@@ -286,8 +292,8 @@ where
 		self,
 		val: Self::Val,
 		origin: &OriginFor<T>,
-		call: &T::RuntimeCall,
-		info: &DispatchInfoOf<T::RuntimeCall>,
+		call: &Call,
+		info: &DispatchInfoOf<Call>,
 		len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		let inner_weight = self.inner.weight(call);
@@ -314,7 +320,7 @@ where
 				Ok(Pre::PGAS { who, credit, weight_refund })
 			},
 			Val::Inner(val) => {
-				let extra_refund = if !self.skip_pgas && T::CallFilter::contains(call) {
+				let extra_refund = if !self.skip_pgas && T::CallFilter::contains(call.borrow()) {
 					// Filter matched, but likely the caller didn't hold enough PGAS, so we fell
 					// back to `S`.
 					let reserved = charge_pgas.max(inner_weight.saturating_add(charge_pgas_skip));
@@ -336,8 +342,8 @@ where
 
 	fn post_dispatch_details(
 		pre: Self::Pre,
-		info: &DispatchInfoOf<T::RuntimeCall>,
-		post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		info: &DispatchInfoOf<Call>,
+		post_info: &PostDispatchInfoOf<Call>,
 		len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {

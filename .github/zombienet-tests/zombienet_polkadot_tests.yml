@@ -43,13 +43,13 @@
     for bin in polkadot polkadot-parachain; do
       OLD_NAME="$bin-old"
       echo "downloading $bin as $OLD_NAME in $BIN_DIR";
-      curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-v1.7.0/$bin
+      curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-v1.7.0/$bin
       chmod 755 $BIN_DIR/$OLD_NAME;
     done
     for bin in polkadot-execute-worker polkadot-prepare-worker; do
       OLD_NAME="$bin"
       echo "downloading $bin as $OLD_NAME in $BIN_DIR";
-      curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-v1.7.0/$bin
+      curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-v1.7.0/$bin
       chmod 755 $BIN_DIR/$OLD_NAME;
     done
     ls -ltr $BIN_DIR
@@ -130,8 +130,9 @@
   cumulus-image: "test-parachain"
 
 - job-name: "zombienet-polkadot-elastic-scaling-doesnt-break-parachains"
-  test-filter: "elastic_scaling::doesnt_break_parachains::doesnt_break_parachains_test"
+  test-filter: "elastic_scaling::doesnt_break_parachains::parachain_doesnt_break_with_unused_cores"
   runner-type: "default"
+  cumulus-image: "test-parachain"
 
 
 - job-name: "zombienet-polkadot-elastic-scaling-basic-3cores"
@@ -178,13 +179,13 @@
     for bin in polkadot polkadot-parachain; do
       OLD_NAME="$bin-old"
       echo "downloading $bin as $OLD_NAME in $BIN_DIR";
-      curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2503/$bin
+      curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2503/$bin
       chmod 755 $BIN_DIR/$OLD_NAME;
     done
     for bin in polkadot-execute-worker polkadot-prepare-worker; do
       OLD_NAME="$bin"
       echo "downloading $bin as $OLD_NAME in $BIN_DIR";
-      curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2503/$bin
+      curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$OLD_NAME https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2503/$bin
       chmod 755 $BIN_DIR/$OLD_NAME;
     done
     ls -ltr $BIN_DIR
@@ -252,8 +253,32 @@
   use-zombienet-sdk: true
   cumulus-image: "test-parachain"
 
+- job-name: "zombienet-polkadot-v4-parachain-throughput-single-collator"
+  test-filter: "functional::v4_parachain_throughput::v4_parachain_throughput::case_1_single"
+  runner-type: "large"
+  use-zombienet-sdk: true
+  cumulus-image: "test-parachain"
+
+- job-name: "zombienet-polkadot-v4-parachain-throughput-three-collators"
+  test-filter: "functional::v4_parachain_throughput::v4_parachain_throughput::case_2_three"
+  runner-type: "large"
+  use-zombienet-sdk: true
+  cumulus-image: "test-parachain"
+
+- job-name: "zombienet-polkadot-v4-parachain-throughput-single-collator-rpo1"
+  test-filter: "functional::v4_parachain_throughput::v4_parachain_throughput::case_3_single_rpo1"
+  runner-type: "large"
+  use-zombienet-sdk: true
+  cumulus-image: "test-parachain"
+
+- job-name: "zombienet-polkadot-v4-parachain-throughput-three-collators-rpo1"
+  test-filter: "functional::v4_parachain_throughput::v4_parachain_throughput::case_4_three_rpo1"
+  runner-type: "large"
+  use-zombienet-sdk: true
+  cumulus-image: "test-parachain"
+
 - job-name: "zombienet-polkadot-scheduling-v3-rolling-upgrade"
-  test-filter: "functional::v3_rolling_upgrade::v3_rolling_upgrade"
+  test-filter: "functional::v3_node_feature_rolling_enablement::v3_node_feature_rolling_enablement"
   runner-type: "default"
   use-zombienet-sdk: true
   cumulus-image: "test-parachain"
@@ -261,11 +286,14 @@
     BIN_DIR="$(pwd)/bin_old"
     mkdir -p $BIN_DIR
     echo "downloading polkadot as polkadot-old in $BIN_DIR"
-    curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/polkadot-old https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2512/polkadot
+    curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/polkadot-old https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2512/polkadot
     chmod 755 $BIN_DIR/polkadot-old
+    echo "downloading polkadot-parachain as polkadot-parachain-old in $BIN_DIR"
+    curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/polkadot-parachain-old https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2603/polkadot-parachain
+    chmod 755 $BIN_DIR/polkadot-parachain-old
     for bin in polkadot-execute-worker polkadot-prepare-worker; do
       echo "downloading $bin in $BIN_DIR"
-      curl --retry 5 --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$bin https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2512/$bin
+      curl --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 120 -L -o $BIN_DIR/$bin https://github.com/paritytech/polkadot-sdk/releases/download/polkadot-stable2512/$bin
       chmod 755 $BIN_DIR/$bin
     done
     ls -ltr $BIN_DIR
@@ -274,150 +302,153 @@
   additional-env:
     OLD_POLKADOT_IMAGE: "docker.io/paritypr/polkadot-debug:master-187cddde"
     OLD_POLKADOT_COMMAND: "polkadot-old"
+    OLD_PARACHAIN_COMMAND: "polkadot-parachain-old"
+    OLD_PARACHAIN_IMAGE: "docker.io/parity/polkadot-parachain:stable2603"
 
 #
-# EXPERIMENTAL COLLATOR PROTOCOL JOBS
+# LEGACY COLLATOR PROTOCOL JOBS
 #
 # The entries below duplicate the functional and elastic_scaling tests above and run them against
-# the experimental collator protocol implementation. The variant is selected with the
-# `EXPERIMENTAL_COLLATOR_PROTOCOL` env variable, read by
-# `maybe_enable_experimental_collator_protocol()` in `polkadot/zombienet-sdk-tests/tests/utils.rs`.
+# the legacy collator protocol implementation. The variant is selected with the
+# `LEGACY_COLLATOR_PROTOCOL` env variable, read by
+# `maybe_enable_legacy_collator_protocol()` in `polkadot/zombienet-sdk-tests/tests/utils.rs`.
 # Drop this whole section once the legacy collator protocol is obsolated.
 
-- job-name: "zombienet-polkadot-functional-0001-parachains-pvf-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0001-parachains-pvf-legacy-collator-protocol"
   test-filter: "functional::parachains_pvf::parachains_pvf_preparation_and_execution_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0002-parachains-disputes-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0002-parachains-disputes-legacy-collator-protocol"
   test-filter: "functional::parachains_disputes::parachains_disputes_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0003-beefy-and-mmr-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0003-beefy-and-mmr-legacy-collator-protocol"
   test-filter: "functional::beefy_and_mmr::beefy_and_mmr_test"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0004-parachains-disputes-garbage-candidate-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0004-parachains-disputes-garbage-candidate-legacy-collator-protocol"
   test-filter: "functional::parachains_disputes_garbage_candidate::parachains_disputes_garbage_candidate_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0006-parachains-max-tranche0-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0006-parachains-max-tranche0-legacy-collator-protocol"
   test-filter: "functional::parachains_max_tranche0::parachains_max_tranche0_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0007-dispute-freshly-finalized-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0007-dispute-freshly-finalized-legacy-collator-protocol"
   test-filter: "functional::dispute_freshly_finalized::dispute_freshly_finalized_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0013-systematic-chunk-recovery-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0013-systematic-chunk-recovery-legacy-collator-protocol"
   test-filter: "functional::systematic_chunk_recovery::systematic_chunk_recovery_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0015-coretime-shared-core-4-paras-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0015-coretime-shared-core-4-paras-legacy-collator-protocol"
   test-filter: "functional::coretime_shared_core::coretime_shared_core_test_4_paras"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0016-coretime-shared-core-3-paras-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0016-coretime-shared-core-3-paras-legacy-collator-protocol"
   test-filter: "functional::coretime_shared_core::coretime_shared_core_test_3_paras"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-0019-coretime-collation-fetching-fairness-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-0019-coretime-collation-fetching-fairness-legacy-collator-protocol"
   test-filter: "functional::coretime_collation_fetching_fairness::coretime_collation_fetching_fairness_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-elastic-scaling-slot-based-3cores-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-elastic-scaling-slot-based-3cores-legacy-collator-protocol"
   test-filter: "elastic_scaling::slot_based_3cores::slot_based_3cores_test"
   cumulus-image: "test-parachain"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-elastic-scaling-slot-based-12cores-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-elastic-scaling-slot-based-12cores-legacy-collator-protocol"
   test-filter: "elastic_scaling::slot_based_12cores::slot_based_12cores_test"
   cumulus-image: "test-parachain"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-elastic-scaling-doesnt-break-parachains-experimental-collator-protocol"
-  test-filter: "elastic_scaling::doesnt_break_parachains::doesnt_break_parachains_test"
+- job-name: "zombienet-polkadot-elastic-scaling-doesnt-break-parachains-legacy-collator-protocol"
+  test-filter: "elastic_scaling::doesnt_break_parachains::parachain_doesnt_break_with_unused_cores"
   runner-type: "default"
+  cumulus-image: "test-parachain"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-elastic-scaling-basic-3cores-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-elastic-scaling-basic-3cores-legacy-collator-protocol"
   test-filter: "elastic_scaling::basic_3cores::basic_3cores_test"
   cumulus-image: "colander"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-sync-backing-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-sync-backing-legacy-collator-protocol"
   test-filter: "functional::sync_backing::sync_backing_test"
   runner-type: "default"
   cumulus-image: "test-parachain"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-async-backing-6-seconds-rate-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-async-backing-6-seconds-rate-legacy-collator-protocol"
   test-filter: "functional::async_backing_6_seconds_rate::async_backing_6_seconds_rate_test"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-duplicate-collations-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-duplicate-collations-legacy-collator-protocol"
   test-filter: "functional::duplicate_collations::duplicate_collations_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-spam-statement-distribution-requests-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-spam-statement-distribution-requests-legacy-collator-protocol"
   test-filter: "functional::spam_statement_distribution_requests::spam_statement_distribution_requests_test"
   cumulus-image: "colander"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-approval-voting-coalescing-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-approval-voting-coalescing-legacy-collator-protocol"
   test-filter: "functional::approval_voting_coalescing::approval_voting_coalescing_test"
   runner-type: "default"
   cumulus-image: "colander"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-functional-validator-disabling-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-functional-validator-disabling-legacy-collator-protocol"
   test-filter: "functional::validator_disabling::validator_disabling_test"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-dispute-old-finalized-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-dispute-old-finalized-legacy-collator-protocol"
   test-filter: "functional::dispute_old_finalized::dispute_old_finalized"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-shared-core-idle-parachain-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-shared-core-idle-parachain-legacy-collator-protocol"
   test-filter: "functional::shared_core_idle_parachain::shared_core_idle_parachain_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 
-- job-name: "zombienet-polkadot-coretime-partitioning-experimental-collator-protocol"
+- job-name: "zombienet-polkadot-coretime-partitioning-legacy-collator-protocol"
   test-filter: "functional::coretime_partitioning::coretime_assignment_boundary_test"
   runner-type: "default"
   additional-env:
-    EXPERIMENTAL_COLLATOR_PROTOCOL: "1"
+    LEGACY_COLLATOR_PROTOCOL: "1"
 #
-# end of EXPERIMENTAL COLLATOR PROTOCOL JOBS
+# end of LEGACY COLLATOR PROTOCOL JOBS
 #

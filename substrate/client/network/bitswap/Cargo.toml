@@ -1,7 +1,7 @@
 [package]
 description = "Substrate Bitswap client/server service"
 name = "sc-network-bitswap"
-version = "0.38.0"
+version = "0.40.0"
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
 authors.workspace = true
 edition.workspace = true
@@ -18,7 +18,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true, default-features = true }
-cid = { workspace = true }
+cid = { workspace = true, default-features = true }
 futures = { workspace = true }
 litep2p = { workspace = true }
 log = { workspace = true, default-features = true }

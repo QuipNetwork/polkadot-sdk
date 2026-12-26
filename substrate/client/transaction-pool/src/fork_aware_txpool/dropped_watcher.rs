@@ -44,7 +44,7 @@ use tracing::{debug, trace};
 
 /// Represents a transaction that was removed from the transaction pool, including the reason of its
 /// removal.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DroppedTransaction<Hash> {
 	/// Hash of the dropped extrinsic.
 	pub tx_hash: Hash,
@@ -75,7 +75,7 @@ impl<Hash> DroppedTransaction<Hash> {
 }
 
 /// Provides reason of why transactions was dropped.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DroppedReason<Hash> {
 	/// Transaction was replaced by other transaction (e.g. because of higher priority).
 	Usurped(Hash),
@@ -128,6 +128,8 @@ where
 	///
 	/// Intended to ba called when transactions were finalized or their finality timed out.
 	RemoveTransactions(Vec<ExtrinsicHash<ChainApi>>),
+	/// Removes ready transactions that still have no referencing views.
+	RemoveViewlessTransactions(Vec<ExtrinsicHash<ChainApi>>),
 }
 
 impl<ChainApi> Debug for Command<ChainApi>
@@ -139,6 +141,7 @@ where
 			Command::AddView(..) => write!(f, "AddView"),
 			Command::RemoveView(..) => write!(f, "RemoveView"),
 			Command::RemoveTransactions(..) => write!(f, "RemoveTransactions"),
+			Command::RemoveViewlessTransactions(..) => write!(f, "RemoveViewlessTransactions"),
 		}
 	}
 }
@@ -261,6 +264,13 @@ where
 					self.future_transaction_views.remove(xt);
 				});
 			},
+			Command::RemoveViewlessTransactions(xts) => {
+				xts.iter().for_each(|xt| {
+					if self.ready_transaction_views.get(xt).is_some_and(HashSet::is_empty) {
+						self.ready_transaction_views.remove(xt);
+					}
+				});
+			},
 		}
 	}
 
@@ -310,6 +320,7 @@ where
 				if let Some(mut views_keeping_tx_valid) = self.transaction_views(tx_hash) {
 					views_keeping_tx_valid.get_mut().remove(&block_hash);
 					if views_keeping_tx_valid.get().is_empty() {
+						views_keeping_tx_valid.remove();
 						return Some(DroppedTransaction::new_enforced_by_limts(tx_hash));
 					}
 				} else {
@@ -318,12 +329,15 @@ where
 				}
 			},
 			TransactionStatus::Usurped(by) => {
-				return Some(DroppedTransaction::new_usurped(tx_hash, by))
+				self.ready_transaction_views.remove(&tx_hash);
+				self.future_transaction_views.remove(&tx_hash);
+				return Some(DroppedTransaction::new_usurped(tx_hash, by));
 			},
 			TransactionStatus::Invalid => {
 				if let Some(mut views_keeping_tx_valid) = self.transaction_views(tx_hash) {
 					views_keeping_tx_valid.get_mut().remove(&block_hash);
 					if views_keeping_tx_valid.get().is_empty() {
+						views_keeping_tx_valid.remove();
 						return Some(DroppedTransaction::new_invalid(tx_hash));
 					}
 				} else {
@@ -476,6 +490,19 @@ where
 			.unbounded_send(Command::RemoveTransactions(xts.into_iter().collect()))
 			.map_err(|e| {
 				trace!(target: LOG_TARGET, "dropped_watcher: remove_transactions send message failed: {e}");
+			});
+	}
+
+	/// Removes status info for transactions, unless a view references them again.
+	pub fn remove_viewless_transactions(
+		&self,
+		xts: impl IntoIterator<Item = ExtrinsicHash<ChainApi>> + Clone,
+	) {
+		let _ = self
+			.controller
+			.unbounded_send(Command::RemoveViewlessTransactions(xts.into_iter().collect()))
+			.map_err(|e| {
+				trace!(target: LOG_TARGET, "dropped_watcher: remove_viewless_transactions send message failed: {e}");
 			});
 	}
 }

@@ -54,7 +54,7 @@ use sp_runtime::{
 	ArithmeticError, Perbill, Percent,
 };
 use sp_staking::{
-	EraIndex, Page, SessionIndex,
+	EraIndex, Page, ServiceKind, SessionIndex,
 	StakingAccount::{self, Controller, Stash},
 	StakingInterface,
 };
@@ -68,7 +68,7 @@ pub mod pallet {
 	use super::*;
 	use crate::{
 		session_rotation::{self, Eras, Rotator},
-		IsValidatorInactive, PagedExposureMetadata, SnapshotStatus,
+		IsValidatorInactive, OnEraStart, PagedExposureMetadata, SnapshotStatus,
 	};
 	use codec::HasCompact;
 	use frame_election_provider_support::{ElectionDataProvider, PageIndex};
@@ -262,6 +262,11 @@ pub mod pallet {
 		#[pallet::constant]
 		type SlashDeferDuration: Get<EraIndex>;
 
+		/// How the reporter reward of a slash decays with the delay of the report.
+		///
+		/// See the implementors of [`crate::SlashRewardDecay`] for the available options.
+		type SlashRewardDecay: crate::SlashRewardDecay;
+
 		/// The origin which can manage less critical staking parameters that does not require root.
 		///
 		/// Supported actions: (1) cancel deferred slash, (2) set minimum commission.
@@ -431,8 +436,13 @@ pub mod pallet {
 		/// Check if validator was inactive at some era.
 		///
 		/// This check is used by `chill_inactive` extrinsic to check which
-		/// validators can be chilled.
+		/// validators can be chilled. See the implementors of [`IsValidatorInactive`] for the
+		/// available options.
 		type IsValidatorInactive: IsValidatorInactive<Self::AccountId>;
+
+		/// Notified with the validators of each era when it becomes active.
+		#[pallet::no_default_bounds]
+		type OnEraStart: OnEraStart<Self::AccountId>;
 	}
 
 	/// A reason for placing a hold on funds.
@@ -478,6 +488,7 @@ pub mod pallet {
 			type NominatorFastUnbondDuration = NominatorFastUnbondDuration;
 			type PlanningEraOffset = ConstU32<1>;
 			type SlashDeferDuration = ();
+			type SlashRewardDecay = ();
 			type MaxExposurePageSize = ConstU32<64>;
 			type MaxUnlockingChunks = ConstU32<32>;
 			type MaxValidatorSet = ConstU32<100>;
@@ -488,6 +499,7 @@ pub mod pallet {
 			type Filter = Nothing;
 			type WeightInfo = ();
 			type IsValidatorInactive = ();
+			type OnEraStart = ();
 		}
 	}
 
@@ -678,7 +690,8 @@ pub mod pallet {
 	/// 2. Switching to nominator role
 	/// 3. Using the shorter nominator unbonding duration to withdraw funds before being slashed
 	///
-	/// Updated when era snapshots are created (in `ErasStakersPaged`/`ErasStakersOverview`).
+	/// Updated when era snapshots are created (in `ErasStakersPaged`/`ErasStakersOverview`) and
+	/// when the stash is removed from `Validators`.
 	/// Cleaned up when the stash is killed (fully withdrawn/reaped).
 	#[pallet::storage]
 	pub type LastValidatorEra<T: Config> = StorageMap<_, Twox64Concat, T::AccountId, EraIndex>;
@@ -922,9 +935,29 @@ pub mod pallet {
 
 	/// Rewards for the last [`Config::HistoryDepth`] eras.
 	/// If reward hasn't been set or has been removed then 0 reward is returned.
+	///
+	/// The same points split by the service that earned them are in [`ErasRewardPointsByService`].
+	/// This pot is essentially the _total_ points earned by the validator.
 	#[pallet::storage]
 	pub type ErasRewardPoints<T: Config> =
 		StorageMap<_, Twox64Concat, EraIndex, EraRewardPoints<T>, ValueQuery>;
+
+	/// The points of [`ErasRewardPoints`] split by the service that earned them.
+	///
+	/// Values are era points as credited, in the same unit as [`ErasRewardPoints`]. A service
+	/// measured in other units, such as blocks authored, is converted to points before it is
+	/// credited. Written with [`ErasRewardPoints`] and pruned with it. An entry never holds more
+	/// than the tally does for the same account.
+	#[pallet::storage]
+	pub type ErasRewardPointsByService<T: Config> = StorageDoubleMap<
+		_,
+		Twox64Concat,
+		EraIndex,
+		Twox64Concat,
+		ServiceKind,
+		EraRewardPoints<T>,
+		ValueQuery,
+	>;
 
 	/// The total amount staked for the last [`Config::HistoryDepth`] eras.
 	/// If total hasn't been set or has been removed then 0 stake is returned.
@@ -943,9 +976,11 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type MaxStakedRewards<T> = StorageValue<_, Percent, OptionQuery>;
 
-	/// The percentage of the slash that is distributed to reporters.
+	/// The maximum percentage of the slash that is distributed to reporters.
 	///
-	/// The rest of the slashed value is handled by the `Slash`.
+	/// The percentage actually paid is this value scaled by [`Config::SlashRewardDecay`], based on
+	/// how late the offence was reported. The rest of the slashed value is handled by
+	/// [`Config::Slash`].
 	#[pallet::storage]
 	pub type SlashRewardFraction<T> = StorageValue<_, Perbill, ValueQuery>;
 
@@ -1073,6 +1108,16 @@ pub mod pallet {
 	pub type ElectableStashes<T: Config> =
 		StorageValue<_, BoundedBTreeSet<T::AccountId, T::MaxValidatorSet>, ValueQuery>;
 
+	/// The validators elected for the planned era, kept from the moment its election completes
+	/// until the era starts, for [`Config::OnEraStart`].
+	///
+	/// Only written when [`OnEraStart::enabled`] is true, and removed at the start of its era
+	/// whether or not the hook is still enabled. An era whose election completed before the hook
+	/// was enabled has no copy and is not notified.
+	#[pallet::storage]
+	pub type NextEraValidators<T: Config> =
+		StorageValue<_, (EraIndex, BoundedVec<T::AccountId, T::MaxValidatorSet>), OptionQuery>;
+
 	/// Tracks the current step of era pruning process for each era being lazily pruned.
 	#[pallet::storage]
 	pub type EraPruningState<T: Config> = StorageMap<_, Twox64Concat, EraIndex, PruningStep>;
@@ -1080,9 +1125,12 @@ pub mod pallet {
 	/// The number of eras a validator can remain inactive during the last
 	/// [`Config::HistoryDepth`] before being subject to chilling because of inactivity.
 	///
-	/// This must be less than or equal [`Config::HistoryDepth`] and bigger than 1.
+	/// This must be less than or equal [`Config::HistoryDepth`] and bigger than 1. The weight of
+	/// `chill_inactive` with a proof of this length must fit in one normal extrinsic.
+	///
+	/// If `None`, the default, `chill_inactive` is disabled.
 	#[pallet::storage]
-	pub type ChillInactiveThreshold<T: Config> = StorageValue<_, u32, ValueQuery, T::HistoryDepth>;
+	pub type ChillInactiveThreshold<T: Config> = StorageValue<_, u32, OptionQuery>;
 
 	#[pallet::genesis_config]
 	#[derive(frame_support::DefaultNoBound, frame_support::DebugNoBound)]
@@ -1463,6 +1511,14 @@ pub mod pallet {
 			hard_cap_self_stake: BalanceOf<T>,
 			slope_factor: Perbill,
 		},
+		/// Points earned for `service` were credited to `era`. `credited` entries were exposed in
+		/// `era` and `dropped` entries were not.
+		ServicePointsCredited {
+			service: ServiceKind,
+			era: EraIndex,
+			credited: u32,
+			dropped: u32,
+		},
 	}
 
 	/// Represents unexpected or invariant-breaking conditions encountered during execution.
@@ -1577,6 +1633,11 @@ pub mod pallet {
 		InvalidInactivityProof(InvalidInactivityProofError),
 		/// Cannot set [`ChillInactiveThreshold`] to the provided value.
 		InvalidChillInactiveThreshold,
+		/// `chill_inactive` is disabled, as [`ChillInactiveThreshold`] is not set.
+		ChillInactiveDisabled,
+		/// Unapplied slashes in the active era are blocking this operation.
+		/// See `Call::apply_slash` to apply them.
+		UnappliedSlashesInActiveEra,
 	}
 
 	#[derive(Encode, Decode, DecodeWithMemTracking, PartialEq, Eq, TypeInfo, PalletError)]
@@ -1688,6 +1749,8 @@ pub mod pallet {
 				},
 				PruningStep::ErasRewardPoints => {
 					ErasRewardPoints::<T>::remove(era);
+					// At most one entry per `ServiceKind`.
+					let _ = ErasRewardPointsByService::<T>::clear_prefix(era, u32::MAX, None);
 					EraPruningState::<T>::insert(era, PruningStep::SingleEntryCleanups);
 					T::WeightInfo::prune_era_reward_points()
 				},
@@ -1951,6 +2014,7 @@ pub mod pallet {
 			let mut ledger = Self::ledger(Controller(controller))?;
 			let mut value = value.min(ledger.active);
 			let stash = ledger.stash.clone();
+			let is_validator = Validators::<T>::contains_key(&stash);
 
 			// If unbonding all active stake, chill the stash first to avoid `InsufficientBond`
 			// errors. This matches the behavior of pallet-staking.
@@ -1995,12 +2059,13 @@ pub mod pallet {
 				// wait the full BondingDuration even if they've switched to nominator role.
 				// This prevents validators from avoiding slashing by switching roles and using the
 				// shorter nominator unbonding period.
+				// Validator candidates also wait the full BondingDuration.
 				let active_era = session_rotation::Rotator::<T>::active_era();
 				let was_recent_validator = LastValidatorEra::<T>::get(&stash)
 					.map(|last_era| active_era.saturating_sub(last_era) < T::BondingDuration::get())
 					.unwrap_or(false);
 
-				let unbond_duration = if was_recent_validator {
+				let unbond_duration = if is_validator || was_recent_validator {
 					// Use full bonding duration for recent validators
 					T::BondingDuration::get()
 				} else {
@@ -2614,7 +2679,8 @@ pub mod pallet {
 		///   This is checked only upon calling `validate`. Existing validators are not affected.
 		/// * `chill_inactive_threshold`: The number of eras a validator can remain inactive during
 		///   the last [`Config::HistoryDepth`] eras before being subject to chilling becuase of
-		///   inactivity.
+		///   inactivity. The weight of `chill_inactive` with a proof of this length must fit in one
+		///   normal extrinsic. When removed, `chill_inactive` is disabled.
 		///
 		/// RuntimeOrigin must be Root to call this function.
 		///
@@ -2644,6 +2710,13 @@ pub mod pallet {
 			if let ConfigOp::Set(threshold) = chill_inactive_threshold {
 				ensure!(
 					threshold > 1 && threshold <= T::HistoryDepth::get(),
+					Error::<T>::InvalidChillInactiveThreshold
+				);
+				let block_weights = T::BlockWeights::get();
+				let normal = block_weights.get(DispatchClass::Normal);
+				let max_weight = normal.max_extrinsic.or(normal.max_total).unwrap_or(Weight::MAX);
+				ensure!(
+					T::WeightInfo::chill_inactive(threshold).all_lte(max_weight),
 					Error::<T>::InvalidChillInactiveThreshold
 				);
 			}
@@ -3204,6 +3277,8 @@ pub mod pallet {
 		/// This extrinsic can be called by anyone, given that the valid inactivity proof is
 		/// provided. Inactivity proof is a vector of eras where the given validator was inactive.
 		///
+		/// Disabled while [`ChillInactiveThreshold`] is not set.
+		///
 		/// Requirements for the inactivity proof:
 		/// - The length must be equal to [`ChillInactiveThreshold`].
 		/// - It must be sorted in ascending order.
@@ -3222,7 +3297,8 @@ pub mod pallet {
 		) -> DispatchResultWithPostInfo {
 			ensure_signed(origin)?;
 
-			let threshold = ChillInactiveThreshold::<T>::get();
+			let threshold =
+				ChillInactiveThreshold::<T>::get().ok_or(Error::<T>::ChillInactiveDisabled)?;
 			ensure!(
 				proof.len() as EraIndex == threshold,
 				Error::<T>::InvalidInactivityProof(InvalidInactivityProofError::InvalidLen)
@@ -3251,10 +3327,10 @@ pub mod pallet {
 					)
 				);
 
-				let points = Eras::<T>::get_reward_points_for_validator(era, &stash);
+				let points = Eras::<T>::get_reward_points_by_service_for_validator(era, &stash);
 
 				ensure!(
-					T::IsValidatorInactive::is_inactive(era, &stash, points),
+					T::IsValidatorInactive::is_inactive(era, &stash, &points),
 					Error::<T>::InvalidInactivityProof(
 						InvalidInactivityProofError::ValidatorActive
 					)

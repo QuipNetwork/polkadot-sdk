@@ -1,0 +1,10 @@
+title: 'xcm: validate `Assets` invariants when converting between versions'
+doc:
+- audience: Runtime Dev
+  description: Converting `Assets` between XCM versions now goes through `from_sorted_and_deduplicated`,
+    matching what decoding already enforces. Conversions whose result would be unsorted
+    or contain a repeated asset id return `Err(())` instead of producing a value decoding
+    would reject.
+crates:
+- name: staging-xcm
+  bump: patch

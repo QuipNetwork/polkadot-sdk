@@ -104,10 +104,13 @@ where
 
 		let (handle, mut live_stream) = store.create_subscription();
 
-		let Some(entry) = subscriptions.register(connection_id, sub_id.clone(), handle) else {
-			log::debug!(target: LOG_TARGET, "duplicate subscription id {sub_id}; aborting");
-			let _ = pending.reject(Error::InvalidSubscription).await;
-			return;
+		let entry = match subscriptions.register(connection_id, sub_id.clone(), handle) {
+			Ok(entry) => entry,
+			Err(error) => {
+				log::debug!(target: LOG_TARGET, "rejecting subscription {sub_id}: {error}");
+				let _ = pending.reject(error).await;
+				return;
+			},
 		};
 
 		// On accept failure, dropping `entry` unregisters the subscription.
@@ -173,7 +176,7 @@ where
 			return Err(Error::InvalidSubscription);
 		};
 
-		match state.add_filter(topic_filter) {
+		match state.add_filter(topic_filter).await {
 			Ok(filter_id) => Ok(AddFilterResponse::Ok(filter_id_to_string(filter_id))),
 			Err(AddFilterError::LimitReached) => Ok(AddFilterResponse::limit_reached()),
 			Err(AddFilterError::Stopped) => {

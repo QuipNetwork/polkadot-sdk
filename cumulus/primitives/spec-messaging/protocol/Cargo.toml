@@ -1,0 +1,44 @@
+[package]
+name = "cumulus-primitives-spec-messaging-protocol"
+version = "0.2.0"
+authors.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Speculative messaging channel, inherent, fetch and runtime API types"
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { optional = true, workspace = true }
+codec = { features = ["derive"], workspace = true }
+cumulus-primitives-spec-messaging = { workspace = true }
+scale-info = { features = ["derive"], workspace = true }
+sp-api = { workspace = true }
+sp-core = { workspace = true }
+sp-inherents = { workspace = true }
+sp-runtime = { workspace = true }
+
+# Polkadot
+polkadot-parachain-primitives = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+mmr-lib = { workspace = true, default-features = true }
+polkadot-core-primitives = { workspace = true, default-features = true }
+
+[features]
+default = ["std"]
+std = [
+	"async-trait",
+	"codec/std",
+	"cumulus-primitives-spec-messaging/std",
+	"polkadot-parachain-primitives/std",
+	"scale-info/std",
+	"sp-api/std",
+	"sp-core/std",
+	"sp-inherents/std",
+	"sp-runtime/std",
+]

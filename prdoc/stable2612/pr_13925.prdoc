@@ -1,0 +1,21 @@
+title: 'network/webrtc: Contain panics coming from `str0m`'
+doc:
+- audience: [Node Dev, Node Operator]
+  description: |-
+    A panic in the `str0m` WebRTC library now closes only the affected connection instead of
+    terminating the node. `litep2p` v0.18.0 catches these panics, and `sc-network` runs it with the
+    panic hook letting them unwind.
+
+    A caught panic is reported with a single line, at most once per minute per panic location. Any
+    other panic in `litep2p` still prints the full report and terminates the node.
+
+    `sp-panic-handler` gains `abort_on_unwind` for running code this way.
+crates:
+- name: sc-network
+  bump: major
+- name: sc-network-types
+  bump: major
+- name: sc-network-bitswap
+  bump: major
+- name: sp-panic-handler
+  bump: minor

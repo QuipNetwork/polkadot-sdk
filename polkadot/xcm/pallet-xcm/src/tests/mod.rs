@@ -17,6 +17,7 @@
 #![cfg(test)]
 
 pub(crate) mod assets_transfer;
+mod message_queue;
 
 use crate::{
 	aliasers_footprint,
@@ -24,18 +25,23 @@ use crate::{
 	mock::*,
 	pallet::{LockedFungibles, RemoteLockedFungibles, SupportedVersion},
 	xcm_helpers::find_xcm_sent_message_id,
-	AssetTraps, AuthorizedAliasers, Config, CurrentMigration, Error, ExecuteControllerWeightInfo,
-	LatestVersionedLocation, MaxAuthorizedAliases, Pallet, Queries, QueryStatus, RecordedXcm,
-	RemoteLockedFungibleRecord, ShouldRecordXcm, VersionDiscoveryQueue, VersionMigrationStage,
-	VersionNotifiers, VersionNotifyTargets, WeightInfo,
+	AuthorizedAliasers, Config, CurrentMigration, Error, ExecuteControllerWeightInfo,
+	HeldAssetTraps, HeldNonFungibleAssetTraps, LatestVersionedLocation, MaxAuthorizedAliases,
+	Pallet, Queries, QueryStatus, RecordedXcm, RemoteLockedFungibleRecord, ShouldRecordXcm,
+	VersionDiscoveryQueue, VersionMigrationStage, VersionNotifiers, VersionNotifyTargets,
+	WeightInfo,
 };
+// Legacy asset traps are deprecated; only the tests covering them use this.
+#[allow(deprecated)]
+use crate::LegacyAssetTraps;
 use bounded_collections::BoundedVec;
 use frame_support::{
 	assert_err_ignore_postinfo, assert_noop, assert_ok, assert_storage_noop,
-	traits::{ContainsPair, Currency, Hooks},
+	traits::{ContainsPair, Currency, Hooks, OnRuntimeUpgrade, StorageVersion},
 	weights::Weight,
 };
 use polkadot_parachain_primitives::primitives::Id as ParaId;
+use sp_core::H256;
 use sp_runtime::{
 	traits::{AccountIdConversion, BlakeTwo256, BlockNumberProvider, Hash},
 	SaturatedConversion, TokenError,
@@ -46,8 +52,10 @@ use xcm::{
 };
 use xcm_builder::AllowKnownQueryResponses;
 use xcm_executor::{
-	traits::{Properties, QueryHandler, QueryResponseStatus, ShouldExecute},
-	XcmExecutor,
+	traits::{
+		ClaimAssets, DropAssets, Properties, QueryHandler, QueryResponseStatus, ShouldExecute,
+	},
+	AssetsInHolding, XcmExecutor,
 };
 use xcm_simulator::fake_message_hash;
 
@@ -56,6 +64,51 @@ const BOB: AccountId = AccountId::new([1u8; 32]);
 const INITIAL_BALANCE: u128 = 1000;
 const SEND_AMOUNT: u128 = 10;
 const FEE_AMOUNT: u128 = 2;
+
+/// Sum of all native balances. Equals total issuance, except on a chain with asset traps made
+/// before trapped assets were held by the trap account.
+fn sum_of_native_balances() -> u128 {
+	frame_system::Account::<Test>::iter_keys()
+		.map(|who| Balances::total_balance(&who))
+		.sum()
+}
+
+/// The trap account, funded with the existential deposit at genesis.
+/// The fungible assets held in asset traps, as `(claimer, asset id, amount)`, sorted.
+fn held_traps() -> Vec<(Location, AssetId, u128)> {
+	let mut traps: Vec<_> = HeldAssetTraps::<Test>::iter()
+		.map(|(claimer, id, amount)| {
+			let claimer = claimer.try_into().expect("recorded in the current XCM version");
+			(claimer, id.try_into().expect("recorded in the current XCM version"), amount)
+		})
+		.collect();
+	traps.sort();
+	traps
+}
+
+/// The non-fungible assets held in asset traps, as `(claimer, asset id, instance)`, sorted.
+fn held_non_fungible_traps() -> Vec<(Location, AssetId, AssetInstance)> {
+	let mut traps: Vec<_> = HeldNonFungibleAssetTraps::<Test>::iter_keys()
+		.map(|(claimer, id, instance)| {
+			let claimer = claimer.try_into().expect("recorded in the current XCM version");
+			(claimer, id.try_into().expect("recorded in the current XCM version"), instance)
+		})
+		.collect();
+	traps.sort();
+	traps
+}
+
+/// The weight of trapping `assets` assets in the mock runtime, which holds one asset per
+/// per-asset holding: a `DepositAsset` of each into the trap account, as the mock's
+/// `FixedWeightBounds` weighs it. Recording them and their events costs nothing here, as the mock's
+/// `DbWeight` is zero.
+fn trap_weight(assets: u64) -> Weight {
+	BaseXcmWeight::get() * assets
+}
+
+fn trap_account() -> AccountId {
+	XcmPallet::trap_account().unwrap()
+}
 
 #[test]
 fn report_outcome_notify_works() {
@@ -648,6 +701,7 @@ fn trapped_assets_can_be_claimed() {
 	new_test_ext_with_balances(balances).execute_with(|| {
 		let weight = BaseXcmWeight::get() * 6;
 		let dest: Location = Junction::AccountId32 { network: None, id: BOB.into() }.into();
+		let ed = ExistentialDeposit::get();
 
 		assert_ok!(XcmPallet::execute(
 			RuntimeOrigin::signed(ALICE),
@@ -664,7 +718,8 @@ fn trapped_assets_can_be_claimed() {
 			weight
 		));
 		let source: Location = Junction::AccountId32 { network: None, id: ALICE.into() }.into();
-		let trapped = AssetTraps::<Test>::iter().collect::<Vec<_>>();
+		let trapped = held_traps();
+		let expected = vec![(source.clone(), AssetId(Here.into()), SEND_AMOUNT)];
 		let vma = VersionedAssets::from(Assets::from((Here, SEND_AMOUNT)));
 		let hash = BlakeTwo256::hash_of(&(source.clone(), vma.clone()));
 		assert_eq!(
@@ -675,15 +730,15 @@ fn trapped_assets_can_be_claimed() {
 					origin: source,
 					assets: vma
 				}),
+				// The five executed instructions, plus trapping the one asset left in holding.
 				RuntimeEvent::XcmPallet(crate::Event::Attempted {
-					outcome: Outcome::Complete { used: BaseXcmWeight::get() * 5 }
+					outcome: Outcome::Complete { used: BaseXcmWeight::get() * 5 + trap_weight(1) }
 				}),
 			]
 		);
 		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE - SEND_AMOUNT);
 		assert_eq!(Balances::total_balance(&BOB), INITIAL_BALANCE);
-
-		let expected = vec![(hash, 1u32)];
+		assert_eq!(Balances::total_balance(&trap_account()), ed + SEND_AMOUNT);
 		assert_eq!(trapped, expected);
 
 		let weight = BaseXcmWeight::get() * 3;
@@ -699,7 +754,8 @@ fn trapped_assets_can_be_claimed() {
 
 		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE - SEND_AMOUNT);
 		assert_eq!(Balances::total_balance(&BOB), INITIAL_BALANCE + SEND_AMOUNT);
-		assert_eq!(AssetTraps::<Test>::iter().collect::<Vec<_>>(), vec![]);
+		assert_eq!(Balances::total_balance(&trap_account()), ed);
+		assert!(held_traps().is_empty());
 
 		// Can't claim twice.
 		assert_err_ignore_postinfo!(
@@ -725,6 +781,7 @@ fn trapped_assets_can_be_claimed() {
 fn claim_assets_works() {
 	let balances = vec![(ALICE, INITIAL_BALANCE)];
 	new_test_ext_with_balances(balances).execute_with(|| {
+		let ed = ExistentialDeposit::get();
 		// First trap some assets.
 		let trapping_program =
 			Xcm::<RuntimeCall>::builder_unsafe().withdraw_asset((Here, SEND_AMOUNT)).build();
@@ -750,13 +807,15 @@ fn claim_assets_works() {
 					origin: source,
 					assets: versioned_assets
 				}),
+				// The executed instruction, plus trapping the one asset left in holding.
 				RuntimeEvent::XcmPallet(crate::Event::Attempted {
-					outcome: Outcome::Complete { used: BaseXcmWeight::get() * 1 }
+					outcome: Outcome::Complete { used: BaseXcmWeight::get() * 1 + trap_weight(1) }
 				})
 			],
 		);
-		let trapped = AssetTraps::<Test>::iter().collect::<Vec<_>>();
-		assert_eq!(trapped, vec![(hash, 1)]);
+		let alice: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		assert_eq!(held_traps(), vec![(alice, AssetId(Here.into()), SEND_AMOUNT)]);
+		assert_eq!(Balances::total_balance(&trap_account()), ed + SEND_AMOUNT);
 
 		// Now claim them with the extrinsic.
 		assert_ok!(XcmPallet::claim_assets(
@@ -768,7 +827,8 @@ fn claim_assets_works() {
 			}))),
 		));
 		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
-		assert_eq!(AssetTraps::<Test>::iter().collect::<Vec<_>>(), vec![]);
+		assert_eq!(Balances::total_balance(&trap_account()), ed);
+		assert!(held_traps().is_empty());
 	});
 }
 
@@ -778,6 +838,7 @@ fn claim_assets_works_with_multiple_assets() {
 	let balances = vec![(ALICE, INITIAL_BALANCE)];
 	new_test_ext_with_balances(balances).execute_with(|| {
 		use crate::tests::assets_transfer::set_up_foreign_asset;
+		let ed = ExistentialDeposit::get();
 		let foreign_amount = 100u128;
 		let (_, _, foreign_asset_id_location) = set_up_foreign_asset(
 			FOREIGN_ASSET_RESERVE_PARA_ID,
@@ -803,7 +864,14 @@ fn claim_assets_works_with_multiple_assets() {
 		));
 		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE - SEND_AMOUNT);
 		assert_eq!(AssetsPallet::balance(foreign_asset_id_location.clone(), &ALICE), 0);
-		assert_eq!(AssetTraps::<Test>::iter().count(), 1);
+		// Each asset is recorded on its own.
+		assert_eq!(held_traps().len(), 2);
+		let trap_account = trap_account();
+		assert_eq!(Balances::total_balance(&trap_account), ed + SEND_AMOUNT);
+		assert_eq!(
+			AssetsPallet::balance(foreign_asset_id_location.clone(), &trap_account),
+			foreign_amount
+		);
 
 		// Now claim them all back with the extrinsic.
 		assert_ok!(XcmPallet::claim_assets(
@@ -815,8 +883,1109 @@ fn claim_assets_works_with_multiple_assets() {
 			}))),
 		));
 		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
-		assert_eq!(AssetsPallet::balance(foreign_asset_id_location, &ALICE), foreign_amount);
-		assert_eq!(AssetTraps::<Test>::iter().count(), 0);
+		assert_eq!(
+			AssetsPallet::balance(foreign_asset_id_location.clone(), &ALICE),
+			foreign_amount
+		);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(AssetsPallet::balance(foreign_asset_id_location, &trap_account), 0);
+		assert!(held_traps().is_empty());
+	});
+}
+
+/// Trapped assets are moved into the trap account and withdrawn from it when claimed. Total
+/// issuance keeps matching the sum of balances throughout, and nothing is minted or burned.
+#[test]
+fn trapped_assets_are_held_by_the_trap_account() {
+	let balances = vec![(ALICE, INITIAL_BALANCE), (BOB, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		use crate::tests::assets_transfer::set_up_foreign_asset;
+		use frame_support::traits::fungibles::Inspect;
+		let ed = ExistentialDeposit::get();
+		let foreign_amount = 100u128;
+		let (_, _, foreign_id) = set_up_foreign_asset(
+			FOREIGN_ASSET_RESERVE_PARA_ID,
+			Some(FOREIGN_ASSET_INNER_JUNCTION),
+			ALICE,
+			foreign_amount,
+			true,
+		);
+		let assets: Assets =
+			vec![(Here, SEND_AMOUNT).into(), (foreign_id.clone(), foreign_amount).into()].into();
+		let trap_account = trap_account();
+		let native_issuance = Balances::total_issuance();
+		let foreign_issuance = AssetsPallet::total_issuance(foreign_id.clone());
+		assert_eq!(sum_of_native_balances(), native_issuance);
+		assert_ok!(XcmPallet::try_state_trap_account());
+
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets.clone())]))),
+			BaseXcmWeight::get() * 2,
+		));
+
+		// Held by the trap account; total issuance still equals the sum of balances.
+		assert_eq!(Balances::total_balance(&trap_account), ed + SEND_AMOUNT);
+		assert_eq!(AssetsPallet::balance(foreign_id.clone(), &trap_account), foreign_amount);
+		assert_eq!(Balances::total_issuance(), native_issuance);
+		assert_eq!(AssetsPallet::total_issuance(foreign_id.clone()), foreign_issuance);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		assert_eq!(
+			held_traps(),
+			vec![
+				(origin.clone(), AssetId(Here.into()), SEND_AMOUNT),
+				(origin, AssetId(foreign_id.clone()), foreign_amount),
+			]
+		);
+
+		System::reset_events();
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(assets)),
+			Box::new(VersionedLocation::from(Location::from(AccountId32 {
+				network: None,
+				id: ALICE.clone().into()
+			}))),
+		));
+
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(AssetsPallet::balance(foreign_id.clone(), &trap_account), 0);
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(AssetsPallet::balance(foreign_id.clone(), &ALICE), foreign_amount);
+		assert_eq!(Balances::total_issuance(), native_issuance);
+		assert_eq!(AssetsPallet::total_issuance(foreign_id), foreign_issuance);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+		assert!(held_traps().is_empty());
+		assert_ok!(XcmPallet::try_state_trap_account());
+		// The claim withdraws from the trap account; it does not mint a duplicate and burn it.
+		assert!(!all_events().iter().any(|e| matches!(
+			e,
+			RuntimeEvent::Balances(
+				pallet_balances::Event::Issued { .. } | pallet_balances::Event::Rescinded { .. }
+			)
+		)));
+	});
+}
+
+/// The trap account holds the existential deposit, so amounts below the existential deposit can
+/// be trapped and claimed, and claiming everything leaves the account in place.
+#[test]
+fn sub_existential_deposit_amounts_can_be_trapped_and_claimed() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let ed = ExistentialDeposit::get();
+		let trap_account = trap_account();
+		assert_eq!(System::providers(&trap_account), 1);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		let native_issuance = Balances::total_issuance();
+
+		// Trap a single unit (the existential deposit is one unit too) twice, the second
+		// time together with a sub-existential-deposit foreign amount.
+		let assets: Assets = (Here, 1u128).into();
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		for _ in 0..2 {
+			assert_ok!(XcmPallet::execute(
+				RuntimeOrigin::signed(ALICE),
+				Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets.clone())]))),
+				BaseXcmWeight::get() * 2,
+			));
+		}
+		// The two traps of the same asset add up.
+		let here = AssetId(Here.into());
+		assert_eq!(XcmPallet::held_asset_trap(&origin, &here), 2);
+		assert_eq!(Balances::total_balance(&trap_account), ed + 2);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		let beneficiary = Box::new(VersionedLocation::from(origin.clone()));
+		for remaining in [1, 0] {
+			assert_ok!(XcmPallet::claim_assets(
+				RuntimeOrigin::signed(ALICE),
+				Box::new(VersionedAssets::from(assets.clone())),
+				beneficiary.clone(),
+			));
+			assert_eq!(XcmPallet::held_asset_trap(&origin, &here), remaining);
+		}
+		assert!(held_traps().is_empty());
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(System::providers(&trap_account), 1);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+		assert_ok!(XcmPallet::try_state_trap_account());
+	});
+}
+
+/// An asset the trap account cannot receive (here an NFT no transactor handles) is burned
+/// instead of being left counted in total issuance without a holder, still recorded for the
+/// origin and reported in an `AssetsTrapFailed` event. The assets trapped alongside it are held
+/// and claimable without it; the burned one cannot be claimed until the trap account holds it.
+#[test]
+fn asset_the_trap_account_cannot_receive_is_burned() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		use frame_support::traits::{
+			fungible::Balanced,
+			tokens::{Fortitude, Precision, Preservation},
+		};
+		let ed = ExistentialDeposit::get();
+		let native_issuance = Balances::total_issuance();
+		let nft: Asset = (Location::new(1, [Parachain(9999)]), AssetInstance::Index(7)).into();
+		let withdraw_native = || {
+			<Balances as Balanced<AccountId>>::withdraw(
+				&ALICE,
+				SEND_AMOUNT,
+				Precision::Exact,
+				Preservation::Expendable,
+				Fortitude::Polite,
+			)
+			.unwrap()
+		};
+		let nft_holding =
+			|| AssetsInHolding::new_from_non_fungible(nft.id.clone(), AssetInstance::Index(7));
+		let mut holding =
+			AssetsInHolding::new_from_fungible_credit(Here.into(), Box::new(withdraw_native()));
+		holding.subsume_assets(nft_holding());
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let context = XcmContext { origin: Some(origin.clone()), message_id: [0; 32], topic: None };
+		<XcmPallet as DropAssets>::drop_assets(&origin, holding, &context);
+
+		// Both the held native asset and the burned NFT are recorded for the origin.
+		let native: Assets = vec![(Here, SEND_AMOUNT).into()].into();
+		let held_native = vec![(origin.clone(), AssetId(Here.into()), SEND_AMOUNT)];
+		let held_nft = vec![(origin.clone(), nft.id.clone(), AssetInstance::Index(7))];
+		assert_eq!(held_traps(), held_native);
+		assert_eq!(held_non_fungible_traps(), held_nft);
+		// Events identify the traps by the hash of the origin and the assets.
+		let hash_of = |assets: &Assets| {
+			BlakeTwo256::hash_of(&(origin.clone(), VersionedAssets::from(assets.clone())))
+		};
+		let (native_hash, nft_hash) = (hash_of(&native), hash_of(&vec![nft.clone()].into()));
+		// The burned NFT is reported as evidence for its recovery, then the held assets.
+		assert_eq!(
+			last_events(2),
+			vec![
+				RuntimeEvent::XcmPallet(crate::Event::AssetsTrapFailed {
+					hash: nft_hash,
+					origin: origin.clone(),
+					asset: nft.clone(),
+					error: XcmError::AssetNotFound,
+				}),
+				RuntimeEvent::XcmPallet(crate::Event::AssetsTrapped {
+					hash: native_hash,
+					origin: origin.clone(),
+					assets: VersionedAssets::from(native.clone()),
+				}),
+			]
+		);
+		// The native asset is held; the NFT has no holder and is not counted anywhere.
+		assert_eq!(Balances::total_balance(&trap_account()), ed + SEND_AMOUNT);
+		assert_eq!(Balances::total_issuance(), native_issuance);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		// The burned NFT cannot be claimed, alone or together with the native asset.
+		let nft_assets: Assets = vec![nft.clone()].into();
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(
+			&origin,
+			&Here.into(),
+			&nft_assets,
+			&context
+		)
+		.is_none());
+		let both: Assets = vec![(Here, SEND_AMOUNT).into(), nft.clone()].into();
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(&origin, &Here.into(), &both, &context)
+			.is_none());
+		assert_eq!(held_traps(), held_native);
+		assert_eq!(held_non_fungible_traps(), held_nft);
+		assert_eq!(Balances::total_balance(&trap_account()), ed + SEND_AMOUNT);
+
+		// The native asset is claimable on its own, without governance.
+		System::reset_events();
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(native)),
+			Box::new(VersionedLocation::from(origin.clone())),
+		));
+		assert!(held_traps().is_empty());
+		assert_eq!(held_non_fungible_traps(), held_nft);
+		assert_eq!(Balances::total_balance(&trap_account()), ed);
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		// When nothing can be held, nothing is announced as trapped. The same instance is still
+		// recorded once for the origin.
+		System::reset_events();
+		<XcmPallet as DropAssets>::drop_assets(&origin, nft_holding(), &context);
+		assert_eq!(held_non_fungible_traps(), held_nft);
+		assert_eq!(
+			all_events(),
+			vec![RuntimeEvent::XcmPallet(crate::Event::AssetsTrapFailed {
+				hash: nft_hash,
+				origin: origin.clone(),
+				asset: nft,
+				error: XcmError::AssetNotFound,
+			})]
+		);
+	});
+}
+
+/// The account issuing the non-sufficient assets of the tests below.
+const ASSET_ISSUER: AccountId = AccountId::new([9u8; 32]);
+
+/// Creates a non-sufficient asset issued by [`ASSET_ISSUER`] and mints `amount` of it to `who`.
+fn non_sufficient_asset(index: u128, min_balance: u128, who: AccountId, amount: u128) -> Location {
+	let id = Location::new(1, [Parachain(FOREIGN_ASSET_RESERVE_PARA_ID), GeneralIndex(index)]);
+	assert_ok!(AssetsPallet::force_create(
+		RuntimeOrigin::root(),
+		id.clone(),
+		ASSET_ISSUER,
+		false,
+		min_balance
+	));
+	mint_asset(&id, who, amount);
+	id
+}
+
+/// Has [`ASSET_ISSUER`] mint `amount` of asset `id` to `who`.
+fn mint_asset(id: &Location, who: AccountId, amount: u128) {
+	assert_ok!(AssetsPallet::mint(RuntimeOrigin::signed(ASSET_ISSUER), id.clone(), who, amount));
+}
+
+/// Has `who` withdraw `assets` and leave them in holding, which traps them for `who`.
+fn trap_assets(who: AccountId, assets: Assets) {
+	assert_ok!(XcmPallet::execute(
+		RuntimeOrigin::signed(who),
+		Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets)]))),
+		BaseXcmWeight::get() * 2,
+	));
+}
+
+/// Claims `assets` for `who` and deposits them into the account of `who`, returning whether the
+/// claim succeeded.
+fn claim_trapped_assets(who: AccountId, assets: Assets) -> bool {
+	let location: Location = AccountId32 { network: None, id: who.clone().into() }.into();
+	XcmPallet::claim_assets(
+		RuntimeOrigin::signed(who),
+		Box::new(VersionedAssets::from(assets)),
+		Box::new(VersionedLocation::from(location)),
+	)
+	.is_ok()
+}
+
+/// Uses up the consumer references of the trap account: `ALICE` traps one unit of as many
+/// distinct non-sufficient assets as the trap account can hold through consumer references.
+/// Returns how many that is.
+fn fill_trap_account_consumers() -> u32 {
+	use frame_support::traits::Get;
+	// `pallet_assets` always leaves one consumer reference unused.
+	let slots = <<Test as frame_system::Config>::MaxConsumers as Get<u32>>::get() - 1;
+	for index in 0..slots {
+		let id = non_sufficient_asset(1_000 + index as u128, 1, ALICE, 1);
+		trap_assets(ALICE, (id, 1u128).into());
+	}
+	assert_eq!(System::consumers(&trap_account()), slots);
+	slots
+}
+
+/// Whether an `AssetsTrapFailed` event was emitted for `amount` of asset `id` trapped by `origin`.
+fn trap_failed_event_emitted(origin: &Location, id: &Location, amount: u128) -> bool {
+	let expected: Asset = (id.clone(), amount).into();
+	all_events().iter().any(|event| {
+		matches!(
+			event,
+			RuntimeEvent::XcmPallet(crate::Event::AssetsTrapFailed {
+				origin: event_origin,
+				asset,
+				error: XcmError::FailedToTransactAsset(_),
+				..
+			}) if event_origin == origin && asset == &expected
+		)
+	})
+}
+
+/// The trap account holds each non-sufficient asset through a consumer reference, of which it
+/// has a limited number. Anyone can use them all up by trapping the minimum balance of enough
+/// distinct non-sufficient assets. From then on, another non-sufficient asset is burned when
+/// trapped, unless an account was created for it in the trap account beforehand with
+/// `touch_other`.
+#[test]
+fn trap_account_out_of_consumers_burns_non_sufficient_assets() {
+	let balances =
+		vec![(ALICE, INITIAL_BALANCE), (BOB, INITIAL_BALANCE), (ASSET_ISSUER, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let slots = fill_trap_account_consumers();
+		let bob: Location = AccountId32 { network: None, id: BOB.into() }.into();
+
+		// Two more non-sufficient assets. The issuer of the first one created its account in
+		// the trap account, held by a deposit instead of a consumer reference.
+		let touched = non_sufficient_asset(1, 1, BOB, 50);
+		let untouched = non_sufficient_asset(2, 1, BOB, 50);
+		assert_ok!(AssetsPallet::touch_other(
+			RuntimeOrigin::signed(ASSET_ISSUER),
+			touched.clone(),
+			trap_account(),
+		));
+		assert_eq!(System::consumers(&trap_account()), slots);
+
+		System::reset_events();
+		trap_assets(
+			BOB,
+			vec![(touched.clone(), 50u128).into(), (untouched.clone(), 50u128).into()].into(),
+		);
+
+		// The touched asset is held by the trap account.
+		assert_eq!(AssetsPallet::balance(touched.clone(), &trap_account()), 50);
+		assert_eq!(AssetsPallet::total_supply(touched.clone()), 50);
+		assert!(!trap_failed_event_emitted(&bob, &touched, 50));
+		// The other one is burned: no consumer reference is left for its account. It is still
+		// recorded for Bob and reported.
+		assert_eq!(AssetsPallet::balance(untouched.clone(), &trap_account()), 0);
+		assert_eq!(AssetsPallet::total_supply(untouched.clone()), 0);
+		assert!(trap_failed_event_emitted(&bob, &untouched, 50));
+		assert_eq!(XcmPallet::held_asset_trap(&bob, &AssetId(touched.clone())), 50);
+		assert_eq!(XcmPallet::held_asset_trap(&bob, &AssetId(untouched.clone())), 50);
+		assert_eq!(System::consumers(&trap_account()), slots);
+
+		// The burned asset cannot be claimed; the held one can.
+		assert!(!claim_trapped_assets(BOB, (untouched.clone(), 50u128).into()));
+		assert_eq!(XcmPallet::held_asset_trap(&bob, &AssetId(untouched.clone())), 50);
+		assert!(claim_trapped_assets(BOB, (touched.clone(), 50u128).into()));
+		assert_eq!(AssetsPallet::balance(touched.clone(), &BOB), 50);
+		// The touched account stays in place for the next trap of this asset.
+		trap_assets(BOB, (touched.clone(), 50u128).into());
+		assert_eq!(AssetsPallet::balance(touched, &trap_account()), 50);
+
+		// Bob cannot free a consumer reference: the assets using them are recorded for Alice.
+		let filler =
+			Location::new(1, [Parachain(FOREIGN_ASSET_RESERVE_PARA_ID), GeneralIndex(1_000)]);
+		assert!(!claim_trapped_assets(BOB, (filler.clone(), 1u128).into()));
+		// Once Alice claims one of them, another non-sufficient asset can be held again.
+		assert!(claim_trapped_assets(ALICE, (filler, 1u128).into()));
+		assert_eq!(System::consumers(&trap_account()), slots - 1);
+		mint_asset(&untouched, BOB, 50);
+		trap_assets(BOB, (untouched.clone(), 50u128).into());
+		assert_eq!(AssetsPallet::balance(untouched, &trap_account()), 50);
+		assert_eq!(System::consumers(&trap_account()), slots);
+	});
+}
+
+/// An asset burned when trapped becomes claimable by its claimer once its issuer creates the
+/// trap account's account for it and mints the amount reported by `AssetsTrapFailed` into it.
+#[test]
+fn asset_burned_on_trap_is_claimable_once_the_trap_account_is_funded() {
+	let balances =
+		vec![(ALICE, INITIAL_BALANCE), (BOB, INITIAL_BALANCE), (ASSET_ISSUER, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let slots = fill_trap_account_consumers();
+		let bob: Location = AccountId32 { network: None, id: BOB.into() }.into();
+		let id = non_sufficient_asset(1, 1, BOB, 50);
+
+		System::reset_events();
+		trap_assets(BOB, (id.clone(), 50u128).into());
+		assert!(trap_failed_event_emitted(&bob, &id, 50));
+		assert_eq!(AssetsPallet::total_supply(id.clone()), 0);
+		assert!(!claim_trapped_assets(BOB, (id.clone(), 50u128).into()));
+
+		// The issuer funds the trap account with the reported amount. The account is held by
+		// the issuer's deposit, as no consumer reference is left.
+		assert_ok!(AssetsPallet::touch_other(
+			RuntimeOrigin::signed(ASSET_ISSUER),
+			id.clone(),
+			trap_account(),
+		));
+		mint_asset(&id, trap_account(), 50);
+		assert_eq!(System::consumers(&trap_account()), slots);
+
+		// Only the claimer the asset is recorded for can claim it.
+		assert!(!claim_trapped_assets(ALICE, (id.clone(), 50u128).into()));
+		assert!(claim_trapped_assets(BOB, (id.clone(), 50u128).into()));
+		assert_eq!(AssetsPallet::balance(id.clone(), &BOB), 50);
+		assert_eq!(AssetsPallet::balance(id.clone(), &trap_account()), 0);
+		assert_eq!(AssetsPallet::total_supply(id.clone()), 50);
+		assert_eq!(XcmPallet::held_asset_trap(&bob, &AssetId(id)), 0);
+	});
+}
+
+/// A claim is all or nothing: if one asset cannot be withdrawn from the trap account, the ones
+/// already withdrawn go back, the trap stays claimable and nothing is burned.
+#[test]
+fn claim_is_all_or_nothing() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		use crate::tests::assets_transfer::set_up_foreign_asset;
+		let ed = ExistentialDeposit::get();
+		let foreign_amount = 100u128;
+		let (_, _, foreign_id) = set_up_foreign_asset(
+			FOREIGN_ASSET_RESERVE_PARA_ID,
+			Some(FOREIGN_ASSET_INNER_JUNCTION),
+			ALICE,
+			foreign_amount,
+			true,
+		);
+		let assets: Assets =
+			vec![(Here, SEND_AMOUNT).into(), (foreign_id.clone(), foreign_amount).into()].into();
+		let trap_account = trap_account();
+		let native_issuance = Balances::total_issuance();
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets.clone())]))),
+			BaseXcmWeight::get() * 2,
+		));
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let held = vec![
+			(origin.clone(), AssetId(Here.into()), SEND_AMOUNT),
+			(origin.clone(), AssetId(foreign_id.clone()), foreign_amount),
+		];
+		assert_eq!(held_traps(), held);
+
+		// Freezing the foreign asset makes its withdrawal from the trap account fail. The native
+		// asset sorts first, so it is withdrawn before the failure and must be put back.
+		assert_ok!(AssetsPallet::freeze_asset(RuntimeOrigin::signed(BOB), foreign_id.clone()));
+		let context = XcmContext { origin: Some(origin.clone()), message_id: [0; 32], topic: None };
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(&origin, &Here.into(), &assets, &context)
+			.is_none());
+		assert_eq!(Balances::total_balance(&trap_account), ed + SEND_AMOUNT);
+		assert_eq!(AssetsPallet::balance(foreign_id.clone(), &trap_account), foreign_amount);
+		assert_eq!(held_traps(), held);
+		assert_eq!(Balances::total_issuance(), native_issuance);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		// Once thawed, the claim goes through.
+		assert_ok!(AssetsPallet::thaw_asset(RuntimeOrigin::signed(BOB), foreign_id.clone()));
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(assets)),
+			Box::new(VersionedLocation::from(origin)),
+		));
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(AssetsPallet::balance(foreign_id.clone(), &ALICE), foreign_amount);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(AssetsPallet::balance(foreign_id, &trap_account), 0);
+		assert!(held_traps().is_empty());
+		assert_eq!(sum_of_native_balances(), native_issuance);
+	});
+}
+
+/// Trapped amounts of the same asset add up, and a claim can take any of the assets recorded for
+/// the claimer, up to the recorded amounts. A claim asking for more than is recorded, or for an
+/// asset that isn't, gets nothing and changes nothing.
+#[test]
+fn claims_take_any_part_of_the_trapped_assets() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		use crate::tests::assets_transfer::set_up_foreign_asset;
+		let ed = ExistentialDeposit::get();
+		let foreign_amount = 100u128;
+		let (_, _, foreign_id) = set_up_foreign_asset(
+			FOREIGN_ASSET_RESERVE_PARA_ID,
+			Some(FOREIGN_ASSET_INNER_JUNCTION),
+			ALICE,
+			foreign_amount,
+			true,
+		);
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let context = XcmContext { origin: Some(origin.clone()), message_id: [0; 32], topic: None };
+		let trap = |assets: Assets| {
+			assert_ok!(XcmPallet::execute(
+				RuntimeOrigin::signed(ALICE),
+				Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets)]))),
+				BaseXcmWeight::get() * 2,
+			));
+		};
+		let claim = |assets: Assets| {
+			<XcmPallet as ClaimAssets>::claim_assets(&origin, &Here.into(), &assets, &context)
+		};
+		let (here, foreign) = (AssetId(Here.into()), AssetId(foreign_id.clone()));
+
+		// Two traps, one of both assets and one of the native asset only, add up per asset.
+		trap(vec![(Here, SEND_AMOUNT).into(), (foreign_id.clone(), foreign_amount).into()].into());
+		trap((Here, SEND_AMOUNT).into());
+		let recorded = vec![
+			(origin.clone(), here.clone(), 2 * SEND_AMOUNT),
+			(origin.clone(), foreign.clone(), foreign_amount),
+		];
+		assert_eq!(held_traps(), recorded);
+		assert_eq!(Balances::total_balance(&trap_account()), ed + 2 * SEND_AMOUNT);
+
+		// More than recorded, or an asset that isn't recorded, can't be claimed.
+		assert!(claim((Here, 2 * SEND_AMOUNT + 1).into()).is_none());
+		assert!(claim(vec![(Here, 1u128).into(), (foreign_id.clone(), 101u128).into()].into())
+			.is_none());
+		assert!(claim((Location::new(1, [Parachain(9999)]), 1u128).into()).is_none());
+		assert_eq!(held_traps(), recorded);
+		assert_eq!(Balances::total_balance(&trap_account()), ed + 2 * SEND_AMOUNT);
+
+		// Any part can be claimed: some of the native asset first...
+		let claimed = claim((Here, 3u128).into()).expect("recorded for the claimer");
+		assert!(claimed.ensure_contains(&(Here, 3u128).into()).is_ok());
+		drop(claimed);
+		assert_eq!(XcmPallet::held_asset_trap(&origin, &here), 2 * SEND_AMOUNT - 3);
+		assert_eq!(Balances::total_balance(&trap_account()), ed + 2 * SEND_AMOUNT - 3);
+
+		// ...then the rest of it together with part of the foreign asset.
+		let rest: Assets =
+			vec![(Here, 2 * SEND_AMOUNT - 3).into(), (foreign_id.clone(), 40u128).into()].into();
+		let claimed = claim(rest.clone()).expect("recorded for the claimer");
+		assert!(claimed.ensure_contains(&rest).is_ok());
+		drop(claimed);
+		assert_eq!(held_traps(), vec![(origin.clone(), foreign, foreign_amount - 40)]);
+		assert_eq!(Balances::total_balance(&trap_account()), ed);
+		assert_eq!(AssetsPallet::balance(foreign_id, &trap_account()), foreign_amount - 40);
+	});
+}
+
+/// A claim can't take more of an asset than is recorded for the claimer by naming the same asset
+/// more than once. That could happen to a claim converted from an older XCM version in which two
+/// different asset ids stand for the same current one: XCM v4's `Westend` network and its
+/// `ByGenesis(WESTEND_GENESIS_HASH)` both become v5's `ByGenesis(WESTEND_GENESIS_HASH)`.
+/// Converting such `Assets` fails, so a message carrying them is rejected before it executes.
+#[test]
+fn claims_cannot_take_more_than_recorded_through_duplicate_assets() {
+	use xcm::{latest::WESTEND_GENESIS_HASH, v4};
+	let balances = vec![(ALICE, INITIAL_BALANCE), (BOB, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let id = Location::new(2, [GlobalConsensus(ByGenesis(WESTEND_GENESIS_HASH))]);
+		assert_ok!(AssetsPallet::force_create(RuntimeOrigin::root(), id.clone(), BOB, true, 1));
+		let alice: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let bob: Location = AccountId32 { network: None, id: BOB.into() }.into();
+		// Alice and Bob each trap 10 of the asset.
+		for who in [ALICE, BOB] {
+			assert_ok!(AssetsPallet::mint(RuntimeOrigin::signed(BOB), id.clone(), who.clone(), 10));
+			assert_ok!(XcmPallet::execute(
+				RuntimeOrigin::signed(who),
+				Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset((id.clone(), 10u128).into())]))),
+				BaseXcmWeight::get() * 2,
+			));
+		}
+		let recorded =
+			vec![(alice.clone(), AssetId(id.clone()), 10), (bob.clone(), AssetId(id.clone()), 10)];
+		assert_eq!(held_traps(), recorded);
+		assert_eq!(AssetsPallet::balance(id.clone(), &trap_account()), 20);
+
+		// In XCM v4 these are two different assets, each of at most the 10 Alice trapped...
+		let westend = v4::Location::new(2, [v4::Junction::GlobalConsensus(v4::NetworkId::Westend)]);
+		let by_genesis = v4::Location::new(
+			2,
+			[v4::Junction::GlobalConsensus(v4::NetworkId::ByGenesis(WESTEND_GENESIS_HASH))],
+		);
+		let claim: v4::Assets = vec![(westend, 10u128).into(), (by_genesis, 9u128).into()].into();
+		assert_eq!(claim.len(), 2);
+		// ...which are the same asset in the current version, so they don't convert to it.
+		assert!(Assets::try_from(claim.clone()).is_err());
+
+		// Claiming both through a v4 message would take 19 of the 10 recorded for Alice. The
+		// message doesn't convert to the current version: it gets nothing, and nothing changes.
+		let alice_v4: v4::Location = alice.clone().try_into().expect("converts to v4");
+		let message = v4::Xcm::<RuntimeCall>(vec![
+			v4::Instruction::ClaimAsset { assets: claim, ticket: v4::Location::here() },
+			v4::Instruction::DepositAsset {
+				assets: v4::AssetFilter::Wild(v4::WildAsset::AllCounted(1)),
+				beneficiary: alice_v4,
+			},
+		]);
+		assert_err_ignore_postinfo!(
+			XcmPallet::execute(
+				RuntimeOrigin::signed(ALICE),
+				Box::new(VersionedXcm::V4(message)),
+				BaseXcmWeight::get() * 3,
+			),
+			Error::<Test>::BadVersion
+		);
+		assert_eq!(held_traps(), recorded);
+		assert_eq!(AssetsPallet::balance(id.clone(), &trap_account()), 20);
+		assert_eq!(AssetsPallet::balance(id.clone(), &ALICE), 0);
+
+		// Alice can still claim what is recorded for her, and only that.
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(Assets::from((id.clone(), 10u128)))),
+			Box::new(VersionedLocation::from(alice)),
+		));
+		assert_eq!(AssetsPallet::balance(id.clone(), &ALICE), 10);
+		assert_eq!(held_traps(), vec![(bob, AssetId(id.clone()), 10)]);
+		assert_eq!(AssetsPallet::balance(id, &trap_account()), 10);
+	});
+}
+
+/// Assets are recorded for the claimer the executor reports, which an XCM can set to any
+/// location with `SetHints`. Only that claimer can claim them, and recording assets for a
+/// claimer doesn't affect what is already recorded for it.
+#[test]
+fn trapped_assets_are_only_claimable_by_their_claimer() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let alice: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let bob: Location = AccountId32 { network: None, id: BOB.into() }.into();
+		let here = AssetId(Here.into());
+
+		// Alice traps some of her assets for herself, then some for Bob.
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset((Here, SEND_AMOUNT).into())]))),
+			BaseXcmWeight::get() * 2,
+		));
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![
+				SetHints {
+					hints: BoundedVec::truncate_from(vec![AssetClaimer { location: bob.clone() }]),
+				},
+				WithdrawAsset((Here, 3u128).into()),
+			]))),
+			BaseXcmWeight::get() * 3,
+		));
+		assert_eq!(
+			held_traps(),
+			vec![(alice.clone(), here.clone(), SEND_AMOUNT), (bob.clone(), here.clone(), 3)]
+		);
+
+		// Neither can claim what is recorded for the other.
+		let context = XcmContext { origin: None, message_id: [0; 32], topic: None };
+		let claim = |claimer: &Location, amount: u128| {
+			<XcmPallet as ClaimAssets>::claim_assets(
+				claimer,
+				&Here.into(),
+				&(Here, amount).into(),
+				&context,
+			)
+		};
+		assert!(claim(&bob, SEND_AMOUNT).is_none());
+		assert!(claim(&alice, SEND_AMOUNT + 3).is_none());
+
+		// Each claims their own.
+		assert!(claim(&bob, 3).is_some());
+		assert!(claim(&alice, SEND_AMOUNT).is_some());
+		assert!(held_traps().is_empty());
+	});
+}
+
+/// Claiming no assets fails, even for a claimer with trapped assets, and leaves its traps alone.
+#[test]
+fn claiming_no_assets_fails() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let alice: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset((Here, SEND_AMOUNT).into())]))),
+			BaseXcmWeight::get() * 2,
+		));
+		let traps = held_traps();
+		assert_eq!(traps, vec![(alice.clone(), AssetId(Here.into()), SEND_AMOUNT)]);
+
+		let context = XcmContext { origin: None, message_id: [0; 32], topic: None };
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(
+			&alice,
+			&Here.into(),
+			&Assets::new(),
+			&context,
+		)
+		.is_none());
+		assert!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(Assets::new())),
+			Box::new(VersionedLocation::from(Location::from(alice))),
+		)
+		.is_err());
+		assert_eq!(held_traps(), traps);
+	});
+}
+
+/// Trapped assets are recorded under keys encoded in the current XCM version, and a claim looks
+/// them up in the version its ticket names, the current one by default.
+#[test]
+fn claims_look_traps_up_in_the_version_of_their_ticket() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let assets: Assets = (Here, SEND_AMOUNT).into();
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets.clone())]))),
+			BaseXcmWeight::get() * 2,
+		));
+		let (claimer, id, amount) =
+			HeldAssetTraps::<Test>::iter().next().expect("the trap is recorded");
+		assert_eq!(claimer.identify_version(), XCM_VERSION);
+		assert_eq!(id.identify_version(), XCM_VERSION);
+		assert_eq!(amount, SEND_AMOUNT);
+
+		let context = XcmContext { origin: None, message_id: [0; 32], topic: None };
+		let claim = |ticket: Location| {
+			<XcmPallet as ClaimAssets>::claim_assets(&origin, &ticket, &assets, &context)
+		};
+		// An older version's ticket doesn't find them, nor does a ticket that isn't a version.
+		assert!(claim(GeneralIndex((XCM_VERSION - 1).into()).into()).is_none());
+		assert!(claim(GeneralIndex(u128::MAX).into()).is_none());
+		assert!(claim(Parachain(1).into()).is_none());
+		assert_eq!(XcmPallet::held_asset_trap(&origin, &AssetId(Here.into())), SEND_AMOUNT);
+		// The current version's ticket does.
+		assert!(claim(GeneralIndex(XCM_VERSION.into()).into()).is_some());
+		assert!(held_traps().is_empty());
+	});
+}
+
+/// Trapping reports the weight it used: depositing each asset into the trap account, as the
+/// runtime's XCM weigher charges for a `DepositAsset` of it, whether the deposit succeeds or the
+/// asset is burned, plus recording the assets and their events. Trapping nothing costs nothing.
+#[test]
+fn drop_assets_reports_the_weight_of_trapping() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		use crate::tests::assets_transfer::set_up_foreign_asset;
+		use frame_support::traits::{
+			fungible::Balanced,
+			tokens::{Fortitude, Precision, Preservation},
+		};
+		use xcm_executor::traits::{TransactAsset, WeightBounds, XcmAssetTransfers};
+		let (_, _, foreign_id) = set_up_foreign_asset(
+			FOREIGN_ASSET_RESERVE_PARA_ID,
+			Some(FOREIGN_ASSET_INNER_JUNCTION),
+			ALICE,
+			100,
+			true,
+		);
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let context = XcmContext { origin: Some(origin.clone()), message_id: [0; 32], topic: None };
+		let deposit_weight =
+			<<Test as Config>::Weigher as WeightBounds<RuntimeCall>>::instr_weight(
+				&mut DepositAsset { assets: All.into(), beneficiary: origin.clone() },
+			)
+			.expect("`DepositAsset` can be weighed");
+		assert_eq!(trap_weight(1), deposit_weight);
+
+		assert_eq!(
+			<XcmPallet as DropAssets>::drop_assets(&origin, AssetsInHolding::new(), &context),
+			Weight::zero()
+		);
+
+		// The native asset and the foreign asset are held, the NFT is burned: all three are
+		// deposited, or attempted to be, and recorded.
+		let native = <Balances as Balanced<AccountId>>::withdraw(
+			&ALICE,
+			SEND_AMOUNT,
+			Precision::Exact,
+			Preservation::Expendable,
+			Fortitude::Polite,
+		)
+		.expect("Alice has enough");
+		let mut holding = AssetsInHolding::new_from_fungible_credit(Here.into(), Box::new(native));
+		let foreign: Asset = (foreign_id.clone(), 100u128).into();
+		holding.subsume_assets(
+			<<Test as Config>::XcmExecutor as XcmAssetTransfers>::AssetTransactor::withdraw_asset(
+				&foreign,
+				&origin,
+				Some(&context),
+			)
+			.expect("Alice holds the foreign asset"),
+		);
+		let nft: Asset = (Location::new(1, [Parachain(9999)]), AssetInstance::Index(7)).into();
+		holding.subsume_assets(AssetsInHolding::new_from_non_fungible(
+			nft.id.clone(),
+			AssetInstance::Index(7),
+		));
+		assert_eq!(
+			<XcmPallet as DropAssets>::drop_assets(&origin, holding, &context),
+			trap_weight(3)
+		);
+		assert_eq!(held_traps().len(), 2);
+		assert_eq!(held_non_fungible_traps().len(), 1);
+	});
+}
+
+/// The trap account try-state check catches a balance below the existential deposit.
+#[test]
+fn try_state_trap_account_checks_existential_deposit() {
+	new_test_ext_with_balances(vec![(ALICE, INITIAL_BALANCE)]).execute_with(|| {
+		let trap_account = trap_account();
+		assert_ok!(XcmPallet::try_state_trap_account());
+
+		assert_ok!(<Balances as Currency<_>>::transfer(
+			&trap_account,
+			&ALICE,
+			ExistentialDeposit::get(),
+			frame_support::traits::ExistenceRequirement::AllowDeath,
+		));
+		assert_noop!(
+			XcmPallet::try_state_trap_account(),
+			sp_runtime::DispatchError::Other(
+				"trap account holds less than the existential deposit"
+			)
+		);
+	});
+}
+
+/// Simulates a trap made before trapped assets were held by the trap account: the hash of
+/// `(origin, assets)` as encoded at the given XCM `version` is recorded in `map`, and the native
+/// amount is issued without a holder.
+fn legacy_trap<Map: frame_support::StorageMap<H256, u32, Query = u32>>(
+	origin: &Location,
+	assets: &Assets,
+	version: XcmVersion,
+	count: u32,
+) -> H256 {
+	use frame_support::traits::fungible::Balanced;
+	let versioned_assets = VersionedAssets::from(assets.clone()).into_version(version).unwrap();
+	let hash = match VersionedLocation::from(origin.clone()).into_version(version).unwrap() {
+		VersionedLocation::V3(origin) => BlakeTwo256::hash_of(&(origin, versioned_assets)),
+		VersionedLocation::V4(origin) => BlakeTwo256::hash_of(&(origin, versioned_assets)),
+		VersionedLocation::V5(origin) => BlakeTwo256::hash_of(&(origin, versioned_assets)),
+	};
+	Map::mutate(hash, |n| *n += count);
+	for asset in assets.inner() {
+		if let (AssetId(location), Fungible(amount)) = (&asset.id, &asset.fun) {
+			if location == &Location::here() {
+				for _ in 0..count {
+					core::mem::forget(<Balances as Balanced<AccountId>>::issue(*amount));
+				}
+			}
+		}
+	}
+	hash
+}
+
+/// The v2 migration leaves the existing traps in `LegacyAssetTraps` (the storage prefix they were
+/// recorded under), where they stay claimable through the mint path, and funds the trap account
+/// with the existential deposit, the only change it makes to total issuance.
+#[test]
+#[allow(deprecated)]
+fn migration_to_v2_keeps_existing_traps_as_legacy_and_funds_the_trap_account() {
+	use crate::migration::v2::MigrateToV2;
+	use frame_support::traits::fungibles::Inspect;
+	use xcm_executor::traits::TransactAsset;
+	new_test_ext_with_balances(vec![(ALICE, INITIAL_BALANCE)]).execute_with(|| {
+		use crate::tests::assets_transfer::set_up_foreign_asset;
+		let ed = ExistentialDeposit::get();
+		let trap_account = trap_account();
+		// Pre-migration chain: no trap account, storage version 1.
+		assert_ok!(<Balances as Currency<_>>::transfer(
+			&trap_account,
+			&ALICE,
+			ed,
+			frame_support::traits::ExistenceRequirement::AllowDeath,
+		));
+		assert_eq!(System::providers(&trap_account), 0);
+		StorageVersion::new(1).put::<XcmPallet>();
+		let foreign_amount = 100u128;
+		let (_, _, foreign_id) = set_up_foreign_asset(
+			FOREIGN_ASSET_RESERVE_PARA_ID,
+			Some(FOREIGN_ASSET_INNER_JUNCTION),
+			ALICE,
+			foreign_amount,
+			true,
+		);
+		let foreign_issuance = AssetsPallet::total_issuance(foreign_id.clone());
+
+		// Three traps: one trapped twice under XCM v3, one native-and-foreign trap under v4 and
+		// one under v5.
+		let origin_a: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let origin_b = Location::new(1, [Parachain(2000)]);
+		let assets_a: Assets = (Here, SEND_AMOUNT).into();
+		let assets_b: Assets =
+			vec![(Here, 3 * SEND_AMOUNT).into(), (foreign_id.clone(), foreign_amount).into()]
+				.into();
+		let assets_c: Assets = (Here, 7u128).into();
+		// Before the upgrade, these were recorded under the `AssetTraps` prefix, which
+		// `LegacyAssetTraps` uses now.
+		let hash_a = legacy_trap::<LegacyAssetTraps<Test>>(&origin_a, &assets_a, 3, 2);
+		let hash_b = legacy_trap::<LegacyAssetTraps<Test>>(&origin_b, &assets_b, 4, 1);
+		let hash_c = legacy_trap::<LegacyAssetTraps<Test>>(&origin_b, &assets_c, 5, 1);
+		// The foreign amount is counted in its issuance without a holder, like the native one.
+		<AssetsPallet as frame_support::traits::fungibles::Unbalanced<AccountId>>::set_total_issuance(
+			foreign_id.clone(),
+			foreign_issuance + foreign_amount,
+		);
+		let native_issuance = Balances::total_issuance();
+		let trapped_native = 2 * SEND_AMOUNT + 3 * SEND_AMOUNT + 7;
+		assert_eq!(sum_of_native_balances(), native_issuance - trapped_native);
+
+		MigrateToV2::<Test>::on_runtime_upgrade();
+
+		assert_eq!(StorageVersion::get::<XcmPallet>(), 2);
+		assert!(HeldAssetTraps::<Test>::iter().next().is_none());
+		let mut legacy = LegacyAssetTraps::<Test>::iter().collect::<Vec<_>>();
+		legacy.sort();
+		let mut expected = vec![(hash_a, 2), (hash_b, 1), (hash_c, 1)];
+		expected.sort();
+		assert_eq!(legacy, expected);
+		// Only the existential deposit was issued; the trapped amounts stay unheld until claimed.
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		assert_eq!(sum_of_native_balances(), native_issuance + ed - trapped_native);
+		assert_ok!(XcmPallet::try_state_trap_account());
+
+		// Running it again is a no-op.
+		MigrateToV2::<Test>::on_runtime_upgrade();
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		assert_eq!(LegacyAssetTraps::<Test>::iter().count(), 3);
+
+		// Every legacy trap is claimable through its original version ticket, by minting.
+		let beneficiary = Box::new(VersionedLocation::from(origin_a.clone()));
+		for remaining in [1, 0] {
+			assert_ok!(XcmPallet::claim_assets(
+				RuntimeOrigin::signed(ALICE),
+				Box::new(VersionedAssets::from(assets_a.clone()).into_version(3).unwrap()),
+				beneficiary.clone(),
+			));
+			assert_eq!(LegacyAssetTraps::<Test>::get(hash_a), remaining);
+		}
+		// Alice also received the deposit moved out of the trap account above.
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE + ed + 2 * SEND_AMOUNT);
+		// Claiming mints back the amounts the traps kept counted in total issuance, so total
+		// issuance doesn't change.
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+
+		// The other two traps are claimed directly and the claimed assets deposited to Alice, as
+		// a `DepositAsset` following the `ClaimAsset` instruction would.
+		let context =
+			XcmContext { origin: Some(origin_b.clone()), message_id: [0; 32], topic: None };
+		let deposit_to_alice = |claimed: AssetsInHolding| {
+			for single in claimed.into_per_asset_holdings() {
+				<AssetTransactors as TransactAsset>::deposit_asset(
+					single,
+					&origin_a,
+					Some(&context),
+				)
+				.map_err(|(_, error)| error)
+				.expect("claimed assets can be deposited to Alice");
+			}
+		};
+		let alice_foreign = AssetsPallet::balance(foreign_id.clone(), &ALICE);
+		let ticket_v4: Location = GeneralIndex(4).into();
+		let claimed =
+			<XcmPallet as ClaimAssets>::claim_assets(&origin_b, &ticket_v4, &assets_b, &context)
+				.expect("the v4 legacy trap is claimable");
+		assert!(claimed.ensure_contains(&assets_b).is_ok());
+		assert_eq!(LegacyAssetTraps::<Test>::get(hash_b), 0);
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		assert_eq!(
+			AssetsPallet::total_issuance(foreign_id.clone()),
+			foreign_issuance + foreign_amount
+		);
+		deposit_to_alice(claimed);
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		assert_eq!(
+			AssetsPallet::total_issuance(foreign_id.clone()),
+			foreign_issuance + foreign_amount
+		);
+		assert_eq!(
+			AssetsPallet::balance(foreign_id.clone(), &ALICE),
+			alice_foreign + foreign_amount
+		);
+		let ticket_v5: Location = GeneralIndex(5).into();
+		let claimed =
+			<XcmPallet as ClaimAssets>::claim_assets(&origin_b, &ticket_v5, &assets_c, &context)
+				.expect("the v5 legacy trap is claimable");
+		assert!(claimed.ensure_contains(&assets_c).is_ok());
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		deposit_to_alice(claimed);
+		assert!(LegacyAssetTraps::<Test>::iter().next().is_none());
+		// Every claimed legacy amount was deposited, so total issuance never changed and the
+		// sum of balances matches it again.
+		assert_eq!(
+			Balances::total_balance(&ALICE),
+			INITIAL_BALANCE + ed + 2 * SEND_AMOUNT + 3 * SEND_AMOUNT + 7
+		);
+		assert_eq!(Balances::total_issuance(), native_issuance + ed);
+		assert_eq!(sum_of_native_balances(), Balances::total_issuance());
+		assert_eq!(
+			AssetsPallet::total_issuance(foreign_id.clone()),
+			foreign_issuance + foreign_amount
+		);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_ok!(XcmPallet::try_state_trap_account());
+
+		// Nothing is claimable twice.
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(
+			&origin_b, &ticket_v5, &assets_c, &context
+		)
+		.is_none());
+	});
+}
+
+/// A legacy trap and a new, held trap of the same origin and assets are both claimable, each
+/// through its own path: the held one first, by withdrawing from the trap account, then the
+/// legacy one, by minting back the forgotten amount. Nothing is ever added to `LegacyAssetTraps`.
+#[test]
+#[allow(deprecated)]
+fn legacy_and_held_traps_of_the_same_assets_are_both_claimable() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let ed = ExistentialDeposit::get();
+		let trap_account = trap_account();
+		let native_issuance = Balances::total_issuance();
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let assets: Assets = (Here, SEND_AMOUNT).into();
+		let beneficiary = Box::new(VersionedLocation::from(origin.clone()));
+
+		let hash = legacy_trap::<LegacyAssetTraps<Test>>(&origin, &assets, XCM_VERSION, 1);
+		assert_eq!(Balances::total_issuance(), native_issuance + SEND_AMOUNT);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		// The same origin traps the same assets again, now held by the trap account.
+		assert_ok!(XcmPallet::execute(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedXcm::from(Xcm(vec![WithdrawAsset(assets.clone())]))),
+			BaseXcmWeight::get() * 2,
+		));
+		let here = AssetId(Here.into());
+		assert_eq!(XcmPallet::held_asset_trap(&origin, &here), SEND_AMOUNT);
+		assert_eq!(LegacyAssetTraps::<Test>::get(hash), 1);
+		assert_eq!(Balances::total_balance(&trap_account), ed + SEND_AMOUNT);
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE - SEND_AMOUNT);
+
+		// The first claim is served from the trap account.
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(assets.clone())),
+			beneficiary.clone(),
+		));
+		assert_eq!(XcmPallet::held_asset_trap(&origin, &here), 0);
+		assert_eq!(LegacyAssetTraps::<Test>::get(hash), 1);
+		assert_eq!(Balances::total_balance(&trap_account), ed);
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(Balances::total_issuance(), native_issuance + SEND_AMOUNT);
+		assert_eq!(sum_of_native_balances(), native_issuance);
+
+		// The second one mints the forgotten amount back, which closes the gap.
+		assert_ok!(XcmPallet::claim_assets(
+			RuntimeOrigin::signed(ALICE),
+			Box::new(VersionedAssets::from(assets.clone())),
+			beneficiary.clone(),
+		));
+		assert_eq!(LegacyAssetTraps::<Test>::get(hash), 0);
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE + SEND_AMOUNT);
+		assert_eq!(Balances::total_issuance(), native_issuance + SEND_AMOUNT);
+		assert_eq!(sum_of_native_balances(), native_issuance + SEND_AMOUNT);
+
+		// Nothing left in either map.
+		let context = XcmContext { origin: Some(origin.clone()), message_id: [0; 32], topic: None };
+		assert!(<XcmPallet as ClaimAssets>::claim_assets(&origin, &Here.into(), &assets, &context)
+			.is_none());
+	});
+}
+
+/// `LegacyAssetTraps` reads the traps recorded under the `AssetTraps` storage prefix before the
+/// trap account existed, so they become legacy traps without being moved. New traps are recorded
+/// in `HeldAssetTraps` and `HeldNonFungibleAssetTraps`.
+#[test]
+#[allow(deprecated)]
+fn legacy_asset_traps_use_the_previous_asset_traps_prefix() {
+	use frame_support::{
+		storage::{storage_prefix, unhashed},
+		traits::PalletInfoAccess,
+	};
+	new_test_ext_with_balances(vec![]).execute_with(|| {
+		let pallet = <XcmPallet as PalletInfoAccess>::name().as_bytes();
+		let hash = H256::repeat_byte(7);
+		// The key of a trap recorded before the upgrade: the `AssetTraps` prefix followed by the
+		// identity-hashed trap hash.
+		let mut key = storage_prefix(pallet, b"AssetTraps").to_vec();
+		key.extend_from_slice(hash.as_bytes());
+		unhashed::put(&key, &3u32);
+
+		assert_eq!(LegacyAssetTraps::<Test>::hashed_key_for(hash), key);
+		assert_eq!(LegacyAssetTraps::<Test>::get(hash), 3);
+		assert!(held_traps().is_empty());
 	});
 }
 
@@ -894,6 +2063,60 @@ fn incomplete_execute_reverts_side_effects() {
 					}
 				)
 			})
+		);
+	});
+}
+
+/// A failed delivery rolls back the failing instruction, but its `SendFailed` event must survive
+/// the rollback and be emitted right before `ProcessXcmError`.
+#[test]
+fn send_failure_event_survives_instruction_rollback() {
+	let balances = vec![(ALICE, INITIAL_BALANCE)];
+	new_test_ext_with_balances(balances).execute_with(|| {
+		let origin: Location = AccountId32 { network: None, id: ALICE.into() }.into();
+		let dest: Location = Parachain(OTHER_PARA_ID).into();
+		let dest_sovereign: AccountId = ParaId::from(OTHER_PARA_ID).into_account_truncating();
+		// `TestSendXcm` fails to deliver any message carrying this instruction.
+		let undeliverable = Xcm(vec![ExpectError(Some((1, XcmError::Unimplemented)))]);
+		let message = Xcm(vec![TransferReserveAsset {
+			assets: (Here, SEND_AMOUNT).into(),
+			dest: dest.clone(),
+			xcm: undeliverable,
+		}]);
+		let mut hash = fake_message_hash(&message);
+		let weight = Weight::from_parts(1_000_000_000, 1_000_000_000);
+
+		let outcome = XcmExecutor::<XcmConfig>::prepare_and_execute(
+			origin.clone(),
+			message,
+			&mut hash,
+			weight,
+			weight,
+		);
+
+		let error = XcmError::Transport("Intentional deliver failure used in tests");
+		assert_eq!(outcome.ensure_complete(), Err(InstructionError { index: 0, error }));
+		// The transfer to the reserve was rolled back...
+		assert_eq!(Balances::total_balance(&ALICE), INITIAL_BALANCE);
+		assert_eq!(Balances::total_balance(&dest_sovereign), 0);
+		assert!(sent_xcm().is_empty());
+		// ...but both failure events were emitted. The `Transport` message is not encoded, so it
+		// is lost once the event is stored.
+		assert_eq!(
+			last_events(2),
+			vec![
+				RuntimeEvent::XcmPallet(crate::Event::SendFailed {
+					origin: origin.clone(),
+					destination: dest,
+					error: SendError::Transport(""),
+					message_id: hash,
+				}),
+				RuntimeEvent::XcmPallet(crate::Event::ProcessXcmError {
+					origin,
+					error: XcmError::Transport(""),
+					message_id: hash,
+				}),
+			]
 		);
 	});
 }

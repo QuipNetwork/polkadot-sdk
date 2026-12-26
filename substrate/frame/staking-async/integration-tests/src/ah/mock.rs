@@ -32,7 +32,7 @@ use pallet_staking_async::{ActiveEra, CurrentEra, Forcing, PotAccountProvider};
 use pallet_staking_async_rc_client::{
 	OutgoingValidatorSet, SendKeysError, SendOperationError, SessionReport, ValidatorSetReport,
 };
-use sp_staking::{budget::BudgetRecipient, SessionIndex};
+use sp_staking::{budget::BudgetRecipient, EraIndex, SessionIndex};
 use xcm::latest::{prelude::*, Asset, AssetId, Assets, Fungibility, Junction, Location};
 use xcm_builder::{FungibleAdapter, IsConcrete};
 use xcm_executor::{
@@ -308,7 +308,8 @@ frame_election_provider_support::generate_solution_type!(
 	>(16)
 );
 
-type Extrinsic = TestXt<RuntimeCall, ()>;
+type TxExtension = frame_system::AuthorizeCall<Runtime>;
+type Extrinsic = TestXt<RuntimeCall, TxExtension>;
 impl<LocalCall> frame_system::offchain::CreateTransactionBase<LocalCall> for Runtime
 where
 	RuntimeCall: From<LocalCall>,
@@ -317,12 +318,23 @@ where
 	type Extrinsic = Extrinsic;
 }
 
-impl<LocalCall> frame_system::offchain::CreateBare<LocalCall> for Runtime
+impl<LocalCall> frame_system::offchain::CreateTransaction<LocalCall> for Runtime
 where
 	RuntimeCall: From<LocalCall>,
 {
-	fn create_bare(call: Self::RuntimeCall) -> Self::Extrinsic {
-		Extrinsic::new_bare(call)
+	type Extension = TxExtension;
+
+	fn create_transaction(call: RuntimeCall, extension: Self::Extension) -> Self::Extrinsic {
+		Extrinsic::new_transaction(call, extension)
+	}
+}
+
+impl<LocalCall> frame_system::offchain::CreateAuthorizedTransaction<LocalCall> for Runtime
+where
+	RuntimeCall: From<LocalCall>,
+{
+	fn create_extension() -> Self::Extension {
+		TxExtension::new()
 	}
 }
 
@@ -480,6 +492,7 @@ impl pallet_staking_async::Config for Runtime {
 	type Reward = ();
 	type Slash = Dap;
 	type SlashDeferDuration = SlashDeferredDuration;
+	type SlashRewardDecay = ();
 	type MaxPruningItems = MaxPruningItems;
 
 	type HistoryDepth = ConstU32<7>;
@@ -498,6 +511,32 @@ impl pallet_staking_async::Config for Runtime {
 	type WeightInfo = super::weights::StakingAsyncWeightInfo;
 
 	type IsValidatorInactive = ();
+	type OnEraStart = EraStartRecorder;
+}
+
+parameter_types! {
+	/// Whether [`EraStartRecorder`] is in use. Off by default, which makes it behave as `()`.
+	pub static EraStartHookEnabled: bool = false;
+	/// The eras and validators [`EraStartRecorder`] was called with.
+	pub static StartedEras: Vec<(EraIndex, Vec<AccountId>)> = Vec::new();
+	/// The weight [`EraStartRecorder`] reports for any set.
+	pub const EraStartHookWeight: Weight = Weight::from_parts(1_000_000, 1_000);
+}
+
+/// An `OnEraStart` hook that records its calls while [`EraStartHookEnabled`] is set.
+pub struct EraStartRecorder;
+impl pallet_staking_async::OnEraStart<AccountId> for EraStartRecorder {
+	fn enabled() -> bool {
+		EraStartHookEnabled::get()
+	}
+
+	fn on_era_start(era: EraIndex, validators: &[AccountId]) {
+		StartedEras::mutate(|started| started.push((era, validators.to_vec())));
+	}
+
+	fn weight(_validators: u32) -> Weight {
+		EraStartHookWeight::get()
+	}
 }
 
 // Session keys type that must match RC's SessionKeys.

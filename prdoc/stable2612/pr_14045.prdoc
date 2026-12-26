@@ -1,0 +1,10 @@
+title: 'grandpa: stop persisting concluded rounds'
+doc:
+- audience: Node Operator
+  description: |-
+    The node no longer writes a `grandpa_concluded_rounds` aux record for every concluded GRANDPA
+    round. The records were never pruned nor read, and grew without bound on chains whose authority
+    set does not change. Records which are already stored are not removed.
+crates:
+- name: sc-consensus-grandpa
+  bump: patch

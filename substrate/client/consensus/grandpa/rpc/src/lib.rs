@@ -279,7 +279,7 @@ mod tests {
 		let request = r#"{"jsonrpc":"2.0","method":"grandpa_roundState","params":[],"id":0}"#;
 		let (response, _) = rpc.raw_json_request(&request, 1).await.unwrap();
 
-		assert_eq!(expected_response, response);
+		assert_eq!(expected_response, response.get());
 	}
 
 	#[tokio::test]
@@ -301,7 +301,7 @@ mod tests {
 
 		let request = r#"{"jsonrpc":"2.0","method":"grandpa_roundState","params":[],"id":0}"#;
 		let (response, _) = rpc.raw_json_request(&request, 1).await.unwrap();
-		assert_eq!(expected_response, response);
+		assert_eq!(expected_response, response.get());
 	}
 
 	#[tokio::test]
@@ -323,7 +323,7 @@ mod tests {
 			.unwrap();
 		let expected = r#"{"jsonrpc":"2.0","id":1,"result":false}"#;
 
-		assert_eq!(response, expected);
+		assert_eq!(response.get(), expected);
 	}
 
 	fn create_justification() -> GrandpaJustification<Block> {

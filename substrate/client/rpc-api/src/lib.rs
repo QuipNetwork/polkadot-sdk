@@ -25,7 +25,7 @@
 mod error;
 mod policy;
 
-pub use policy::{check_if_safe, DenyUnsafe, UnsafeRpcError};
+pub use policy::{check_if_safe, DenyUnsafe, MaxResponseSize, UnsafeRpcError};
 
 pub mod author;
 pub mod chain;

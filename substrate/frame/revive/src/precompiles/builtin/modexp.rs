@@ -21,16 +21,14 @@ use crate::{
 	vm::RuntimeCosts,
 };
 use alloc::{vec, vec::Vec};
-use core::{cmp::max, marker::PhantomData, num::NonZero};
+use core::{marker::PhantomData, num::NonZero};
 use num_bigint::BigUint;
 use num_integer::Integer;
 use num_traits::{One, ToPrimitive, Zero};
-use sp_runtime::DispatchError;
-
-/// See EIP-2565
-const MIN_GAS_COST: u64 = 200;
+use sp_runtime::{DispatchError, SaturatedConversion};
 
 /// The Modexp precompile.
+///
 /// ModExp expects the following as inputs:
 /// 1) 32 bytes expressing the length of base
 /// 2) 32 bytes expressing the length of exponent
@@ -39,12 +37,16 @@ const MIN_GAS_COST: u64 = 200;
 /// 5) exponent, size as described above
 /// 6) modulus, size as described above
 ///
-/// # Note
+/// See <https://eips.ethereum.org/EIPS/eip-198>.
 ///
-/// input sizes are bound to 1024 bytes, with the expectation
-/// that gas limits would be applied before actual computation.
-/// maximum stack size will also prevent abuse.
-/// see <https://eips.ethereum.org/EIPS/eip-198>
+/// # Weight
+///
+/// Each length is bound to 1024 bytes; a longer one is rejected before anything is charged. The
+/// call is then charged [`RuntimeCosts::Modexp`] before any arithmetic runs. Its inputs are the
+/// bit length of the exponent value, the declared modulus length and the parity of the modulus,
+/// all derived from the input bytes. The charge counts the odd-modulus exponent and the modulus
+/// length in `num_bigint` digits of the build target, each `NUM_BIGINT_DIGIT_BITS` bits wide,
+/// because the arithmetic works on whole digits. The weight covers every base length.
 pub struct Modexp<T>(PhantomData<T>);
 
 impl<T: Config> PrimitivePrecompile for Modexp<T> {
@@ -91,54 +93,41 @@ impl<T: Config> PrimitivePrecompile for Modexp<T> {
 		let exp_len = exp_len_big.to_usize().expect("exp_len out of bounds");
 		let mod_len = mod_len_big.to_usize().expect("mod_len out of bounds");
 
+		// read the numbers themselves.
+		let mut base_buf = vec![0u8; base_len];
+		read_input(&input, &mut base_buf, &mut input_offset);
+		let base = BigUint::from_bytes_be(&base_buf);
+
+		let mut exp_buf = vec![0u8; exp_len];
+		read_input(&input, &mut exp_buf, &mut input_offset);
+		let exponent = BigUint::from_bytes_be(&exp_buf);
+
+		let mut mod_buf = vec![0u8; mod_len];
+		read_input(&input, &mut mod_buf, &mut input_offset);
+		let modulus = BigUint::from_bytes_be(&mod_buf);
+
+		// `BigUint::is_even` is true for zero, but an empty modulus never reaches `modpow`.
+		env.frame_meter_mut().charge_weight_token(RuntimeCosts::Modexp {
+			exp_bits: exponent.bits().saturated_into(),
+			mod_len: mod_len.saturated_into(),
+			mod_is_even: mod_len != 0 && modulus.is_even(),
+		})?;
+
 		// if mod_len is 0 output must be empty
 		if mod_len == 0 {
 			return Ok(Vec::new());
 		}
 
-		// Gas formula allows arbitrary large exp_len when base and modulus are empty, so we need to
-		// handle empty base first.
-		let r = if base_len == 0 && mod_len == 0 {
-			env.frame_meter_mut().charge_weight_token(RuntimeCosts::Modexp(MIN_GAS_COST))?;
-
+		let r = if modulus.is_zero() || modulus.is_one() {
 			BigUint::zero()
 		} else {
-			// read the numbers themselves.
-			let mut base_buf = vec![0u8; base_len];
-			read_input(&input, &mut base_buf, &mut input_offset);
-			let base = BigUint::from_bytes_be(&base_buf);
-
-			let mut exp_buf = vec![0u8; exp_len];
-			read_input(&input, &mut exp_buf, &mut input_offset);
-			let exponent = BigUint::from_bytes_be(&exp_buf);
-
-			let mut mod_buf = vec![0u8; mod_len];
-			read_input(&input, &mut mod_buf, &mut input_offset);
-			let modulus = BigUint::from_bytes_be(&mod_buf);
-
-			// do our gas accounting
-			let gas_cost = calculate_gas_cost(
-				base_len as u64,
-				mod_len as u64,
-				&exponent,
-				&exp_buf,
-				modulus.is_even(),
-			);
-
-			env.frame_meter_mut().charge_weight_token(RuntimeCosts::Modexp(gas_cost))?;
-
-			if modulus.is_zero() || modulus.is_one() {
-				BigUint::zero()
-			} else {
-				base.modpow(&exponent, &modulus)
-			}
+			base.modpow(&exponent, &modulus)
 		};
 
 		// write output to given memory, left padded and same length as the modulus.
 		let bytes = r.to_bytes_be();
 
-		// always true except in the case of zero-length modulus, which leads to
-		// output of length and value 1.
+		// `r < modulus`, so it always fits in `mod_len` bytes.
 		if bytes.len() == mod_len {
 			Ok(bytes.to_vec())
 		} else if bytes.len() < mod_len {
@@ -150,64 +139,6 @@ impl<T: Config> PrimitivePrecompile for Modexp<T> {
 			return Err(DispatchError::from("failed").into());
 		}
 	}
-}
-
-// Calculate gas cost according to EIP 2565:
-// https://eips.ethereum.org/EIPS/eip-2565
-fn calculate_gas_cost(
-	base_length: u64,
-	mod_length: u64,
-	exponent: &BigUint,
-	exponent_bytes: &[u8],
-	mod_is_even: bool,
-) -> u64 {
-	fn calculate_multiplication_complexity(base_length: u64, mod_length: u64) -> u64 {
-		let max_length = max(base_length, mod_length);
-		let mut words = max_length / 8;
-		if !max_length.is_multiple_of(8) {
-			words += 1;
-		}
-
-		// Note: can't overflow because we take words to be some u64 value / 8, which is
-		// necessarily less than sqrt(u64::MAX).
-		// Additionally, both base_length and mod_length are bounded to 1024, so this has
-		// an upper bound of roughly (1024 / 8) squared
-		words * words
-	}
-
-	fn calculate_iteration_count(exponent: &BigUint, exponent_bytes: &[u8]) -> u64 {
-		let mut iteration_count: u64 = 0;
-		let exp_length = exponent_bytes.len() as u64;
-
-		if exp_length <= 32 && exponent.is_zero() {
-			iteration_count = 0;
-		} else if exp_length <= 32 {
-			iteration_count = exponent.bits() - 1;
-		} else if exp_length > 32 {
-			// from the EIP spec:
-			// (8 * (exp_length - 32)) + ((exponent & (2**256 - 1)).bit_length() - 1)
-			//
-			// Notes:
-			// * exp_length is bounded to 1024 and is > 32
-			// * exponent can be zero, so we subtract 1 after adding the other terms (whose sum must
-			//   be > 0)
-			// * the addition can't overflow because the terms are both capped at roughly 8 * max
-			//   size of exp_length (1024)
-			// * the EIP spec is written in python, in which (exponent & (2**256 - 1)) takes the
-			//   FIRST 32 bytes. However this `BigUint` `&` operator takes the LAST 32 bytes. We
-			//   thus instead take the bytes manually.
-			let exponent_head = BigUint::from_bytes_be(&exponent_bytes[..32]);
-
-			iteration_count = (8 * (exp_length - 32)) + exponent_head.bits() - 1;
-		}
-
-		max(iteration_count, 1)
-	}
-
-	let multiplication_complexity = calculate_multiplication_complexity(base_length, mod_length);
-	let iteration_count = calculate_iteration_count(exponent, exponent_bytes);
-	max(MIN_GAS_COST, multiplication_complexity * iteration_count / 3)
-		.saturating_mul(if mod_is_even { 20 } else { 1 })
 }
 
 /// Copy bytes from input to target.
@@ -226,6 +157,9 @@ fn read_input(source: &[u8], target: &mut [u8], source_offset: &mut usize) {
 	let len = core::cmp::min(target.len(), source.len() - offset);
 	target[..len].copy_from_slice(&source[offset..][..len]);
 }
+
+#[cfg(test)]
+mod charge_tests;
 
 #[cfg(test)]
 mod tests {
@@ -339,16 +273,12 @@ mod tests {
 		assert_eq!(result, expected);
 	}
 
+	/// Tests that a zero exponent longer than 32 bytes is evaluated.
+	///
+	/// The input has a 1-byte base, an exponent of 33 zero bytes and a 1-byte modulus. The call
+	/// must succeed and return one byte.
 	#[test]
 	fn test_zero_exp_with_33_length() {
-		// This is a regression test which ensures that the 'iteration_count' calculation
-		// in 'calculate_iteration_count' cannot underflow.
-		//
-		// In debug mode, this underflow could cause a panic. Otherwise, it causes N**0 to
-		// be calculated at more-than-normal expense.
-		//
-		// TODO: cite security advisory
-
 		let input = vec![
 			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 			0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -358,14 +288,18 @@ mod tests {
 		];
 
 		let precompile_result = run_primitive::<Modexp<Test>>(input).unwrap();
-		assert_eq!(precompile_result.len(), 1); // should be same length as mod
+		assert_eq!(precompile_result.len(), 1, "the output has the modulus length");
 		let result = BigUint::from_bytes_be(&precompile_result[..]);
 		let expected = BigUint::parse_bytes(b"0", 10).unwrap();
 		assert_eq!(result, expected);
 	}
 
+	/// Tests that a long exponent is charged by the bit length of its value.
+	///
+	/// The 38-byte exponent has 19 leading zero bytes and its first non-zero byte is `0x10`, so its
+	/// value has 149 bits. The 96-byte modulus is even.
 	#[test]
-	fn test_long_exp_gas_cost_matches_specs() {
+	fn test_long_exp_is_charged_from_exponent_bits() {
 		use crate::{call_builder::CallSetup, metering::Token, tests::ExtBuilder};
 
 		let input = vec![
@@ -393,8 +327,47 @@ mod tests {
 			<Modexp<Test>>::call(&<Modexp<Test>>::MATCHER.base_address(), input, &mut ext).unwrap();
 			let after = ext.frame_meter().weight_consumed();
 
-			// 7104 * 20 gas used when ran in geth (x20)
-			assert_eq!(after - before, Token::<Test>::weight(&RuntimeCosts::Modexp(7104 * 20)));
+			let cost = RuntimeCosts::Modexp { exp_bits: 149, mod_len: 96, mod_is_even: true };
+			assert_eq!(after - before, Token::<Test>::weight(&cost));
 		})
+	}
+
+	#[test]
+	fn test_zero_modulus_is_charged() {
+		use crate::{call_builder::CallSetup, metering::Token, tests::ExtBuilder};
+
+		for (base_len, exp_len, exp_byte, exp_bits) in [
+			(0u16, 0u16, 0xff, 0),
+			(0, 32, 0xff, 256),
+			(32, 32, 0xff, 256),
+			(1024, 1024, 0xff, 8192),
+			(1024, 33, 0x00, 0),
+		] {
+			let mut input = vec![0u8; 96];
+			input[30..32].copy_from_slice(&base_len.to_be_bytes());
+			input[62..64].copy_from_slice(&exp_len.to_be_bytes());
+			input.extend(vec![0xff; base_len as usize]);
+			input.extend(vec![exp_byte; exp_len as usize]);
+
+			ExtBuilder::default().build().execute_with(|| {
+				let mut call_setup = CallSetup::<Test>::default();
+				let (mut ext, _) = call_setup.ext();
+
+				let before = ext.frame_meter().weight_consumed();
+				let output =
+					<Modexp<Test>>::call(&<Modexp<Test>>::MATCHER.base_address(), input, &mut ext)
+						.unwrap();
+				let after = ext.frame_meter().weight_consumed();
+
+				let cost = RuntimeCosts::Modexp { exp_bits, mod_len: 0, mod_is_even: false };
+				assert!(output.is_empty());
+				assert!(!(after - before).is_zero(), "base_len={base_len} exp_len={exp_len}");
+				assert_eq!(
+					after - before,
+					Token::<Test>::weight(&cost),
+					"base_len={base_len} exp_len={exp_len}",
+				);
+			})
+		}
 	}
 }

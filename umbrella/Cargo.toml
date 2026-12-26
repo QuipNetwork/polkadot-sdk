@@ -1,13 +1,12 @@
 [package]
 name = "polkadot-sdk"
-version = "2609.2.0"
+version = "2612.0.0"
 description = "Polkadot SDK umbrella crate."
 license = "Apache-2.0"
 
 [features]
 default = ["std"]
 std = [
-	"asset-test-utils?/std",
 	"assets-common?/std",
 	"binary-merkle-tree?/std",
 	"bp-header-chain?/std",
@@ -20,8 +19,10 @@ std = [
 	"bp-xcm-bridge-hub-router?/std",
 	"bp-xcm-bridge-hub?/std",
 	"bridge-hub-common?/std",
-	"bridge-hub-test-utils?/std",
 	"bridge-runtime-common?/std",
+	"bulletin-pallets-common?/std",
+	"bulletin-transaction-storage-primitives?/std",
+	"cumulus-aura-authorizer-utils?/std",
 	"cumulus-pallet-aura-ext?/std",
 	"cumulus-pallet-parachain-system-proc-macro?/std",
 	"cumulus-pallet-parachain-system?/std",
@@ -35,11 +36,12 @@ std = [
 	"cumulus-primitives-core?/std",
 	"cumulus-primitives-parachain-inherent?/std",
 	"cumulus-primitives-proof-size-hostfunction?/std",
+	"cumulus-primitives-spec-messaging-protocol?/std",
+	"cumulus-primitives-spec-messaging?/std",
 	"cumulus-primitives-storage-weight-reclaim?/std",
 	"cumulus-primitives-timestamp?/std",
 	"cumulus-primitives-utility?/std",
 	"cumulus-test-relay-sproof-builder?/std",
-	"emulated-integration-tests-common?/std",
 	"fp-coretime?/std",
 	"frame-benchmarking-pallet-pov?/std",
 	"frame-benchmarking?/std",
@@ -80,12 +82,14 @@ std = [
 	"pallet-bridge-parachains?/std",
 	"pallet-bridge-relayers?/std",
 	"pallet-broker?/std",
+	"pallet-bulletin-data-renewal?/std",
+	"pallet-bulletin-hop-promotion?/std",
+	"pallet-bulletin-transaction-storage-runtime-api?/std",
+	"pallet-bulletin-transaction-storage?/std",
 	"pallet-child-bounties?/std",
 	"pallet-collator-selection?/std",
 	"pallet-collective-content?/std",
 	"pallet-collective?/std",
-	"pallet-contracts-mock-network?/std",
-	"pallet-contracts?/std",
 	"pallet-conviction-voting?/std",
 	"pallet-core-fellowship?/std",
 	"pallet-dap?/std",
@@ -93,7 +97,6 @@ std = [
 	"pallet-democracy?/std",
 	"pallet-derivatives?/std",
 	"pallet-dev-mode?/std",
-	"pallet-dummy-dim?/std",
 	"pallet-election-provider-multi-block?/std",
 	"pallet-election-provider-multi-phase?/std",
 	"pallet-election-provider-support-benchmarking?/std",
@@ -125,12 +128,8 @@ std = [
 	"pallet-offences-benchmarking?/std",
 	"pallet-offences?/std",
 	"pallet-on-demand-para?/std",
-	"pallet-oracle-runtime-api?/std",
-	"pallet-oracle?/std",
-	"pallet-origin-restriction?/std",
 	"pallet-paged-list?/std",
 	"pallet-parameters?/std",
-	"pallet-people?/std",
 	"pallet-pgas-allowance?/std",
 	"pallet-preimage?/std",
 	"pallet-proxy?/std",
@@ -151,6 +150,7 @@ std = [
 	"pallet-skip-feeless-payment?/std",
 	"pallet-society?/std",
 	"pallet-staking-async-ah-client?/std",
+	"pallet-staking-async-points-converter?/std",
 	"pallet-staking-async-rc-client?/std",
 	"pallet-staking-async-runtime-api?/std",
 	"pallet-staking-async?/std",
@@ -168,6 +168,8 @@ std = [
 	"pallet-tx-pause?/std",
 	"pallet-uniques?/std",
 	"pallet-utility?/std",
+	"pallet-validator-collators?/std",
+	"pallet-validator-set-announcer?/std",
 	"pallet-verify-signature?/std",
 	"pallet-vesting-precompiles?/std",
 	"pallet-vesting?/std",
@@ -179,7 +181,6 @@ std = [
 	"pallet-xcm?/std",
 	"parachains-common-types?/std",
 	"parachains-common?/std",
-	"parachains-runtimes-test-utils?/std",
 	"polkadot-core-primitives?/std",
 	"polkadot-parachain-primitives?/std",
 	"polkadot-primitives?/std",
@@ -245,17 +246,16 @@ std = [
 	"xcm-runtime-apis?/std",
 ]
 runtime-benchmarks = [
-	"asset-test-utils?/runtime-benchmarks",
 	"assets-common?/runtime-benchmarks",
 	"bridge-hub-common?/runtime-benchmarks",
 	"bridge-runtime-common?/runtime-benchmarks",
+	"bulletin-pallets-common?/runtime-benchmarks",
 	"cumulus-pallet-parachain-system?/runtime-benchmarks",
 	"cumulus-pallet-session-benchmarking?/runtime-benchmarks",
 	"cumulus-pallet-weight-reclaim?/runtime-benchmarks",
 	"cumulus-pallet-xcmp-queue?/runtime-benchmarks",
 	"cumulus-primitives-core?/runtime-benchmarks",
 	"cumulus-primitives-utility?/runtime-benchmarks",
-	"emulated-integration-tests-common?/runtime-benchmarks",
 	"frame-benchmarking-cli?/runtime-benchmarks",
 	"frame-benchmarking-pallet-pov?/runtime-benchmarks",
 	"frame-benchmarking/runtime-benchmarks",
@@ -286,19 +286,19 @@ runtime-benchmarks = [
 	"pallet-bridge-parachains?/runtime-benchmarks",
 	"pallet-bridge-relayers?/runtime-benchmarks",
 	"pallet-broker?/runtime-benchmarks",
+	"pallet-bulletin-data-renewal?/runtime-benchmarks",
+	"pallet-bulletin-hop-promotion?/runtime-benchmarks",
+	"pallet-bulletin-transaction-storage?/runtime-benchmarks",
 	"pallet-child-bounties?/runtime-benchmarks",
 	"pallet-collator-selection?/runtime-benchmarks",
 	"pallet-collective-content?/runtime-benchmarks",
 	"pallet-collective?/runtime-benchmarks",
-	"pallet-contracts-mock-network?/runtime-benchmarks",
-	"pallet-contracts?/runtime-benchmarks",
 	"pallet-conviction-voting?/runtime-benchmarks",
 	"pallet-core-fellowship?/runtime-benchmarks",
 	"pallet-dap?/runtime-benchmarks",
 	"pallet-delegated-staking?/runtime-benchmarks",
 	"pallet-democracy?/runtime-benchmarks",
 	"pallet-derivatives?/runtime-benchmarks",
-	"pallet-dummy-dim?/runtime-benchmarks",
 	"pallet-election-provider-multi-block?/runtime-benchmarks",
 	"pallet-election-provider-multi-phase?/runtime-benchmarks",
 	"pallet-election-provider-support-benchmarking?/runtime-benchmarks",
@@ -325,11 +325,8 @@ runtime-benchmarks = [
 	"pallet-offences-benchmarking?/runtime-benchmarks",
 	"pallet-offences?/runtime-benchmarks",
 	"pallet-on-demand-para?/runtime-benchmarks",
-	"pallet-oracle?/runtime-benchmarks",
-	"pallet-origin-restriction?/runtime-benchmarks",
 	"pallet-paged-list?/runtime-benchmarks",
 	"pallet-parameters?/runtime-benchmarks",
-	"pallet-people?/runtime-benchmarks",
 	"pallet-pgas-allowance?/runtime-benchmarks",
 	"pallet-preimage?/runtime-benchmarks",
 	"pallet-proxy?/runtime-benchmarks",
@@ -348,6 +345,7 @@ runtime-benchmarks = [
 	"pallet-skip-feeless-payment?/runtime-benchmarks",
 	"pallet-society?/runtime-benchmarks",
 	"pallet-staking-async-ah-client?/runtime-benchmarks",
+	"pallet-staking-async-points-converter?/runtime-benchmarks",
 	"pallet-staking-async-rc-client?/runtime-benchmarks",
 	"pallet-staking-async?/runtime-benchmarks",
 	"pallet-staking?/runtime-benchmarks",
@@ -360,6 +358,8 @@ runtime-benchmarks = [
 	"pallet-tx-pause?/runtime-benchmarks",
 	"pallet-uniques?/runtime-benchmarks",
 	"pallet-utility?/runtime-benchmarks",
+	"pallet-validator-collators?/runtime-benchmarks",
+	"pallet-validator-set-announcer?/runtime-benchmarks",
 	"pallet-verify-signature?/runtime-benchmarks",
 	"pallet-vesting-precompiles?/runtime-benchmarks",
 	"pallet-vesting?/runtime-benchmarks",
@@ -370,7 +370,6 @@ runtime-benchmarks = [
 	"pallet-xcm-precompiles?/runtime-benchmarks",
 	"pallet-xcm?/runtime-benchmarks",
 	"parachains-common?/runtime-benchmarks",
-	"parachains-runtimes-test-utils?/runtime-benchmarks",
 	"polkadot-cli?/runtime-benchmarks",
 	"polkadot-node-metrics?/runtime-benchmarks",
 	"polkadot-omni-node-lib?/runtime-benchmarks",
@@ -391,9 +390,8 @@ runtime-benchmarks = [
 	"xcm-runtime-apis?/runtime-benchmarks",
 ]
 try-runtime = [
-	"asset-test-utils?/try-runtime",
 	"assets-common?/try-runtime",
-	"bridge-hub-test-utils?/try-runtime",
+	"bulletin-pallets-common?/try-runtime",
 	"cumulus-pallet-aura-ext?/try-runtime",
 	"cumulus-pallet-parachain-system?/try-runtime",
 	"cumulus-pallet-solo-to-para?/try-runtime",
@@ -401,14 +399,12 @@ try-runtime = [
 	"cumulus-pallet-xcm?/try-runtime",
 	"cumulus-pallet-xcmp-queue?/try-runtime",
 	"cumulus-ping?/try-runtime",
-	"emulated-integration-tests-common?/try-runtime",
 	"frame-benchmarking-pallet-pov?/try-runtime",
 	"frame-election-provider-support?/try-runtime",
 	"frame-executive?/try-runtime",
 	"frame-support?/try-runtime",
 	"frame-system?/try-runtime",
 	"frame-try-runtime/try-runtime",
-	"generate-bags?/try-runtime",
 	"pallet-accumulate-and-forward?/try-runtime",
 	"pallet-alliance?/try-runtime",
 	"pallet-asset-conversion-ops?/try-runtime",
@@ -437,11 +433,13 @@ try-runtime = [
 	"pallet-bridge-parachains?/try-runtime",
 	"pallet-bridge-relayers?/try-runtime",
 	"pallet-broker?/try-runtime",
+	"pallet-bulletin-data-renewal?/try-runtime",
+	"pallet-bulletin-hop-promotion?/try-runtime",
+	"pallet-bulletin-transaction-storage?/try-runtime",
 	"pallet-child-bounties?/try-runtime",
 	"pallet-collator-selection?/try-runtime",
 	"pallet-collective-content?/try-runtime",
 	"pallet-collective?/try-runtime",
-	"pallet-contracts?/try-runtime",
 	"pallet-conviction-voting?/try-runtime",
 	"pallet-core-fellowship?/try-runtime",
 	"pallet-dap?/try-runtime",
@@ -449,7 +447,6 @@ try-runtime = [
 	"pallet-democracy?/try-runtime",
 	"pallet-derivatives?/try-runtime",
 	"pallet-dev-mode?/try-runtime",
-	"pallet-dummy-dim?/try-runtime",
 	"pallet-election-provider-multi-block?/try-runtime",
 	"pallet-election-provider-multi-phase?/try-runtime",
 	"pallet-elections-phragmen?/try-runtime",
@@ -476,11 +473,8 @@ try-runtime = [
 	"pallet-nomination-pools?/try-runtime",
 	"pallet-offences?/try-runtime",
 	"pallet-on-demand-para?/try-runtime",
-	"pallet-oracle?/try-runtime",
-	"pallet-origin-restriction?/try-runtime",
 	"pallet-paged-list?/try-runtime",
 	"pallet-parameters?/try-runtime",
-	"pallet-people?/try-runtime",
 	"pallet-pgas-allowance?/try-runtime",
 	"pallet-preimage?/try-runtime",
 	"pallet-proxy?/try-runtime",
@@ -499,6 +493,7 @@ try-runtime = [
 	"pallet-skip-feeless-payment?/try-runtime",
 	"pallet-society?/try-runtime",
 	"pallet-staking-async-ah-client?/try-runtime",
+	"pallet-staking-async-points-converter?/try-runtime",
 	"pallet-staking-async-rc-client?/try-runtime",
 	"pallet-staking-async?/try-runtime",
 	"pallet-staking?/try-runtime",
@@ -512,6 +507,8 @@ try-runtime = [
 	"pallet-tx-pause?/try-runtime",
 	"pallet-uniques?/try-runtime",
 	"pallet-utility?/try-runtime",
+	"pallet-validator-collators?/try-runtime",
+	"pallet-validator-set-announcer?/try-runtime",
 	"pallet-verify-signature?/try-runtime",
 	"pallet-vesting-precompiles?/try-runtime",
 	"pallet-vesting?/try-runtime",
@@ -521,7 +518,6 @@ try-runtime = [
 	"pallet-xcm-precompiles?/try-runtime",
 	"pallet-xcm?/try-runtime",
 	"parachains-common?/try-runtime",
-	"parachains-runtimes-test-utils?/try-runtime",
 	"polkadot-cli?/try-runtime",
 	"polkadot-omni-node-lib?/try-runtime",
 	"polkadot-runtime-common?/try-runtime",
@@ -537,7 +533,6 @@ serde = [
 	"pallet-asset-tx-payment?/serde",
 	"pallet-beefy-mmr?/serde",
 	"pallet-beefy?/serde",
-	"pallet-contracts?/serde",
 	"pallet-conviction-voting?/serde",
 	"pallet-democracy?/serde",
 	"pallet-message-queue?/serde",
@@ -594,6 +589,9 @@ runtime-full = [
 	"bp-xcm-bridge-hub-router",
 	"bridge-hub-common",
 	"bridge-runtime-common",
+	"bulletin-pallets-common",
+	"bulletin-transaction-storage-primitives",
+	"cumulus-aura-authorizer-utils",
 	"cumulus-pallet-aura-ext",
 	"cumulus-pallet-parachain-system",
 	"cumulus-pallet-parachain-system-proc-macro",
@@ -607,6 +605,8 @@ runtime-full = [
 	"cumulus-primitives-core",
 	"cumulus-primitives-parachain-inherent",
 	"cumulus-primitives-proof-size-hostfunction",
+	"cumulus-primitives-spec-messaging",
+	"cumulus-primitives-spec-messaging-protocol",
 	"cumulus-primitives-storage-weight-reclaim",
 	"cumulus-primitives-timestamp",
 	"cumulus-primitives-utility",
@@ -653,13 +653,14 @@ runtime-full = [
 	"pallet-bridge-parachains",
 	"pallet-bridge-relayers",
 	"pallet-broker",
+	"pallet-bulletin-data-renewal",
+	"pallet-bulletin-hop-promotion",
+	"pallet-bulletin-transaction-storage",
+	"pallet-bulletin-transaction-storage-runtime-api",
 	"pallet-child-bounties",
 	"pallet-collator-selection",
 	"pallet-collective",
 	"pallet-collective-content",
-	"pallet-contracts",
-	"pallet-contracts-proc-macro",
-	"pallet-contracts-uapi",
 	"pallet-conviction-voting",
 	"pallet-core-fellowship",
 	"pallet-dap",
@@ -667,7 +668,6 @@ runtime-full = [
 	"pallet-democracy",
 	"pallet-derivatives",
 	"pallet-dev-mode",
-	"pallet-dummy-dim",
 	"pallet-election-provider-multi-block",
 	"pallet-election-provider-multi-phase",
 	"pallet-election-provider-support-benchmarking",
@@ -699,12 +699,8 @@ runtime-full = [
 	"pallet-offences",
 	"pallet-offences-benchmarking",
 	"pallet-on-demand-para",
-	"pallet-oracle",
-	"pallet-oracle-runtime-api",
-	"pallet-origin-restriction",
 	"pallet-paged-list",
 	"pallet-parameters",
-	"pallet-people",
 	"pallet-pgas-allowance",
 	"pallet-preimage",
 	"pallet-proxy",
@@ -729,6 +725,7 @@ runtime-full = [
 	"pallet-staking",
 	"pallet-staking-async",
 	"pallet-staking-async-ah-client",
+	"pallet-staking-async-points-converter",
 	"pallet-staking-async-rc-client",
 	"pallet-staking-async-runtime-api",
 	"pallet-staking-reward-curve",
@@ -745,6 +742,8 @@ runtime-full = [
 	"pallet-tx-pause",
 	"pallet-uniques",
 	"pallet-utility",
+	"pallet-validator-collators",
+	"pallet-validator-set-announcer",
 	"pallet-verify-signature",
 	"pallet-vesting",
 	"pallet-vesting-precompiles",
@@ -892,8 +891,6 @@ runtime = [
 	"sp-weights",
 ]
 node = [
-	"asset-test-utils",
-	"bridge-hub-test-utils",
 	"cumulus-client-bootnodes",
 	"cumulus-client-cli",
 	"cumulus-client-collator",
@@ -913,17 +910,13 @@ node = [
 	"cumulus-relay-chain-rpc-interface",
 	"cumulus-relay-chain-streams",
 	"cumulus-test-relay-sproof-builder",
-	"emulated-integration-tests-common",
 	"fork-tree",
 	"frame-benchmarking-cli",
 	"frame-remote-externalities",
 	"frame-support-procedural-tools",
-	"generate-bags",
 	"mmr-gadget",
 	"mmr-rpc",
-	"pallet-contracts-mock-network",
 	"pallet-transaction-payment-rpc",
-	"parachains-runtimes-test-utils",
 	"polkadot-approval-distribution",
 	"polkadot-availability-bitfield-distribution",
 	"polkadot-availability-distribution",
@@ -1051,6 +1044,10 @@ tuples-96 = [
 	"frame-support-procedural?/tuples-96",
 	"frame-support?/tuples-96",
 ]
+tuples-128 = [
+	"frame-support-procedural?/tuples-128",
+	"frame-support?/tuples-128",
+]
 
 [package.edition]
 workspace = true
@@ -1129,6 +1126,21 @@ default-features = false
 optional = true
 path = "../bridges/bin/runtime-common"
 
+[dependencies.bulletin-pallets-common]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/common"
+
+[dependencies.bulletin-transaction-storage-primitives]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/transaction-storage/primitives"
+
+[dependencies.cumulus-aura-authorizer-utils]
+default-features = false
+optional = true
+path = "../cumulus/jam/aura-authorizer-utils"
+
 [dependencies.cumulus-pallet-aura-ext]
 default-features = false
 optional = true
@@ -1193,6 +1205,16 @@ path = "../cumulus/primitives/parachain-inherent"
 default-features = false
 optional = true
 path = "../cumulus/primitives/proof-size-hostfunction"
+
+[dependencies.cumulus-primitives-spec-messaging]
+default-features = false
+optional = true
+path = "../cumulus/primitives/spec-messaging"
+
+[dependencies.cumulus-primitives-spec-messaging-protocol]
+default-features = false
+optional = true
+path = "../cumulus/primitives/spec-messaging/protocol"
 
 [dependencies.cumulus-primitives-storage-weight-reclaim]
 default-features = false
@@ -1424,6 +1446,26 @@ default-features = false
 optional = true
 path = "../substrate/frame/broker"
 
+[dependencies.pallet-bulletin-data-renewal]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/data-renewal"
+
+[dependencies.pallet-bulletin-hop-promotion]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/hop-promotion"
+
+[dependencies.pallet-bulletin-transaction-storage]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/transaction-storage"
+
+[dependencies.pallet-bulletin-transaction-storage-runtime-api]
+default-features = false
+optional = true
+path = "../substrate/frame/bulletin/transaction-storage/runtime-api"
+
 [dependencies.pallet-child-bounties]
 default-features = false
 optional = true
@@ -1443,21 +1485,6 @@ path = "../substrate/frame/collective"
 default-features = false
 optional = true
 path = "../cumulus/parachains/pallets/collective-content"
-
-[dependencies.pallet-contracts]
-default-features = false
-optional = true
-path = "../substrate/frame/contracts"
-
-[dependencies.pallet-contracts-proc-macro]
-default-features = false
-optional = true
-path = "../substrate/frame/contracts/proc-macro"
-
-[dependencies.pallet-contracts-uapi]
-default-features = false
-optional = true
-path = "../substrate/frame/contracts/uapi"
 
 [dependencies.pallet-conviction-voting]
 default-features = false
@@ -1493,11 +1520,6 @@ path = "../substrate/frame/derivatives"
 default-features = false
 optional = true
 path = "../substrate/frame/examples/dev-mode"
-
-[dependencies.pallet-dummy-dim]
-default-features = false
-optional = true
-path = "../substrate/frame/dummy-dim"
 
 [dependencies.pallet-election-provider-multi-block]
 default-features = false
@@ -1654,21 +1676,6 @@ default-features = false
 optional = true
 path = "../substrate/frame/on-demand"
 
-[dependencies.pallet-oracle]
-default-features = false
-optional = true
-path = "../substrate/frame/honzon/oracle"
-
-[dependencies.pallet-oracle-runtime-api]
-default-features = false
-optional = true
-path = "../substrate/frame/honzon/oracle/runtime-api"
-
-[dependencies.pallet-origin-restriction]
-default-features = false
-optional = true
-path = "../substrate/frame/origin-restriction"
-
 [dependencies.pallet-paged-list]
 default-features = false
 optional = true
@@ -1678,11 +1685,6 @@ path = "../substrate/frame/paged-list"
 default-features = false
 optional = true
 path = "../substrate/frame/parameters"
-
-[dependencies.pallet-people]
-default-features = false
-optional = true
-path = "../substrate/frame/people"
 
 [dependencies.pallet-pgas-allowance]
 default-features = false
@@ -1804,6 +1806,11 @@ default-features = false
 optional = true
 path = "../substrate/frame/staking-async/ah-client"
 
+[dependencies.pallet-staking-async-points-converter]
+default-features = false
+optional = true
+path = "../substrate/frame/staking-async/points-converter"
+
 [dependencies.pallet-staking-async-rc-client]
 default-features = false
 optional = true
@@ -1883,6 +1890,16 @@ path = "../substrate/frame/uniques"
 default-features = false
 optional = true
 path = "../substrate/frame/utility"
+
+[dependencies.pallet-validator-collators]
+default-features = false
+optional = true
+path = "../cumulus/pallets/validator-collators"
+
+[dependencies.pallet-validator-set-announcer]
+default-features = false
+optional = true
+path = "../cumulus/pallets/validator-set-announcer"
 
 [dependencies.pallet-verify-signature]
 default-features = false
@@ -2279,16 +2296,6 @@ default-features = false
 optional = true
 path = "../polkadot/xcm/xcm-runtime-apis"
 
-[dependencies.asset-test-utils]
-default-features = false
-optional = true
-path = "../cumulus/parachains/runtimes/assets/test-utils"
-
-[dependencies.bridge-hub-test-utils]
-default-features = false
-optional = true
-path = "../cumulus/parachains/runtimes/bridge-hubs/test-utils"
-
 [dependencies.cumulus-client-bootnodes]
 default-features = false
 optional = true
@@ -2384,11 +2391,6 @@ default-features = false
 optional = true
 path = "../cumulus/test/relay-sproof-builder"
 
-[dependencies.emulated-integration-tests-common]
-default-features = false
-optional = true
-path = "../cumulus/parachains/integration-tests/emulated/common"
-
 [dependencies.fork-tree]
 default-features = false
 optional = true
@@ -2409,11 +2411,6 @@ default-features = false
 optional = true
 path = "../substrate/frame/support/procedural/tools"
 
-[dependencies.generate-bags]
-default-features = false
-optional = true
-path = "../substrate/utils/frame/generate-bags"
-
 [dependencies.mmr-gadget]
 default-features = false
 optional = true
@@ -2424,20 +2421,10 @@ default-features = false
 optional = true
 path = "../substrate/client/merkle-mountain-range/rpc"
 
-[dependencies.pallet-contracts-mock-network]
-default-features = false
-optional = true
-path = "../substrate/frame/contracts/mock-network"
-
 [dependencies.pallet-transaction-payment-rpc]
 default-features = false
 optional = true
 path = "../substrate/frame/transaction-payment/rpc"
-
-[dependencies.parachains-runtimes-test-utils]
-default-features = false
-optional = true
-path = "../cumulus/parachains/runtimes/test-utils"
 
 [dependencies.polkadot-approval-distribution]
 default-features = false

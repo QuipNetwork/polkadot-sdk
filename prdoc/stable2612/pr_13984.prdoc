@@ -1,0 +1,13 @@
+title: 'statement-store: add the set reconciliation messages to statement/staging'
+doc:
+- audience: Node Dev
+  description: |-
+    `statement/staging` carries three messages of set reconciliation. A request carries an id that
+    grows within a connection. An announce carries its own id, the id of the request, and up to 4096
+    short hashes, each the first 12 bytes of a statement hash, and an announce without hashes is the
+    last one. An answer carries the id of the announce and one bit for each announced hash, and a
+    set bit asks for the body. The node decodes the messages from a staging peer and drops them, and
+    reports a peer that sends one on an older protocol. Nothing sends them yet.
+crates:
+- name: sc-network-statement
+  bump: patch

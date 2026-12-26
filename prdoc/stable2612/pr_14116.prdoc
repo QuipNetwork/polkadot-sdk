@@ -1,0 +1,11 @@
+title: 'paras_inherent: stricter checks for core index'
+doc:
+- audience: [Runtime Dev, Node Dev]
+  description: |-
+    Added stricter checks for core index in `paras_inherent` runtime and node.
+  
+crates:
+- name: polkadot-runtime-parachains
+  bump: patch
+- name: polkadot-node-core-backing
+  bump: patch

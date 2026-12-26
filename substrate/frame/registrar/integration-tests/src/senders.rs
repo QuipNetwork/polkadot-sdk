@@ -28,7 +28,7 @@ use pallet_registrar_para::SendToRelay;
 use pallet_registrar_relay::SendToPara;
 use polkadot_parachain_primitives::primitives::Id as PolkadotParaId;
 use polkadot_runtime_parachains::Origin as ParachainsOrigin;
-use registrar_primitives::{MessageToPara, MessageToRelay, MessageToRelayV1};
+use registrar_primitives::{MessageToPara, MessageToRelay, ParaRequest};
 use sp_runtime::AccountId32;
 use xcm::latest::prelude::*;
 
@@ -47,12 +47,12 @@ pub enum RelayRuntimePallets<AccountId> {
 
 #[derive(Encode)]
 pub enum RegistrarRelayCalls<AccountId> {
-	/// Index of `fn authorize_code` in `pallet-registrar-relay`.
+	/// Index of `fn receive` in `pallet-registrar-relay`.
 	#[codec(index = 0)]
-	AuthorizeCode(MessageToRelay<AccountId>),
-	/// Index of `fn cancel_authorization` in `pallet-registrar-relay`.
-	#[codec(index = 2)]
-	CancelAuthorization(MessageToRelay<AccountId>),
+	Receive(MessageToRelay<AccountId>),
+	/// Index of `fn relay` in `pallet-registrar-relay`.
+	#[codec(index = 3)]
+	Relay(ParaRequest),
 }
 
 /// Calls on the parachain, as the relay chain must encode them.
@@ -68,8 +68,11 @@ pub enum ParaRuntimePallets {
 #[derive(Encode)]
 pub enum RegistrarParaCalls {
 	/// Index of `fn receive` in `pallet-registrar-para`.
-	#[codec(index = 3)]
+	#[codec(index = 0)]
 	Receive(MessageToPara),
+	/// Index of `fn remove_lock` in `pallet-registrar-para`.
+	#[codec(index = 5)]
+	RemoveLock(u32),
 }
 
 /// The parachain's half of the transport.
@@ -82,17 +85,7 @@ impl SendToRelay for ParaSendToRelay {
 	type AccountId = AccountId32;
 
 	fn send(message: MessageToRelay<Self::AccountId>) -> Result<(), ()> {
-		// One call per message on that side, so the transport picks the index the variant belongs
-		// to.
-		let relay_call = match message {
-			MessageToRelay::V1(MessageToRelayV1::Register { .. }) => {
-				RegistrarRelayCalls::AuthorizeCode(message)
-			},
-			MessageToRelay::V1(MessageToRelayV1::CancelRegistration { .. }) => {
-				RegistrarRelayCalls::CancelAuthorization(message)
-			},
-		};
-		let call = RelayRuntimePallets::Registrar(relay_call).encode();
+		let call = RelayRuntimePallets::Registrar(RegistrarRelayCalls::Receive(message)).encode();
 		let program = Xcm(vec![
 			UnpaidExecution { weight_limit: Unlimited, check_origin: None },
 			Transact {
@@ -108,6 +101,12 @@ impl SendToRelay for ParaSendToRelay {
 	}
 }
 
+frame_support::parameter_types! {
+	/// When true, the relay chain's reports are accepted and then dropped, standing in for a
+	/// message lost in transit.
+	pub static RelayReportsLost: bool = false;
+}
+
 /// The relay chain's half of the transport.
 ///
 /// `OriginKind::Superuser` so the report lands on the parachain as `Root` via
@@ -116,6 +115,10 @@ pub struct RelaySendToPara;
 
 impl SendToPara for RelaySendToPara {
 	fn send(message: MessageToPara) -> Result<(), ()> {
+		if RelayReportsLost::get() {
+			return Ok(());
+		}
+
 		let call = ParaRuntimePallets::Registrar(RegistrarParaCalls::Receive(message)).encode();
 		let program = Xcm(vec![
 			UnpaidExecution { weight_limit: Unlimited, check_origin: None },
@@ -161,5 +164,25 @@ impl frame_support::traits::EnsureOrigin<crate::relay::RuntimeOrigin> for Ensure
 	#[cfg(feature = "runtime-benchmarks")]
 	fn try_successful_origin() -> Result<crate::relay::RuntimeOrigin, ()> {
 		Ok(crate::relay::RuntimeOrigin::root())
+	}
+}
+
+/// Accepts a sibling parachain calling over XCMP as itself, the way a Coretime chain would.
+pub struct EnsureSiblingPara;
+
+impl frame_support::traits::EnsureOrigin<crate::para::RuntimeOrigin> for EnsureSiblingPara {
+	type Success = u32;
+
+	fn try_origin(
+		o: crate::para::RuntimeOrigin,
+	) -> Result<Self::Success, crate::para::RuntimeOrigin> {
+		cumulus_pallet_xcm::ensure_sibling_para(o.clone())
+			.map(Into::into)
+			.map_err(|_| o)
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn try_successful_origin() -> Result<crate::para::RuntimeOrigin, ()> {
+		Ok(cumulus_pallet_xcm::Origin::SiblingParachain(crate::para::FIRST_PARA_ID.into()).into())
 	}
 }

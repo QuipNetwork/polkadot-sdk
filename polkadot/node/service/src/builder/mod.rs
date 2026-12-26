@@ -103,6 +103,8 @@ pub struct NewFullParams<OverseerGenerator: OverseerGen> {
 	pub experimental_collator_protocol: bool,
 	/// Collator reputation persistence interval. If None, defaults to 600 seconds.
 	pub collator_reputation_persist_interval: Option<Duration>,
+	/// Enable logging for `PVFs`?
+	pub enable_pvf_logging: bool,
 }
 
 /// Completely built polkadot node service.
@@ -216,6 +218,7 @@ where
 					collator_protocol_hold_off,
 					experimental_collator_protocol,
 					collator_reputation_persist_interval,
+					enable_pvf_logging,
 				},
 			overseer_connector,
 			partial_components:
@@ -419,6 +422,7 @@ where
 					pvf_execute_workers_max_num: execute_workers_max_num.unwrap_or(4),
 					pvf_prepare_workers_soft_max_num: prepare_workers_soft_max_num.unwrap_or(1),
 					pvf_prepare_workers_hard_max_num: prepare_workers_hard_max_num.unwrap_or(2),
+					enable_pvf_logging,
 				})
 			} else {
 				None
@@ -787,6 +791,9 @@ where
 				links: beefy_links,
 				on_demand_justifications_handler: beefy_on_demand_justifications_handler,
 				is_authority: role.is_authority(),
+				offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(
+					transaction_pool.clone(),
+				),
 			};
 
 			let gadget = sc_consensus_beefy::start_beefy_gadget::<

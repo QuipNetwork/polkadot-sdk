@@ -127,6 +127,13 @@
 //! - **Pro-rata slashing**: Nominators slashed proportionally to their stake
 //! - **Reward calculation**: A portion goes to reporters (if any)
 //!
+//! **Reporter Reward**:
+//!
+//! The reporter of an offence is paid a portion of the slash, at most [`SlashRewardFraction`]. The
+//! portion paid is further scaled by [`Config::SlashRewardDecay`], as a function of the number of
+//! eras between the offence and its report. Any reward that is not paid is handled like the rest
+//! of the slash, by [`Config::Slash`].
+//!
 //! ### Phase 4: Application
 //!
 //! Based on `SlashDeferDuration`, slashes are either:
@@ -227,16 +234,17 @@ use frame_support::{
 		tokens::fungible::{Credit, Debt},
 		ConstU32, Contains, Get, LockIdentifier,
 	},
+	weights::Weight,
 	BoundedVec, DebugNoBound, DefaultNoBound, EqNoBound, PartialEqNoBound, WeakBoundedVec,
 };
 use frame_system::pallet_prelude::BlockNumberFor;
 use ledger::LedgerIntegrityState;
 use scale_info::TypeInfo;
 use sp_runtime::{
-	traits::{AtLeast32BitUnsigned, One, StaticLookup, UniqueSaturatedInto},
-	BoundedBTreeMap, Debug, Perbill, Saturating,
+	traits::{AtLeast32BitUnsigned, One, StaticLookup, UniqueSaturatedInto, Zero},
+	BoundedBTreeMap, Debug, PerThing, Perbill, Saturating,
 };
-use sp_staking::{EraIndex, ExposurePage, PagedExposureMetadata, SessionIndex};
+use sp_staking::{EraIndex, ExposurePage, PagedExposureMetadata, ServiceKind, SessionIndex};
 pub use sp_staking::{Exposure, IndividualExposure, StakerStatus};
 pub use weights::WeightInfo;
 
@@ -504,15 +512,156 @@ pub trait NominationsQuota<Balance> {
 
 /// Check if validator was inactive at some era.
 ///
-/// The check is based on the [`RewardPoint`] amount received during the era by the given validator.
+/// The check is based on the [`RewardPoint`]s the validator received during the era, per
+/// [`ServiceKind`].
 pub trait IsValidatorInactive<AccountId> {
-	/// Tell if the validator considered inactive.
-	fn is_inactive(era: EraIndex, stash: &AccountId, era_points: RewardPoint) -> bool;
+	/// Tell if the validator is considered inactive in `era`, given its `points` per service.
+	///
+	/// A service the validator earned nothing for may be missing from `points`. Points of eras
+	/// before they were recorded per service count as [`ServiceKind::RelayConsensus`].
+	fn is_inactive(era: EraIndex, stash: &AccountId, points: &[(ServiceKind, RewardPoint)])
+		-> bool;
 }
 
+/// A validator is never inactive, so no validator can be chilled for inactivity.
 impl<AccountId> IsValidatorInactive<AccountId> for () {
-	fn is_inactive(_era: EraIndex, _stash: &AccountId, era_points: RewardPoint) -> bool {
-		era_points == 0
+	fn is_inactive(
+		_era: EraIndex,
+		_stash: &AccountId,
+		_points: &[(ServiceKind, RewardPoint)],
+	) -> bool {
+		false
+	}
+}
+
+/// A validator is inactive if it earned no points for any service.
+pub struct AllZero;
+impl<AccountId> IsValidatorInactive<AccountId> for AllZero {
+	fn is_inactive(
+		_era: EraIndex,
+		_stash: &AccountId,
+		points: &[(ServiceKind, RewardPoint)],
+	) -> bool {
+		points.iter().all(|(_, points)| *points == 0)
+	}
+}
+
+/// Notified when a new era becomes active.
+pub trait OnEraStart<AccountId> {
+	/// Whether the hook is in use. When `false`, staking does not keep the elected set, and at
+	/// era start it only removes a copy kept while the hook was enabled, charged as one read and
+	/// one write.
+	///
+	/// Expected to be constant for a given runtime version.
+	fn enabled() -> bool {
+		true
+	}
+
+	/// Called once when `era` becomes active, with the validators elected for it.
+	fn on_era_start(era: EraIndex, validators: &[AccountId]);
+
+	/// Upper bound of the weight of [`Self::on_era_start`] for `validators` validators.
+	fn weight(validators: u32) -> Weight;
+}
+
+impl<AccountId> OnEraStart<AccountId> for () {
+	fn enabled() -> bool {
+		false
+	}
+
+	fn on_era_start(_era: EraIndex, _validators: &[AccountId]) {}
+
+	fn weight(_validators: u32) -> Weight {
+		Weight::zero()
+	}
+}
+
+/// The portion of the reporter reward of a slash that is paid out, as a function of how late the
+/// offence was reported.
+///
+/// See the implementors of [`SlashRewardDecay`] for the available options.
+pub trait SlashRewardDecay {
+	/// The portion of the full reporter reward, as set by [`SlashRewardFraction`], that is paid
+	/// for an offence reported `elapsed` eras after the era in which it happened.
+	fn reward_portion(elapsed: EraIndex) -> Perbill;
+}
+
+/// No decay: the full reporter reward is paid, however late the offence is reported.
+impl SlashRewardDecay for () {
+	fn reward_portion(_elapsed: EraIndex) -> Perbill {
+		Perbill::one()
+	}
+}
+
+/// The reporter reward drops linearly with the delay of the report.
+///
+/// An offence reported in the era in which it happened gets the full reward, and one reported
+/// `Window` or more eras later gets nothing.
+///
+/// ```
+/// # use frame_support::traits::ConstU32;
+/// # use pallet_staking_async::{LinearDecay, SlashRewardDecay};
+/// # use sp_runtime::Perbill;
+/// type Linear = LinearDecay<ConstU32<4>>;
+/// assert_eq!(Linear::reward_portion(0), Perbill::one());
+/// assert_eq!(Linear::reward_portion(1), Perbill::from_percent(75));
+/// assert_eq!(Linear::reward_portion(3), Perbill::from_percent(25));
+/// assert_eq!(Linear::reward_portion(4), Perbill::zero());
+/// assert_eq!(Linear::reward_portion(u32::MAX), Perbill::zero());
+///
+/// // A zero window only rewards a report in the era of the offence.
+/// type Instant = LinearDecay<ConstU32<0>>;
+/// assert_eq!(Instant::reward_portion(0), Perbill::one());
+/// assert_eq!(Instant::reward_portion(1), Perbill::zero());
+/// ```
+pub struct LinearDecay<Window>(core::marker::PhantomData<Window>);
+impl<Window: Get<EraIndex>> SlashRewardDecay for LinearDecay<Window> {
+	fn reward_portion(elapsed: EraIndex) -> Perbill {
+		let window = Window::get();
+		if elapsed.is_zero() {
+			Perbill::one()
+		} else if elapsed >= window {
+			Perbill::zero()
+		} else {
+			Perbill::from_rational(window - elapsed, window)
+		}
+	}
+}
+
+/// The reporter reward halves for every full `HalfLife` eras of delay in the report.
+///
+/// An offence reported less than `HalfLife` eras after it happened gets the full reward, one
+/// reported `HalfLife` eras later gets 50%, `2 * HalfLife` eras later 25%, and so on.
+///
+/// ```
+/// # use frame_support::traits::ConstU32;
+/// # use pallet_staking_async::{HalvingDecay, SlashRewardDecay};
+/// # use sp_runtime::Perbill;
+/// type Halving = HalvingDecay<ConstU32<3>>;
+/// assert_eq!(Halving::reward_portion(0), Perbill::one());
+/// assert_eq!(Halving::reward_portion(2), Perbill::one());
+/// assert_eq!(Halving::reward_portion(3), Perbill::from_percent(50));
+/// assert_eq!(Halving::reward_portion(5), Perbill::from_percent(50));
+/// assert_eq!(Halving::reward_portion(6), Perbill::from_percent(25));
+/// // After 30 halvings, nothing is left.
+/// assert_eq!(Halving::reward_portion(3 * 30), Perbill::zero());
+/// assert_eq!(Halving::reward_portion(u32::MAX), Perbill::zero());
+///
+/// // A zero half-life only rewards a report in the era of the offence.
+/// type Instant = HalvingDecay<ConstU32<0>>;
+/// assert_eq!(Instant::reward_portion(0), Perbill::one());
+/// assert_eq!(Instant::reward_portion(1), Perbill::zero());
+/// ```
+pub struct HalvingDecay<HalfLife>(core::marker::PhantomData<HalfLife>);
+impl<HalfLife: Get<EraIndex>> SlashRewardDecay for HalvingDecay<HalfLife> {
+	fn reward_portion(elapsed: EraIndex) -> Perbill {
+		match elapsed.checked_div(HalfLife::get()) {
+			Some(halvings) => {
+				Perbill::from_parts(Perbill::ACCURACY.checked_shr(halvings).unwrap_or(0))
+			},
+			None if elapsed.is_zero() => Perbill::one(),
+			None => Perbill::zero(),
+		}
 	}
 }
 

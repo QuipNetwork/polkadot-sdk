@@ -19,10 +19,11 @@
 //! operations used in parachain consensus/authoring.
 
 use cumulus_primitives_core::{
+	bundle_provides,
+	signals::{split_at_separator, ump_signal_tail},
 	CollationInfo, CollectCollationInfo, ParachainBlockData, SchedulingProof,
 };
 
-use polkadot_primitives::UMP_SEPARATOR;
 use sc_client_api::BlockBackend;
 use sp_api::{ApiExt, ProvideRuntimeApi, StorageProof};
 use sp_consensus::BlockStatus;
@@ -106,11 +107,6 @@ where
 	RA: ProvideRuntimeApi<Block>,
 	RA::Api: CollectCollationInfo<Block>,
 {
-	fn split_at_separator(messages: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-		let mut parts = messages.splitn(2, |m: &Vec<u8>| m.is_empty());
-		(parts.next().unwrap_or(&[]).to_vec(), parts.next().unwrap_or(&[]).to_vec())
-	}
-
 	/// Create a new instance.
 	pub fn new(
 		block_status: Arc<BS>,
@@ -268,7 +264,7 @@ where
 				.ok()
 				.flatten()?;
 
-			let (messages, signals) = Self::split_at_separator(collation_info.upward_messages);
+			let (messages, signals) = split_at_separator(collation_info.upward_messages);
 
 			upward_messages.extend(messages);
 			upward_message_signals.extend(signals);
@@ -291,6 +287,21 @@ where
 		// Sort by recipient as required by the relay chain rules.
 		horizontal_messages.sort_by(|a, b| a.recipient.cmp(&b.recipient));
 
+		let signed = scheduling_proof
+			.as_ref()
+			.and_then(|proof| proof.signed_scheduling_info.as_ref());
+		let tail = bundle_provides(blocks.iter().map(|block| block.header().digest()))
+			.and_then(|provides| {
+				// TODO(https://github.com/paritytech/polkadot-sdk/issues/12707): Pass the bundle's
+				// records and lifts. Until then, the PVF rejects candidates that consume messages.
+				ump_signal_tail(&upward_message_signals, signed, provides, &[], None)
+			})
+			.map_err(
+				|error| tracing::error!(target: LOG_TARGET, %error, "Invalid candidate signals."),
+			)
+			.ok()?;
+		upward_messages.extend(tail);
+
 		let block_data = ParachainBlockData::<Block>::new(blocks, compact_proof, scheduling_proof);
 
 		let pov = polkadot_node_primitives::maybe_compress_pov(PoV {
@@ -309,12 +320,6 @@ where
 				block_data?.encode()
 			}),
 		});
-
-		// If we got some signals, push them now.
-		if !upward_message_signals.is_empty() {
-			upward_messages.push(UMP_SEPARATOR);
-			upward_messages.extend(upward_message_signals.into_iter());
-		}
 
 		let upward_messages = upward_messages
 			.try_into()

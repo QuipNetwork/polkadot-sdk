@@ -632,6 +632,8 @@ impl Decode for Assets {
 	}
 }
 
+/// Fails if an asset can't be converted, or if the converted assets aren't sorted, or an asset id
+/// is repeated, which decoding would reject.
 impl TryFrom<OldAssets> for Assets {
 	type Error = ();
 	fn try_from(old: OldAssets) -> Result<Self, ()> {
@@ -640,10 +642,12 @@ impl TryFrom<OldAssets> for Assets {
 			.into_iter()
 			.map(Asset::try_from)
 			.collect::<Result<Vec<_>, ()>>()?;
-		Ok(Assets(v))
+		Self::from_sorted_and_deduplicated(v)
 	}
 }
 
+/// Fails if an asset can't be converted, or if the converted assets aren't sorted, or an asset id
+/// is repeated, which decoding would reject.
 impl TryFrom<NewAssets> for Assets {
 	type Error = ();
 	fn try_from(new: NewAssets) -> Result<Self, Self::Error> {
@@ -652,7 +656,7 @@ impl TryFrom<NewAssets> for Assets {
 			.into_iter()
 			.map(Asset::try_from)
 			.collect::<Result<Vec<_>, ()>>()?;
-		Ok(Assets(v))
+		Self::from_sorted_and_deduplicated(v)
 	}
 }
 
@@ -1068,6 +1072,25 @@ impl TryFrom<OldAssetFilter> for AssetFilter {
 #[cfg(test)]
 mod tests {
 	use super::super::prelude::*;
+
+	#[test]
+	fn converting_sorted_and_deduplicated_assets_from_v3_and_v5_works() {
+		use crate::{v3, v5};
+		use alloc::vec;
+		let expected: Assets = vec![(Here, 1u128).into(), (Parent, 2u128).into()].into();
+
+		let v3_assets: v3::MultiAssets = vec![
+			(v3::MultiLocation::here(), 1u128).into(),
+			(v3::MultiLocation::parent(), 2u128).into(),
+		]
+		.into();
+		assert_eq!(Assets::try_from(v3_assets), Ok(expected.clone()));
+
+		let v5_assets: v5::Assets =
+			vec![(v5::Location::here(), 1u128).into(), (v5::Location::parent(), 2u128).into()]
+				.into();
+		assert_eq!(Assets::try_from(v5_assets), Ok(expected));
+	}
 
 	#[test]
 	fn conversion_works() {

@@ -14,6 +14,7 @@ workspace = true
 # Cumulus
 asset-hub-westend-emulated-chain = { workspace = true }
 bridge-hub-westend-emulated-chain = { workspace = true }
+bulletin-westend-emulated-chain = { workspace = true }
 collectives-westend-emulated-chain = { workspace = true }
 coretime-westend-emulated-chain = { workspace = true }
 emulated-integration-tests-common = { workspace = true }

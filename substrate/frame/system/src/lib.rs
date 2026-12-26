@@ -169,6 +169,8 @@ pub mod weights;
 
 pub mod migrations;
 
+#[allow(deprecated)]
+pub use extensions::check_weight::calculate_consumed_extrinsic_weight;
 pub use extensions::{
 	authorize_call::AuthorizeCall,
 	check_genesis::CheckGenesis,
@@ -177,7 +179,7 @@ pub use extensions::{
 	check_nonce::{CheckNonce, ValidNonceInfo},
 	check_spec_version::CheckSpecVersion,
 	check_tx_version::CheckTxVersion,
-	check_weight::{calculate_consumed_extrinsic_weight, CheckWeight},
+	check_weight::{extrinsic_pre_dispatch_weight, CheckWeight},
 	weight_reclaim::WeightReclaim,
 	weights::SubstrateWeight as SubstrateExtensionsWeight,
 	WeightInfo as ExtensionsWeightInfo,
@@ -306,7 +308,7 @@ pub mod pallet {
 	/// Default implementations of [`DefaultConfig`], which can be used to implement [`Config`].
 	pub mod config_preludes {
 		use super::{inject_runtime_type, DefaultConfig};
-		use frame_support::{derive_impl, traits::Get};
+		use frame_support::{derive_impl, traits::Get, weights::Weight};
 
 		/// A predefined adapter that covers `BlockNumberFor<T>` for `Config::Block::BlockNumber` of
 		/// the types `u32`, `u64`, and `u128`.
@@ -317,6 +319,49 @@ pub mod pallet {
 		impl<I: From<u32>, C: Get<u32>> Get<I> for TestBlockHashCount<C> {
 			fn get() -> I {
 				C::get().into()
+			}
+		}
+
+		/// The weights of `()`, with `RefTimePerByte` as the reference time of decoding one byte
+		/// of an extrinsic.
+		///
+		/// It is zero by default, so the length of an extrinsic does not change the fees and
+		/// weights tests expect.
+		pub struct TestExtensionsWeight<RefTimePerByte = ()>(
+			core::marker::PhantomData<RefTimePerByte>,
+		);
+		impl<RefTimePerByte: Get<u64>> crate::ExtensionsWeightInfo
+			for TestExtensionsWeight<RefTimePerByte>
+		{
+			fn check_genesis() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_genesis()
+			}
+			fn check_mortality_mortal_transaction() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_mortality_mortal_transaction()
+			}
+			fn check_mortality_immortal_transaction() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_mortality_immortal_transaction()
+			}
+			fn check_non_zero_sender() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_non_zero_sender()
+			}
+			fn check_nonce() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_nonce()
+			}
+			fn check_spec_version() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_spec_version()
+			}
+			fn check_tx_version() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_tx_version()
+			}
+			fn check_weight() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::check_weight()
+			}
+			fn weight_reclaim() -> Weight {
+				<() as crate::ExtensionsWeightInfo>::weight_reclaim()
+			}
+			fn decode_extrinsic(l: u32) -> Weight {
+				Weight::from_parts(RefTimePerByte::get().saturating_mul(l.into()), 0)
 			}
 		}
 
@@ -340,7 +385,7 @@ pub mod pallet {
 			type OnNewAccount = ();
 			type OnKilledAccount = ();
 			type SystemWeightInfo = ();
-			type ExtensionsWeightInfo = ();
+			type ExtensionsWeightInfo = TestExtensionsWeight;
 			type SS58Prefix = ();
 			type Version = ();
 			type BlockWeights = ();
@@ -1141,10 +1186,10 @@ pub mod pallet {
 				if let Ok(res) = Self::validate_code_is_authorized(&code[..]) {
 					if Self::can_set_code(&code, false).is_ok() {
 						return Ok(ValidTransaction {
-							priority: u64::max_value(),
+							priority: u64::MAX,
 							requires: Vec::new(),
 							provides: vec![res.code_hash.encode()],
-							longevity: TransactionLongevity::max_value(),
+							longevity: TransactionLongevity::MAX,
 							propagate: true,
 						});
 					}
@@ -1163,10 +1208,10 @@ pub mod pallet {
 				if source == TransactionSource::InBlock || source == TransactionSource::Local {
 					if task.is_valid() {
 						return Ok(ValidTransaction {
-							priority: u64::max_value(),
+							priority: u64::MAX,
 							requires: Vec::new(),
 							provides: vec![T::Hashing::hash_of(&task.encode()).as_ref().to_vec()],
-							longevity: TransactionLongevity::max_value(),
+							longevity: TransactionLongevity::MAX,
 							propagate: false,
 						});
 					}
@@ -1423,6 +1468,33 @@ impl<O: OriginTrait<AccountId = AccountId>, AccountId> EnsureOrigin<O> for Ensur
 impl_ensure_origin_with_arg_ignoring_arg! {
 	impl< { O: OriginTrait<AccountId = AccountId>, AccountId, T } >
 		EnsureOriginWithArg<O, T> for EnsureNone<AccountId>
+	{}
+}
+
+/// Ensure the origin is `Authorized`, i.e. a call authorized by [`AuthorizeCall`].
+pub struct EnsureAuthorized<AccountId>(core::marker::PhantomData<AccountId>);
+impl<O: OriginTrait<AccountId = AccountId>, AccountId> EnsureOrigin<O>
+	for EnsureAuthorized<AccountId>
+{
+	type Success = ();
+	fn try_origin(o: O) -> Result<Self::Success, O> {
+		match o.as_system_ref() {
+			Some(RawOrigin::Authorized) => Ok(()),
+			_ => Err(o),
+		}
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn try_successful_origin() -> Result<O, ()> {
+		let mut o = O::none();
+		o.set_caller(O::PalletsOrigin::from(RawOrigin::Authorized));
+		Ok(o)
+	}
+}
+
+impl_ensure_origin_with_arg_ignoring_arg! {
+	impl< { O: OriginTrait<AccountId = AccountId>, AccountId, T } >
+		EnsureOriginWithArg<O, T> for EnsureAuthorized<AccountId>
 	{}
 }
 
@@ -2265,7 +2337,7 @@ impl<T: Config> Pallet<T> {
 	pub fn reset_events() {
 		<Events<T>>::kill();
 		EventCount::<T>::kill();
-		let _ = <EventTopics<T>>::clear(u32::max_value(), None);
+		let _ = <EventTopics<T>>::clear(u32::MAX, None);
 	}
 
 	/// Assert the given `event` exists.
@@ -2323,6 +2395,19 @@ impl<T: Config> Pallet<T> {
 	/// Increment a particular account's nonce by 1.
 	pub fn inc_account_nonce(who: impl EncodeLike<T::AccountId>) {
 		Account::<T>::mutate(who, |a| a.nonce += T::Nonce::one());
+	}
+
+	/// The base extrinsic weight of `class` plus [`Self::decode_extrinsic_weight`].
+	pub fn base_extrinsic_weight(class: DispatchClass, len: usize) -> Weight {
+		T::BlockWeights::get()
+			.get(class)
+			.base_extrinsic
+			.saturating_add(Self::decode_extrinsic_weight(len))
+	}
+
+	/// The weight of decoding an extrinsic of `len` bytes.
+	pub fn decode_extrinsic_weight(len: usize) -> Weight {
+		T::ExtensionsWeightInfo::decode_extrinsic(u32::try_from(len).unwrap_or(u32::MAX))
 	}
 
 	/// Note what the extrinsic data of the current extrinsic index is.

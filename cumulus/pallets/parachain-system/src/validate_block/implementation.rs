@@ -20,13 +20,15 @@ use super::{scheduling, trie_cache, trie_recorder, MemoryOptimizedValidationPara
 use alloc::vec::Vec;
 use codec::Encode;
 use cumulus_primitives_core::{
+	bundle_provides,
 	relay_chain::{
 		BlockNumber as RNumber, Hash as RHash, Header as RelayChainHeader, MAX_HEAD_DATA_SIZE,
-		UMP_SEPARATOR,
 	},
+	signals::{split_at_separator, ump_signal_tail},
 	CumulusDigestItem, ParachainBlockData, PersistedValidationData, SignedSchedulingInfo,
 	VerifySchedulingSignature,
 };
+use cumulus_primitives_spec_messaging::ProvideConsumptionRecord;
 use frame_support::{
 	traits::{ExecuteBlock, Get, IsSubType},
 	BoundedVec,
@@ -167,18 +169,28 @@ where
 	let mut parent_header =
 		codec::decode_from_bytes::<B::Header>(parachain_head.clone()).expect("Invalid parent head");
 
-	let (blocks, proof) = block_data.into_inner();
+	let (blocks, proof, lifts) = block_data.into_inner();
+	assert!(
+		lifts.is_none() || PSC::ConsumptionRecordSource::ENABLED,
+		"ParachainBlockData::V3 requires speculative messaging to be enabled"
+	);
 
 	verify_blocks_form_chain::<B>(&blocks, &parent_header);
+
+	// Executing each block below checks its header digest against the one the runtime deposits.
+	let provides = bundle_provides(blocks.iter().map(|block| block.header().digest()))
+		.unwrap_or_else(|error| panic!("{error}"));
 
 	let mut processed_downward_messages = 0;
 	let mut upward_messages = BoundedVec::default();
 	let mut upward_message_signals = Vec::<Vec<_>>::new();
+	let mut consumption_records = Vec::new();
 	let mut horizontal_messages = BoundedVec::default();
 	let mut hrmp_watermark = Default::default();
 	let mut head_data = None;
 	let mut new_validation_code = None;
 	let num_blocks = blocks.len();
+	let state_version = <PSC as frame_system::Config>::Version::get().state_version();
 
 	// Create the db
 	let mut db = match proof.to_memory_db(parent_header.state_root()) {
@@ -211,6 +223,7 @@ where
 		)
 		.build();
 		run_with_externalities_and_recorder::<B, _, _>(
+			state_version,
 			&parent_backend,
 			&mut Default::default(),
 			&mut Default::default(),
@@ -250,6 +263,7 @@ where
 		parent_header = block.header().clone();
 
 		run_with_externalities_and_recorder::<B, _, _>(
+			state_version,
 			&backend,
 			&mut Default::default(),
 			&mut Default::default(),
@@ -259,6 +273,7 @@ where
 		);
 
 		run_with_externalities_and_recorder::<B, _, _>(
+			state_version,
 			&execute_backend,
 			// Here is the only place where we want to use the recorder.
 			// We want to ensure that we not accidentally read something from the proof, that
@@ -283,6 +298,7 @@ where
 			)
 		}
 		run_with_externalities_and_recorder::<B, _, _>(
+			state_version,
 			&backend,
 			&mut Default::default(),
 			// We are only reading here, but need to know what the old block has written. Thus, we
@@ -301,27 +317,13 @@ where
 				new_validation_code =
 					new_validation_code.take().or(crate::NewValidationCode::<PSC>::get());
 
-				let mut found_separator = false;
-				crate::UpwardMessages::<PSC>::get()
-					.into_iter()
-					.filter_map(|m| {
-						// Filter out the `UMP_SEPARATOR` and the `UMPSignals`.
-						if m == UMP_SEPARATOR {
-							found_separator = true;
-							None
-						} else if found_separator {
-							upward_message_signals.push(m);
-							None
-						} else {
-							// No signal or separator
-							Some(m)
-						}
-					})
-					.for_each(|m| {
-						upward_messages.try_push(m).expect(
-							"Number of upward messages should not be greater than `MAX_UPWARD_MESSAGE_NUM`",
-						)
-					});
+				let (messages, signals) = split_at_separator(crate::UpwardMessages::<PSC>::get());
+				upward_message_signals.extend(signals);
+				for message in messages {
+					upward_messages.try_push(message).expect(
+						"Number of upward messages should not be greater than `MAX_UPWARD_MESSAGE_NUM`",
+					);
+				}
 
 				processed_downward_messages += crate::ProcessedDownwardMessages::<PSC>::get();
 				horizontal_messages
@@ -330,6 +332,9 @@ where
 						"Number of horizontal messages should not be greater than `MAX_HORIZONTAL_MESSAGE_NUM`",
 					);
 				hrmp_watermark = crate::HrmpWatermark::<PSC>::get();
+
+				consumption_records
+					.push(<PSC as crate::Config>::ConsumptionRecordSource::consumption_record());
 
 				if block_index + 1 == num_blocks {
 					head_data = Some(
@@ -342,10 +347,7 @@ where
 
 		if block_index + 1 != num_blocks {
 			let mut changes = overlay
-				.drain_storage_changes(
-					&backend,
-					<PSC as frame_system::Config>::Version::get().state_version(),
-				)
+				.drain_storage_changes(&backend, state_version)
 				.expect("Failed to get drain storage changes from the overlay.");
 
 			drop(backend);
@@ -363,16 +365,19 @@ where
 		}
 	}
 
-	// A `signed_scheduling_info` overrides the block's emitted signals wholesale — they
-	// are ignored, not merged.
-	match scheduling_override_inputs.as_ref() {
-		Some((signed_info, _)) => {
-			scheduling::SchedulingSignals::from_scheduling_info(signed_info, &mut upward_messages)
-		},
-		None => scheduling::SchedulingSignals::from_block_signals(
-			&upward_message_signals,
-			&mut upward_messages,
-		),
+	let tail = ump_signal_tail(
+		&upward_message_signals,
+		scheduling_override_inputs.as_ref().map(|(signed, _)| signed),
+		provides,
+		&consumption_records,
+		lifts.as_ref(),
+	)
+	.unwrap_or_else(|error| panic!("{error}"));
+
+	for message in tail {
+		upward_messages
+			.try_push(message)
+			.expect("UMPSignals does not fit in UMPMessages");
 	}
 
 	horizontal_messages.sort_by(|a, b| a.recipient.cmp(&b.recipient));
@@ -504,12 +509,13 @@ fn build_seed_from_head_data<B: BlockT>(
 
 /// Run the given closure with the externalities and recorder set.
 fn run_with_externalities_and_recorder<Block: BlockT, R, F: FnOnce() -> R>(
+	state_version: StateVersion,
 	backend: &impl sp_state_machine::Backend<HashingFor<Block>>,
 	recorder: &mut SizeOnlyRecorderProvider<HashingFor<Block>>,
 	overlay: &mut OverlayedChanges<HashingFor<Block>>,
 	execute: F,
 ) -> R {
-	let mut ext = Ext::<Block, _>::new(overlay, backend);
+	let mut ext = Ext::<Block, _>::new(overlay, backend, state_version);
 
 	recorder::using(recorder, || set_and_run_with_externalities(&mut ext, || execute()))
 }
@@ -544,11 +550,14 @@ fn host_storage_clear(key: &[u8]) {
 }
 
 fn host_storage_proof_size() -> u64 {
+	// Runtimes call version 1 of the host function, which does not estimate dirty keys. Uncomment
+	// once version 2 in `cumulus_primitives_proof_size_hostfunction` drops `register_only`.
+	// with_externalities(|ext| ext.record_proof_for_dirty_keys());
 	recorder::with(|rec| rec.estimate_encoded_size()).expect("Recorder is always set; qed") as _
 }
 
 fn host_storage_root(version: StateVersion) -> Vec<u8> {
-	with_externalities(|ext| ext.storage_root(version))
+	with_externalities(|ext| ext.storage_root_with_version(version))
 }
 
 fn host_storage_clear_prefix(prefix: &[u8], limit: Option<u32>) -> KillStorageResult {
@@ -556,6 +565,8 @@ fn host_storage_clear_prefix(prefix: &[u8], limit: Option<u32>) -> KillStorageRe
 }
 
 fn host_storage_append(key: &[u8], value: Vec<u8>) {
+	// Runtimes call version 1 of `storage::append`. Switch to `ext.storage_append_v2(..)` once
+	// version 2 in `sp_io` drops `register_only`.
 	with_externalities(|ext| ext.storage_append(key.to_vec(), value))
 }
 
@@ -637,7 +648,10 @@ fn host_default_child_storage_clear_prefix(
 
 fn host_default_child_storage_root(storage_key: &[u8], version: StateVersion) -> Vec<u8> {
 	let child_info = ChildInfo::new_default(storage_key);
-	with_externalities(|ext| ext.child_storage_root(&child_info, version))
+	// Runtimes call version 2 of `default_child_storage::root`.
+	// Switch to `ext.child_storage_root_v3(&child_info)`, ignoring `version`, once version 3 in
+	// `sp_io` drops `register_only`.
+	with_externalities(|ext| ext.child_storage_root_with_version(&child_info, version))
 }
 
 fn host_default_child_storage_next_key(storage_key: &[u8], key: &[u8]) -> Option<Vec<u8>> {

@@ -109,21 +109,6 @@ impl ArchiveStorageEvent {
 	pub fn result(result: StorageResult) -> Self {
 		Self::Storage(result)
 	}
-
-	/// Checks if the event is a `StorageDone` event.
-	pub fn is_done(&self) -> bool {
-		matches!(self, Self::StorageDone)
-	}
-
-	/// Checks if the event is a `StorageErr` event.
-	pub fn is_err(&self) -> bool {
-		matches!(self, Self::StorageError(_))
-	}
-
-	/// Checks if the event is a `StorageResult` event.
-	pub fn is_result(&self) -> bool {
-		matches!(self, Self::Storage(_))
-	}
 }
 
 /// The error of a storage call.

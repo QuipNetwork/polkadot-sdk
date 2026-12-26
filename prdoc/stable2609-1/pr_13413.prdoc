@@ -21,7 +21,6 @@ crates:
 - name: pallet-revive
   bump: patch
 - name: pallet-revive-fixtures
-  bump: minor
-  validate: false
+  bump: major
 - name: pallet-revive-uapi
   bump: patch

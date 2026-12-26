@@ -49,6 +49,14 @@ pub trait Config: frame_system::Config {
 
 		System::<Self>::assert_last_event(want);
 	}
+
+	/// Wraps `calls` into one call, such as `utility.batch`.
+	///
+	/// The `decode_extrinsic` benchmark decodes it as the worst case per byte. With `None`, it
+	/// decodes `system.kill_storage` with a list of empty keys.
+	fn batch_call(_calls: Vec<Self::RuntimeCall>) -> Option<Self::RuntimeCall> {
+		None
+	}
 }
 
 #[benchmarks]

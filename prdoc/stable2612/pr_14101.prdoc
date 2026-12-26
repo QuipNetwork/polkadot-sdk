@@ -1,0 +1,16 @@
+title: 'statement-networking: add statement/staging protocol'
+doc:
+- audience: Node Dev
+  description: |-
+    Adds an experimental `statement/staging` protocol so new statement-store messages can be merged
+    into master while they're still being worked on, instead of sitting on long-lived branches.
+
+    It is off by default and has to be turned on by the hidden `--statement-staging-protocol` flag,
+    which requires `--statement-dht`. It should be used only on testnets, because nodes built from
+    different commits might not understand each other's messages. Nodes that enable staging can
+    still talk to regular nodes.
+crates:
+- name: sc-network-statement
+  bump: minor
+- name: polkadot-omni-node-lib
+  bump: major

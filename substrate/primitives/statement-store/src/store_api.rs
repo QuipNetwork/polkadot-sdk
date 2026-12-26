@@ -159,6 +159,8 @@ pub enum RejectionReason {
 	},
 	/// The global statement store is full and cannot accept new statements.
 	StoreFull,
+	/// The size limit of the retention track the statement would be kept on is reached.
+	TrackFull,
 	/// Account has no allowance set.
 	NoAllowance,
 }
@@ -171,6 +173,7 @@ impl RejectionReason {
 			RejectionReason::ChannelPriorityTooLow { .. } => "channel_priority_too_low",
 			RejectionReason::AccountFull { .. } => "account_full",
 			RejectionReason::StoreFull => "store_full",
+			RejectionReason::TrackFull => "track_full",
 			RejectionReason::NoAllowance => "no_allowance",
 		}
 	}
@@ -194,6 +197,8 @@ pub enum InvalidReason {
 	},
 	/// Statement has already expired. The expiry field is in the past.
 	AlreadyExpired,
+	/// Statement has no topics, so topic-based routing cannot deliver it.
+	NoTopics,
 }
 
 impl InvalidReason {
@@ -204,6 +209,7 @@ impl InvalidReason {
 			InvalidReason::BadProof => "bad_proof",
 			InvalidReason::EncodingTooLarge { .. } => "encoding_too_large",
 			InvalidReason::AlreadyExpired => "already_expired",
+			InvalidReason::NoTopics => "no_topics",
 		}
 	}
 }
@@ -274,7 +280,10 @@ impl From<RejectionReason> for SubmitRejectionReason {
 			RejectionReason::AccountFull { submitted_expiry, min_expiry } => {
 				SubmitRejectionReason::AccountFull { submitted_expiry, min_expiry }
 			},
-			RejectionReason::StoreFull => SubmitRejectionReason::StoreFull,
+			// The RPC spec knows no tracks: a full track is a full store to the submitter.
+			RejectionReason::StoreFull | RejectionReason::TrackFull => {
+				SubmitRejectionReason::StoreFull
+			},
 			RejectionReason::NoAllowance => SubmitRejectionReason::NoAllowance,
 		}
 	}
@@ -301,6 +310,8 @@ pub enum SubmitInvalidReason {
 	},
 	/// Statement has already expired. The expiry field is in the past.
 	AlreadyExpired,
+	/// Statement has no topics, so topic-based routing cannot deliver it.
+	NoTopics,
 }
 
 impl From<InvalidReason> for SubmitInvalidReason {
@@ -312,6 +323,7 @@ impl From<InvalidReason> for SubmitInvalidReason {
 				SubmitInvalidReason::EncodingTooLarge { submitted_size, max_size }
 			},
 			InvalidReason::AlreadyExpired => SubmitInvalidReason::AlreadyExpired,
+			InvalidReason::NoTopics => SubmitInvalidReason::NoTopics,
 		}
 	}
 }
@@ -393,6 +405,42 @@ pub struct AdmittedBatch {
 	pub done: bool,
 }
 
+/// The first bytes of a statement hash, which a peer announces in place of the whole hash.
+pub type ShortHash = [u8; 12];
+
+/// The short form of `hash`.
+pub fn short_hash(hash: &Hash) -> ShortHash {
+	let mut short = ShortHash::default();
+	short.copy_from_slice(&hash[..size_of::<ShortHash>()]);
+	short
+}
+
+/// A position in a walk of [`StatementStore::hashes_by_topic`]. Only the store that returned it
+/// reads the bytes. The default is the start of a walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashWalkCursor(Vec<u8>);
+
+impl HashWalkCursor {
+	/// A position in the encoding of the store that creates it.
+	pub fn new(position: Vec<u8>) -> Self {
+		Self(position)
+	}
+
+	/// The position as the store encoded it.
+	pub fn as_bytes(&self) -> &[u8] {
+		&self.0
+	}
+}
+
+/// A batch of hashes from [`StatementStore::hashes_by_topic`].
+#[derive(Debug)]
+pub struct HashesBatch {
+	/// The hashes in walk order, each at most once.
+	pub hashes: Vec<Hash>,
+	/// The position to resume from, `None` once the walk has reached its end.
+	pub next: Option<HashWalkCursor>,
+}
+
 /// Statement store API.
 pub trait StatementStore: Send + Sync {
 	/// Return all statements.
@@ -402,8 +450,19 @@ pub trait StatementStore: Send + Sync {
 	/// first, and clear the internal index.
 	///
 	/// This consumes and clears the recently received statements,
-	/// allowing new statements to be collected from this point forward.
+	/// allowing new statements to be collected from this point forward. Every returned
+	/// statement comes with one hold, see [`Self::hold_statements`], for the caller to release.
 	fn take_recent_statements(&self) -> Result<Vec<(u64, Hash, Statement)>>;
+
+	/// Keep the statements from removal as propagated, one hold per occurrence of a hash. A
+	/// statement may leave the store once its last hold is released, so only a caller still
+	/// holding a hash can extend its holds.
+	///
+	/// Does nothing by default, for stores that never remove propagated statements.
+	fn hold_statements(&self, _hashes: &[Hash]) {}
+
+	/// Release one hold per occurrence of a hash, ignoring hashes without holds.
+	fn release_statements(&self, _hashes: &[Hash]) {}
 
 	/// Get statement by hash.
 	fn statement(&self, hash: &Hash) -> Result<Option<Statement>>;
@@ -420,7 +479,9 @@ pub trait StatementStore: Send + Sync {
 	/// - `Take`: include this statement in the result, continue to next
 	/// - `Abort`: stop iteration, return collected statements so far
 	///
-	/// Returns (statements, number_of_hashes_processed).
+	/// Returns (statements, number_of_hashes_processed). A hash absent from the store or whose
+	/// statement fails to decode counts as processed without reaching the callback, the hash an
+	/// `Abort` stopped on does not.
 	fn statements_by_hashes(
 		&self,
 		hashes: &[Hash],
@@ -456,6 +517,28 @@ pub trait StatementStore: Send + Sync {
 		scan_limit: usize,
 		filter: &mut dyn FnMut(&Hash, &[u8], &Statement) -> FilterDecision,
 	) -> Result<AdmittedBatch>;
+
+	/// Walk the statements by topic from `from`, collecting the hashes under every topic that
+	/// `wanted` accepts.
+	///
+	/// `wanted` is asked once for each run of rows that share a topic, and the walk jumps over
+	/// the rows of a topic it declines. A call visits at most `scan_limit` rows, a jump counting
+	/// as one, so its cost stays bounded. `scan_limit` must be positive.
+	///
+	/// A statement under several wanted topics appears once in a batch, but may appear again in a
+	/// later one. The walk follows no snapshot: it may return a statement admitted after the walk
+	/// began and a statement removed since.
+	fn hashes_by_topic(
+		&self,
+		from: &HashWalkCursor,
+		scan_limit: usize,
+		wanted: &mut dyn FnMut(&Topic) -> bool,
+	) -> Result<HashesBatch>;
+
+	/// For each short hash, whether the store holds a statement with it, or has removed one and
+	/// still refuses it. A peer has no reason to send such a statement. Answers from memory,
+	/// without a database read.
+	fn known_short_hashes(&self, short_hashes: &[ShortHash]) -> Vec<bool>;
 
 	/// Return the data of all known statements which include all topics and have no `DecryptionKey`
 	/// field.
@@ -495,4 +578,11 @@ pub trait StatementStore: Send + Sync {
 
 	/// Remove all statements authored by `who`.
 	fn remove_by(&self, who: [u8; 32]) -> Result<()>;
+
+	/// Topics across all live statement subscriptions, for advertising topic affinity.
+	///
+	/// Defaults to empty for stores without a subscription manager.
+	fn subscription_topics(&self) -> HashSet<Topic> {
+		HashSet::new()
+	}
 }

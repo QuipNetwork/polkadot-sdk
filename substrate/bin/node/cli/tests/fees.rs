@@ -18,9 +18,9 @@
 
 use codec::{Encode, Joiner};
 use frame_support::{
-	dispatch::GetDispatchInfo,
+	dispatch::{DispatchClass, GetDispatchInfo},
 	traits::Currency,
-	weights::{constants::ExtrinsicBaseWeight, IdentityFee, WeightToFee},
+	weights::{IdentityFee, WeightToFee},
 };
 use kitchensink_runtime::{
 	constants::{currency::*, time::SLOT_DURATION},
@@ -62,9 +62,12 @@ fn fee_multiplier_increases_and_decreases_on_big_weight() {
 			CheckedExtrinsic {
 				format: sp_runtime::generic::ExtrinsicFormat::Signed(charlie(), tx_ext(0, 0)),
 				function: RuntimeCall::Sudo(pallet_sudo::Call::sudo {
-					call: Box::new(RuntimeCall::RootTesting(
-						pallet_root_testing::Call::fill_block { ratio: Perbill::from_percent(60) },
-					)),
+					call: Box::new(
+						RuntimeCall::RootTesting(pallet_root_testing::Call::fill_block {
+							ratio: Perbill::from_percent(60),
+						})
+						.into(),
+					),
 				}),
 			},
 		],
@@ -169,10 +172,12 @@ fn transaction_fee_is_correct() {
 		// - Creation-fee of bob's account.
 		let mut balance_alice = (100 - 69) * DOLLARS;
 
-		let base_weight = ExtrinsicBaseWeight::get();
+		let length = xt.clone().encode().len();
+		let base_weight =
+			frame_system::Pallet::<Runtime>::base_extrinsic_weight(DispatchClass::Normal, length);
 		let base_fee = IdentityFee::<Balance>::weight_to_fee(&base_weight);
 
-		let length_fee = TransactionByteFee::get() * (xt.clone().encode().len() as Balance);
+		let length_fee = TransactionByteFee::get() * (length as Balance);
 		balance_alice -= length_fee;
 
 		let mut info = default_transfer_call().get_dispatch_info();

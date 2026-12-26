@@ -85,7 +85,7 @@ pub(crate) struct RpcSettings {
 	pub(crate) max_payload_in_mb: u32,
 	pub(crate) max_payload_out_mb: u32,
 	pub(crate) max_subscriptions_per_connection: u32,
-	pub(crate) max_buffer_capacity_per_connection: u32,
+	pub(crate) max_buffer_capacity_per_connection: NonZeroU32,
 	pub(crate) rpc_methods: RpcMethods,
 	pub(crate) rate_limit: Option<NonZeroU32>,
 	pub(crate) rate_limit_trust_proxy_headers: bool,
@@ -110,7 +110,7 @@ pub struct RpcEndpoint {
 	/// Maximum number of subscriptions per connection.
 	pub max_subscriptions_per_connection: u32,
 	/// Maximum buffer capacity per connection.
-	pub max_buffer_capacity_per_connection: u32,
+	pub max_buffer_capacity_per_connection: NonZeroU32,
 	/// Rate limit per minute.
 	pub rate_limit: Option<NonZeroU32>,
 	/// Whether to trust proxy headers for rate limiting.
@@ -176,8 +176,13 @@ pub(crate) struct Listener {
 
 impl Listener {
 	/// Accepts a new connection.
+	///
+	/// Sets `TCP_NODELAY` on the accepted socket, disabling Nagle's algorithm.
 	pub(crate) async fn accept(&mut self) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
 		let (sock, remote_addr) = self.listener.accept().await?;
+		if let Err(err) = sock.set_nodelay(true) {
+			log::debug!(target: "rpc", "Failed to set TCP_NODELAY for {remote_addr}: {err:?}");
+		}
 		Ok((sock, remote_addr))
 	}
 
@@ -316,6 +321,33 @@ mod tests {
 
 	fn request() -> http::Request<HttpBody> {
 		HttpRequest::builder().body(HttpBody::empty()).unwrap()
+	}
+
+	#[tokio::test]
+	async fn accepted_connections_have_tcp_nodelay_set() {
+		let endpoint = RpcEndpoint {
+			listen_addr: ([127, 0, 0, 1], 0).into(),
+			batch_config: BatchRequestConfig::Disabled,
+			max_connections: 1,
+			max_payload_in_mb: 1,
+			max_payload_out_mb: 1,
+			max_subscriptions_per_connection: 1,
+			max_buffer_capacity_per_connection: NonZeroU32::MIN,
+			rate_limit: None,
+			rate_limit_trust_proxy_headers: false,
+			rate_limit_whitelisted_ips: Vec::new(),
+			cors: None,
+			rpc_methods: RpcMethods::Auto,
+			is_optional: false,
+			retry_random_port: false,
+		};
+
+		let mut listener =
+			endpoint.bind().await.expect("binding a loopback port is allowed in tests");
+		let _client = tokio::net::TcpStream::connect(listener.local_addr()).await.unwrap();
+
+		let (accepted, _) = listener.accept().await.unwrap();
+		assert!(accepted.nodelay().unwrap(), "the accepted connection has TCP_NODELAY set");
 	}
 
 	#[test]

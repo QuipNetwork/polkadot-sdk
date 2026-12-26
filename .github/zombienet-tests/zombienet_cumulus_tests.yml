@@ -171,6 +171,19 @@
   test-filter: "zombie_ci::storage_chain::parachain_tip_sync_with_renewals::parachain_tip_sync_with_renewals_test"
   cumulus-image: "polkadot-parachain-debug"
 
+- job-name: "zombienet-cumulus-0038-statement_store_late_joiner_receives_backlog"
+  test-filter: "zombie_ci::statement_store::integration_dht::late_joiner_receives_backlog"
+  runner-type: "default"
+  cumulus-image: "test-parachain"
+
+- job-name: "zombienet-cumulus-0039-validator_collators"
+  test-filter: "zombie_ci::validator_collators::flow::validator_collators_on_asset_hub_and_people"
+  cumulus-image: "polkadot-parachain-debug"
+
+- job-name: "zombienet-cumulus-0040-validator_collators_scale"
+  test-filter: "zombie_ci::validator_collators::scale::rotation_to_a_polkadot_sized_authority_list_on_asset_hub_and_people"
+  cumulus-image: "polkadot-parachain-debug"
+
 - job-name: "zombienet-cumulus-0041-rpc_collator_switches_back_to_preferred_rpc_node"
   test-filter: "zombie_ci::rpc_collator_build_blocks::rpc_collator_switches_back_to_preferred_rpc_node"
   cumulus-image: "test-parachain"

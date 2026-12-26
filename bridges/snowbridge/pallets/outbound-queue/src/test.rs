@@ -74,7 +74,7 @@ fn commit_exits_early_if_no_processed_messages() {
 #[test]
 fn process_message_yields_on_max_messages_per_block() {
 	new_tester().execute_with(|| {
-		for _ in 0..<Test as Config>::MaxMessagesPerBlock::get() {
+		for _ in 0u32..<Test as Config>::MaxMessagesPerBlock::get() {
 			MessageLeaves::<Test>::append(H256::zero())
 		}
 

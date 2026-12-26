@@ -1,7 +1,7 @@
 # Reusable workflow to set various useful variables
 # and to perform checks and generate conditions for other workflows.
-# Currently it checks if any Rust (build-related) file is changed
-# and if the current (caller) workflow file is changed.
+# Currently it checks if any Rust (build-related) file is changed, or if the
+# caller workflow or any shared CI input it depends on is changed.
 # Example:
 #
 # jobs:
@@ -20,8 +20,6 @@ on:
     outputs:
       changes_rust:
         value: ${{ jobs.preflight.outputs.changes_rust }}
-      changes_currentWorkflow:
-        value: ${{ jobs.preflight.outputs.changes_currentWorkflow }}
 
       IMAGE:
         value: ${{ jobs.preflight.outputs.IMAGE }}
@@ -71,8 +69,13 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     outputs:
-      changes_rust: ${{ steps.set_changes.outputs.rust_any_changed || steps.set_changes.outputs.currentWorkflow_any_changed }}
-      changes_currentWorkflow: ${{ steps.set_changes.outputs.currentWorkflow_any_changed }}
+      # Compare action output strings explicitly and emit an empty value for false,
+      # so existing consuming conditions can keep using truthiness.
+      # Scheduled and manual runs have no diff, so they always count as changed.
+      changes_rust: >-
+        ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+             steps.set_changes.outputs.rust_any_changed == 'true' ||
+             steps.set_changes.outputs.sharedCi_any_changed == 'true') && 'true' || '' }}
 
       IMAGE: ${{ steps.set_image.outputs.IMAGE }}
 
@@ -91,7 +94,7 @@ jobs:
       COMMIT_SHA_SHORT: ${{ steps.set_vars.outputs.COMMIT_SHA_SHORT }}
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       #
       # Set changes
@@ -101,7 +104,6 @@ jobs:
         shell: bash
         run: |
           echo "currentWorkflowFile=$(echo ${{ github.workflow_ref }} | sed -nE "s/.*(\.github\/workflows\/[a-zA-Z0-9_-]*\.y[a]?ml)@refs.*/\1/p")" >> $GITHUB_OUTPUT
-          echo "currentActionDir=$(echo ${{ github.action_path }} | sed -nE "s/.*(\.github\/actions\/[a-zA-Z0-9_-]*)/\1/p")" >> $GITHUB_OUTPUT
 
       - name: Set changes
         id: set_changes
@@ -112,10 +114,19 @@ jobs:
               - '**/*'
               - '!.github/**/*'
               - '!prdoc/**/*'
-              - '!docs/**/*'
-            currentWorkflow:
+              - '!docs/**/*.md'
+              - '!docs/**/*.mmd'
+              - '!docs/**/*.png'
+            # The caller workflow itself, plus the shared CI inputs every
+            # guarded job depends on. Excluded from `rust` by '!.github/**/*'.
+            sharedCi:
               - '${{ steps.current_file.outputs.currentWorkflowFile }}'
               - '.github/workflows/reusable-preflight.yml'
+              - '.github/workflows/reusable-isdraft.yml'
+              - '.github/env'
+              - '.github/actions/**/*'
+              - '.github/scripts/**/*'
+              - '.github/workflows/runtimes-matrix.json'
 
       #
       # Set image
@@ -181,7 +192,7 @@ jobs:
     container:
       image: ${{ needs.preflight.outputs.IMAGE }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Info rust
         run: |

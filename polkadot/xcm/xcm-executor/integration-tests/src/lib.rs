@@ -71,65 +71,44 @@ fn basic_buy_fees_message_executes() {
 }
 
 #[test]
-fn transact_recursion_limit_works() {
+fn transact_nesting_is_limited_by_decode_depth() {
 	sp_tracing::try_init_simple();
 	let client = TestClientBuilder::new().build();
 
-	let base_xcm = |call: polkadot_test_runtime::RuntimeCall| {
-		Xcm(vec![
-			WithdrawAsset((Here, 1_000).into()),
-			BuyExecution { fees: (Here, 1).into(), weight_limit: Unlimited },
-			Transact {
-				origin_kind: OriginKind::Native,
-				call: call.encode().into(),
-				fallback_max_weight: None,
-			},
-		])
-	};
-	let mut call: Option<polkadot_test_runtime::RuntimeCall> = None;
-	// set up transacts with recursive depth of 11
-	for depth in (1..12).rev() {
-		let mut msg;
-		match depth {
-			// this one should fail with `XcmError::ExceedsStackLimit`
-			11 => {
-				msg = Xcm(vec![ClearOrigin]);
-			},
-			// this one checks that the inner one (depth 11) fails as expected,
-			// itself should not fail => should have outcome == Complete
-			10 => {
-				let inner_call = call.take().unwrap();
-				let expected_transact_status =
-					sp_runtime::DispatchError::Module(sp_runtime::ModuleError {
-						index: 27,
-						error: [28, 0, 40, 0], // ExceedsStackLimit
-						message: Some("LocalExecutionIncompleteWithError"),
-					})
-					.encode()
-					.into();
-				msg = base_xcm(inner_call);
-				msg.inner_mut().push(ExpectTransactStatus(expected_transact_status));
-			},
-			// these are the outer 9 calls that expect `ExpectTransactStatus(Success)`
-			d if d >= 1 && d <= 9 => {
-				let inner_call = call.take().unwrap();
-				msg = base_xcm(inner_call);
-				msg.inner_mut().push(ExpectTransactStatus(MaybeErrorCode::Success));
-			},
-			_ => unreachable!(),
-		}
+	let execute = |mut msg: Xcm<polkadot_test_runtime::RuntimeCall>| {
 		let max_weight =
 			<XcmConfig as xcm_executor::Config>::Weigher::weight(&mut msg, Weight::MAX).unwrap();
-		call = Some(polkadot_test_runtime::RuntimeCall::Xcm(pallet_xcm::Call::execute {
-			message: Box::new(VersionedXcm::from(msg.clone())),
+		polkadot_test_runtime::RuntimeCall::Xcm(pallet_xcm::Call::execute {
+			message: Box::new(VersionedXcm::from(msg)),
 			max_weight,
-		}));
-	}
+		})
+	};
+	// `pallet_xcm::execute` calls nested `depth` times through `Transact`.
+	let nested_execute = |depth| {
+		(1..depth).fold(execute(Xcm(vec![ClearOrigin])), |call, _| {
+			execute(Xcm(vec![
+				WithdrawAsset((Here, 1_000).into()),
+				BuyExecution { fees: (Here, 1).into(), weight_limit: Unlimited },
+				Transact {
+					origin_kind: OriginKind::Native,
+					call: call.encode().into(),
+					fallback_max_weight: None,
+				},
+				ExpectTransactStatus(MaybeErrorCode::Success),
+			]))
+		})
+	};
 
 	let mut block_builder = client.init_polkadot_block_builder();
 
-	let execute = construct_extrinsic(&client, call.unwrap(), sp_keyring::Sr25519Keyring::Alice, 0);
+	// The outer XCM uses one level of `MAX_XCM_DECODE_DEPTH`, every nested one two more for its
+	// `Box` and its instructions. So 6 nested calls need 11 levels.
+	let too_deep =
+		construct_extrinsic(&client, nested_execute(6), sp_keyring::Sr25519Keyring::Alice, 0);
+	assert!(block_builder.push_polkadot_extrinsic(too_deep).is_err());
 
+	let execute =
+		construct_extrinsic(&client, nested_execute(5), sp_keyring::Sr25519Keyring::Alice, 0);
 	block_builder.push_polkadot_extrinsic(execute).expect("pushes extrinsic");
 
 	let block = block_builder.build().expect("Finalizes the block").block;
@@ -140,7 +119,7 @@ fn transact_recursion_limit_works() {
 
 	client.state_at(block_hash).expect("state should exist").inspect_state(|| {
 		let events = polkadot_test_runtime::System::events();
-		// verify 10 pallet_xcm calls were successful
+		// verify 5 pallet_xcm calls were successful
 		assert_eq!(
 			polkadot_test_runtime::System::events()
 				.iter()
@@ -151,7 +130,7 @@ fn transact_recursion_limit_works() {
 					}),
 				))
 				.count(),
-			10
+			5
 		);
 		// verify transaction fees have been paid
 		assert!(events.iter().any(|r| matches!(
@@ -381,16 +360,17 @@ fn deposit_reserve_asset_works_for_any_xcm_sender() {
 		construct_extrinsic(
 			&client,
 			polkadot_test_runtime::RuntimeCall::Sudo(pallet_sudo::Call::sudo {
-				call: Box::new(polkadot_test_runtime::RuntimeCall::System(
-					frame_system::Call::set_storage {
+				call: Box::new(
+					polkadot_test_runtime::RuntimeCall::System(frame_system::Call::set_storage {
 						items: vec![(
 							polkadot_runtime_parachains::paras::Heads::<
 								polkadot_test_runtime::Runtime,
 							>::hashed_key_for(2000u32),
 							vec![1, 2, 3],
 						)],
-					},
-				)),
+					})
+					.into(),
+				),
 			}),
 			sp_keyring::Sr25519Keyring::Alice,
 			0,

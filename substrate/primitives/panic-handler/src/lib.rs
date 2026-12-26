@@ -22,7 +22,7 @@
 //! given URL.
 //!
 //! By default, the panic handler aborts the process by calling [`std::process::exit`]. This can
-//! temporarily be disabled by using an [`AbortGuard`].
+//! temporarily be disabled by using an [`AbortGuard`] or [`abort_on_unwind`].
 //!
 //! The thread name and the panic message are written with their control characters escaped, by
 //! the rules in [`escape`].
@@ -32,15 +32,26 @@ pub mod escape;
 use backtrace::Backtrace;
 use escape::Escaped;
 use std::{
+	any::Any,
 	cell::Cell,
+	fmt,
 	io::{self, Write},
 	marker::PhantomData,
-	panic::{self, PanicHookInfo},
+	panic::{self, PanicHookInfo, UnwindSafe},
+	sync::{Arc, Mutex, PoisonError},
 	thread,
+	time::{Duration, Instant},
 };
+
+/// Minimum interval between the summaries of possibly caught panics at the same location.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Locations with their own summary rate limit, the rest share one.
+const MAX_SUMMARY_LOCATIONS: usize = 32;
 
 thread_local! {
 	static ON_PANIC: Cell<OnPanic> = Cell::new(OnPanic::Abort);
+	static DEFERRED_REPORT: Cell<Option<Box<PanicReport>>> = const { Cell::new(None) };
 }
 
 /// Panic action.
@@ -50,6 +61,8 @@ enum OnPanic {
 	Abort,
 	/// Unwind when panic occurs.
 	Unwind,
+	/// Unwind, printing only a summary and deferring the full panic report.
+	DeferReport,
 	/// Always unwind even if someone changes strategy to Abort afterwards.
 	NeverAbort,
 }
@@ -61,11 +74,8 @@ enum OnPanic {
 /// The `bug_url` parameter is an invitation for users to visit that URL to submit a bug report
 /// in the case where a panic happens.
 pub fn set(bug_url: &str, version: &str) {
-	panic::set_hook(Box::new({
-		let version = version.to_string();
-		let bug_url = bug_url.to_string();
-		move |c| panic_hook(c, &bug_url, &version)
-	}));
+	let context = Arc::new(ReportContext { url: bug_url.to_owned(), version: version.to_owned() });
+	panic::set_hook(Box::new(move |info| panic_hook(info, &context)));
 }
 
 macro_rules! ABOUT_PANIC {
@@ -83,7 +93,7 @@ fn set_abort(on_panic: OnPanic) -> OnPanic {
 	ON_PANIC.with(|val| {
 		let prev = val.get();
 		match prev {
-			OnPanic::Abort | OnPanic::Unwind => val.set(on_panic),
+			OnPanic::Abort | OnPanic::Unwind | OnPanic::DeferReport => val.set(on_panic),
 			OnPanic::NeverAbort => (),
 		}
 		prev
@@ -105,23 +115,27 @@ pub struct AbortGuard {
 }
 
 impl AbortGuard {
+	fn new(action: OnPanic) -> Self {
+		Self { previous_val: set_abort(action), _not_send: PhantomData }
+	}
+
 	/// Create a new guard. While the guard is alive, panics that happen in the current thread will
 	/// unwind the stack (unless another guard is created afterwards).
 	pub fn force_unwind() -> AbortGuard {
-		AbortGuard { previous_val: set_abort(OnPanic::Unwind), _not_send: PhantomData }
+		Self::new(OnPanic::Unwind)
 	}
 
 	/// Create a new guard. While the guard is alive, panics that happen in the current thread will
 	/// abort the process (unless another guard is created afterwards).
 	pub fn force_abort() -> AbortGuard {
-		AbortGuard { previous_val: set_abort(OnPanic::Abort), _not_send: PhantomData }
+		Self::new(OnPanic::Abort)
 	}
 
 	/// Create a new guard. While the guard is alive, panics that happen in the current thread will
 	/// **never** abort the process (even if `AbortGuard::force_abort()` guard will be created
 	/// afterwards).
 	pub fn never_abort() -> AbortGuard {
-		AbortGuard { previous_val: set_abort(OnPanic::NeverAbort), _not_send: PhantomData }
+		Self::new(OnPanic::NeverAbort)
 	}
 }
 
@@ -131,51 +145,272 @@ impl Drop for AbortGuard {
 	}
 }
 
-/// Function being called when a panic happens.
-fn panic_hook(info: &PanicHookInfo, report_url: &str, version: &str) {
-	let location = info.location();
-	let file = location.as_ref().map(|l| l.file()).unwrap_or("<unknown>");
-	let line = location.as_ref().map(|l| l.line()).unwrap_or(0);
+struct DeferredPanicReport {
+	previous_report: Option<Box<PanicReport>>,
+	_abort: AbortGuard,
+}
 
-	let msg = match info.payload().downcast_ref::<&'static str>() {
-		Some(s) => *s,
-		None => match info.payload().downcast_ref::<String>() {
-			Some(s) => &s[..],
-			None => "Box<Any>",
-		},
+impl DeferredPanicReport {
+	fn enter() -> Self {
+		Self {
+			previous_report: DEFERRED_REPORT.take(),
+			_abort: AbortGuard::new(OnPanic::DeferReport),
+		}
+	}
+}
+
+impl Drop for DeferredPanicReport {
+	fn drop(&mut self) {
+		DEFERRED_REPORT.set(self.previous_report.take());
+	}
+}
+
+/// Run `f`, reporting panics caught inside it with a single rate-limited line instead of the full
+/// report.
+///
+/// A panic that escapes `f` prints the full report and exits the process, even if the hook isn't
+/// [`set`]. A panic that aborts the process without unwinding, like one in a destructor during
+/// unwinding, is only reported with that line.
+///
+/// When built with `panic = "abort"`, `f` is called with the hook left as is.
+pub fn abort_on_unwind<T>(f: impl FnOnce() -> T + UnwindSafe) -> T {
+	// Nothing can be caught, so the hook must print the full report.
+	if cfg!(panic = "abort") {
+		return f();
+	}
+
+	// The payload is kept until the exit: its destructor may panic.
+	let (payload, report) = {
+		let _scope = DeferredPanicReport::enter();
+		match panic::catch_unwind(f) {
+			Ok(value) => return value,
+			Err(payload) => (payload, DEFERRED_REPORT.take()),
+		}
 	};
 
+	// `None` if the hook has printed the report itself or isn't installed.
+	let reported = report.map(|mut report| {
+		report.print();
+		report.message
+	});
+	// A payload re-raised with `resume_unwind` skips the hook, leaving the report of another panic.
+	let escaped = panic_message(&*payload);
+	if reported.as_deref() != Some(escaped) {
+		let _ = writeln!(io::stderr(), "Escaped panic payload: '{}'", Escaped(escaped));
+	}
+	std::process::exit(1)
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+	payload
+		.downcast_ref::<&str>()
+		.copied()
+		.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+		.unwrap_or("Box<Any>")
+}
+
+/// Report of a panic that may still be caught.
+struct PanicReport {
+	context: Arc<ReportContext>,
+	backtrace: Backtrace,
+	message: String,
+	file: String,
+	line: u32,
+}
+
+impl PanicReport {
+	fn print(&mut self) {
+		self.backtrace.resolve();
+		self.context.print(&self.backtrace, &self.message, &self.file, self.line);
+	}
+}
+
+struct ReportContext {
+	url: String,
+	version: String,
+}
+
+impl ReportContext {
+	fn print(&self, backtrace: &Backtrace, message: &str, file: &str, line: u32) {
+		let mut stderr = io::stderr();
+
+		let _ = writeln!(stderr);
+		let _ = writeln!(stderr, "====================");
+		let _ = writeln!(stderr);
+		let _ = writeln!(stderr, "Version: {}", self.version);
+		let _ = writeln!(stderr);
+		let _ = writeln!(stderr, "{:?}", backtrace);
+		let _ = writeln!(stderr);
+		print_summary(&mut stderr, message, file, line, "");
+		let _ = writeln!(stderr, ABOUT_PANIC!(), self.url);
+	}
+}
+
+/// Print the one-line panic summary, followed by `note`.
+///
+/// Written under a single stderr lock, for concurrent panics not to split the line.
+fn print_summary(
+	out: &mut impl Write,
+	message: &str,
+	file: &str,
+	line: u32,
+	note: impl fmt::Display,
+) {
 	let thread = thread::current();
 	let name = thread.name().unwrap_or("<unnamed>");
 
-	let backtrace = Backtrace::new();
-
-	let mut stderr = io::stderr();
-
-	let _ = writeln!(stderr);
-	let _ = writeln!(stderr, "====================");
-	let _ = writeln!(stderr);
-	let _ = writeln!(stderr, "Version: {}", version);
-	let _ = writeln!(stderr);
-	let _ = writeln!(stderr, "{:?}", backtrace);
-	let _ = writeln!(stderr);
 	// The thread name and the message may come from anywhere; escape their control characters
 	// so they can't forge lines or drive the terminal. The handler's own newlines stay.
 	let _ = writeln!(
-		stderr,
-		"Thread '{}' panicked at '{}', {}:{}",
+		out,
+		"Thread '{}' panicked at '{}', {}:{}{}",
 		Escaped(name),
-		Escaped(msg),
+		Escaped(message),
 		file,
-		line
+		line,
+		note
 	);
+}
 
-	let _ = writeln!(stderr, ABOUT_PANIC!(), report_url);
-	ON_PANIC.with(|val| {
-		if val.get() == OnPanic::Abort {
-			::std::process::exit(1);
+/// Rate limit of the summaries of possibly caught panics, which may be frequent.
+///
+/// Applied per panic location, for a frequent panic not to hide the others.
+struct SummaryLimiter {
+	locations: Vec<LocationLimit>,
+	/// Limit of the locations that don't fit into `locations`.
+	shared: SummaryLimit,
+}
+
+struct LocationLimit {
+	file: String,
+	line: u32,
+	limit: SummaryLimit,
+}
+
+struct SummaryLimit {
+	last_summary: Option<Instant>,
+	/// Summaries suppressed since the last one.
+	suppressed: u64,
+}
+
+/// Summary let through by [`SummaryLimiter`].
+#[derive(Debug, PartialEq)]
+struct AllowedSummary {
+	/// Summaries suppressed by the same limit since the previous one.
+	suppressed: u64,
+	/// Whether the limit is shared by multiple locations.
+	shared: bool,
+}
+
+/// The note on the suppressed summaries, empty if there are none.
+impl fmt::Display for AllowedSummary {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.suppressed == 0 {
+			return Ok(());
 		}
-	})
+
+		let locations = if self.shared { "other locations" } else { "this location" };
+		write!(f, " ({} more at {} since the previous summary)", self.suppressed, locations)
+	}
+}
+
+impl SummaryLimit {
+	const fn new() -> Self {
+		Self { last_summary: None, suppressed: 0 }
+	}
+
+	fn is_limiting(&self, now: Instant) -> bool {
+		self.last_summary
+			.is_some_and(|last_summary| now.duration_since(last_summary) < SUMMARY_INTERVAL)
+	}
+
+	/// Record a panic, returning the number of suppressed summaries if a new one is due.
+	fn record(&mut self, now: Instant) -> Option<u64> {
+		if self.is_limiting(now) {
+			self.suppressed += 1;
+			return None;
+		}
+
+		self.last_summary = Some(now);
+		Some(std::mem::take(&mut self.suppressed))
+	}
+}
+
+impl SummaryLimiter {
+	const fn new() -> Self {
+		Self { locations: Vec::new(), shared: SummaryLimit::new() }
+	}
+
+	/// Record a panic, returning `None` if its summary must be suppressed.
+	fn record(&mut self, file: &str, line: u32, now: Instant) -> Option<AllowedSummary> {
+		let allowed = |suppressed| AllowedSummary { suppressed, shared: false };
+
+		if let Some(location) = self
+			.locations
+			.iter_mut()
+			.find(|location| location.line == line && location.file == file)
+		{
+			return location.limit.record(now).map(allowed);
+		}
+
+		if self.locations.len() >= MAX_SUMMARY_LOCATIONS {
+			// Only loses the counts of suppressed summaries.
+			self.locations.retain(|location| location.limit.is_limiting(now));
+		}
+		if self.locations.len() >= MAX_SUMMARY_LOCATIONS {
+			return self
+				.shared
+				.record(now)
+				.map(|suppressed| AllowedSummary { suppressed, shared: true });
+		}
+
+		let mut limit = SummaryLimit::new();
+		let suppressed = limit.record(now);
+		self.locations.push(LocationLimit { file: file.to_owned(), line, limit });
+		suppressed.map(allowed)
+	}
+}
+
+/// Print the rate-limited summary of a possibly caught panic.
+fn print_limited_summary(message: &str, file: &str, line: u32) {
+	static LIMITER: Mutex<SummaryLimiter> = Mutex::new(SummaryLimiter::new());
+
+	let allowed =
+		LIMITER
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.record(file, line, Instant::now());
+	if let Some(allowed) = allowed {
+		print_summary(&mut io::stderr(), message, file, line, allowed);
+	}
+}
+
+fn panic_hook(info: &PanicHookInfo, context: &Arc<ReportContext>) {
+	let (file, line) = info
+		.location()
+		.map_or(("<unknown>", 0), |location| (location.file(), location.line()));
+	let message = panic_message(info.payload());
+	let action = ON_PANIC.get();
+
+	if action == OnPanic::DeferReport {
+		// The only report of a panic that is caught, or that aborts the process without unwinding.
+		print_limited_summary(message, file, line);
+		DEFERRED_REPORT.set(Some(Box::new(PanicReport {
+			context: Arc::clone(context),
+			backtrace: Backtrace::new_unresolved(),
+			message: message.to_owned(),
+			file: file.to_owned(),
+			line,
+		})));
+		return;
+	}
+
+	// Must not be mistaken for the report of this panic.
+	let _ = DEFERRED_REPORT.try_with(|report| report.set(None));
+	context.print(&Backtrace::new(), message, file, line);
+	if action == OnPanic::Abort {
+		std::process::exit(1);
+	}
 }
 
 #[cfg(test)]
@@ -211,9 +446,15 @@ mod tests {
 				.output()
 				.unwrap();
 
-			assert!(output.status.success());
 			Some(output)
 		}
+	}
+
+	/// Only present in the full report.
+	const FULL_REPORT: &str = "Version: 1.2.3";
+
+	fn stderr(output: &std::process::Output) -> String {
+		String::from_utf8_lossy(&output.stderr).into_owned()
 	}
 
 	/// Payloads that must reach stderr only in escaped form, with their expected spelling.
@@ -315,6 +556,232 @@ mod tests {
 				assert!(line.starts_with(&expected), "expected {expected:?} in {line:?}");
 			}
 			assert_no_raw_controls(&stderr, &panic_lines);
+		}
+	}
+
+	/// The payload line of `abort_on_unwind` (a re-raised payload the hook never reported) and
+	/// the deferred summary of a caught panic both escape control characters.
+	#[test]
+	fn control_characters_are_escaped_in_the_escaped_payload_and_the_summary() {
+		let raw: String = PAYLOADS.iter().map(|(raw, _)| *raw).collect::<Vec<_>>().join("|");
+		let escaped: String =
+			PAYLOADS.iter().map(|(_, escaped)| *escaped).collect::<Vec<_>>().join("|");
+		let output = run_test_in_another_process(
+			"control_characters_are_escaped_in_the_escaped_payload_and_the_summary",
+			|| {
+				set("test", "1.2.3");
+				abort_on_unwind::<()>(move || {
+					let first = panic::catch_unwind::<_, ()>(move || {
+						panic!("$$START$${raw}$$END$$");
+					})
+					.unwrap_err();
+					let _ = panic::catch_unwind::<_, ()>(|| panic!("second"));
+					panic::resume_unwind(first);
+				});
+			},
+		);
+
+		if let Some(output) = output {
+			assert_eq!(output.status.code(), Some(1));
+			let stderr = stderr(&output);
+			let expected = format!("Escaped panic payload: '$$START$${escaped}$$END$$'");
+			assert!(stderr.contains(&expected), "expected {expected:?} in {stderr:?}");
+			let summary = format!("panicked at '$$START$${escaped}$$END$$', ");
+			assert!(stderr.contains(&summary), "expected {summary:?} in {stderr:?}");
+			let panic_lines: Vec<_> = stderr
+				.lines()
+				.filter(|line| line.starts_with("Thread '") || line.starts_with("Escaped panic"))
+				.collect();
+			assert_no_raw_controls(&stderr, &panic_lines);
+		}
+	}
+
+	#[test]
+	fn caught_panic_prints_summary_only() {
+		let output = run_test_in_another_process("caught_panic_prints_summary_only", || {
+			set("test", "1.2.3");
+			abort_on_unwind(|| {
+				assert!(panic::catch_unwind::<_, ()>(|| panic!("caught")).is_err());
+			});
+		});
+
+		if let Some(output) = output {
+			assert!(output.status.success());
+			let stderr = stderr(&output);
+			assert!(stderr.contains("panicked at 'caught'"));
+			assert!(stderr.contains("lib.rs:"));
+			assert!(!stderr.contains(FULL_REPORT));
+		}
+	}
+
+	#[test]
+	fn escaped_panic_prints_report_and_exits() {
+		let output = run_test_in_another_process("escaped_panic_prints_report_and_exits", || {
+			set("test", "1.2.3");
+			abort_on_unwind::<()>(|| panic!("escaped"));
+		});
+
+		if let Some(output) = output {
+			assert_eq!(output.status.code(), Some(1));
+			let stderr = stderr(&output);
+			assert_eq!(stderr.matches(FULL_REPORT).count(), 1);
+			assert!(stderr.contains("panicked at 'escaped'"));
+			assert!(!stderr.contains("Escaped panic payload"));
+		}
+	}
+
+	#[test]
+	fn escaped_panic_reported_by_hook_is_not_printed_twice() {
+		let output = run_test_in_another_process(
+			"escaped_panic_reported_by_hook_is_not_printed_twice",
+			|| {
+				set("test", "1.2.3");
+				let _guard = AbortGuard::never_abort();
+				abort_on_unwind::<()>(|| panic!("escaped"));
+			},
+		);
+
+		if let Some(output) = output {
+			assert_eq!(output.status.code(), Some(1));
+			assert_eq!(stderr(&output).matches(FULL_REPORT).count(), 1);
+		}
+	}
+
+	#[test]
+	fn reraised_payload_is_reported_next_to_last_panic() {
+		let output =
+			run_test_in_another_process("reraised_payload_is_reported_next_to_last_panic", || {
+				set("test", "1.2.3");
+				abort_on_unwind::<()>(|| {
+					let first = panic::catch_unwind::<_, ()>(|| panic!("first")).unwrap_err();
+					let _ = panic::catch_unwind::<_, ()>(|| panic!("second"));
+					panic::resume_unwind(first);
+				});
+			});
+
+		if let Some(output) = output {
+			assert_eq!(output.status.code(), Some(1));
+			let stderr = stderr(&output);
+			// The full report is of the last panic seen by the hook.
+			assert_eq!(stderr.matches(FULL_REPORT).count(), 1);
+			assert_eq!(stderr.matches("panicked at 'second'").count(), 2);
+			assert_eq!(stderr.matches("panicked at 'first'").count(), 1);
+			assert!(stderr.contains("Escaped panic payload: 'first'"));
+		}
+	}
+
+	#[test]
+	fn summaries_are_limited_per_location() {
+		let mut limiter = SummaryLimiter::new();
+		let start = Instant::now();
+		let allowed = |suppressed| Some(AllowedSummary { suppressed, shared: false });
+
+		assert_eq!(limiter.record("a.rs", 1, start), allowed(0));
+		assert_eq!(limiter.record("a.rs", 1, start), None);
+		assert_eq!(limiter.record("a.rs", 1, start + SUMMARY_INTERVAL / 2), None);
+		// Other locations are not affected.
+		assert_eq!(limiter.record("a.rs", 2, start), allowed(0));
+		assert_eq!(limiter.record("b.rs", 1, start), allowed(0));
+		assert_eq!(limiter.record("a.rs", 1, start + SUMMARY_INTERVAL), allowed(2));
+	}
+
+	#[test]
+	fn locations_over_limit_share_summary_limit() {
+		let mut limiter = SummaryLimiter::new();
+		let start = Instant::now();
+		let allowed = |suppressed, shared| Some(AllowedSummary { suppressed, shared });
+
+		for line in 0..MAX_SUMMARY_LOCATIONS as u32 {
+			assert_eq!(limiter.record("a.rs", line, start), allowed(0, false));
+		}
+		assert_eq!(limiter.record("b.rs", 1, start), allowed(0, true));
+		assert_eq!(limiter.record("b.rs", 2, start), None);
+		assert_eq!(limiter.record("a.rs", 0, start), None);
+
+		// Locations that are no longer limited make room.
+		let later = start + SUMMARY_INTERVAL;
+		assert_eq!(limiter.record("b.rs", 2, later), allowed(0, false));
+		assert_eq!(limiter.record("b.rs", 2, later), None);
+	}
+
+	#[test]
+	fn summary_notes_suppressed_panics_on_same_line() {
+		let mut limiter = SummaryLimiter::new();
+		let start = Instant::now();
+		let mut summary = |now| {
+			limiter.record("file.rs", 1, now).map(|allowed| {
+				let mut out = Vec::new();
+				print_summary(&mut out, "message", "file.rs", 1, allowed);
+				String::from_utf8(out).unwrap()
+			})
+		};
+
+		let first = summary(start).unwrap();
+		assert!(first.ends_with("panicked at 'message', file.rs:1\n"));
+		assert_eq!(summary(start), None);
+		assert_eq!(summary(start), None);
+
+		let next = summary(start + SUMMARY_INTERVAL).unwrap();
+		assert!(next.ends_with("file.rs:1 (2 more at this location since the previous summary)\n"));
+		assert_eq!(next.lines().count(), 1);
+
+		// Nothing is left to note.
+		assert_eq!(summary(start + 2 * SUMMARY_INTERVAL), Some(first));
+	}
+
+	#[test]
+	fn summary_notes_panics_suppressed_by_shared_limit() {
+		let allowed = AllowedSummary { suppressed: 3, shared: true };
+
+		assert_eq!(allowed.to_string(), " (3 more at other locations since the previous summary)");
+	}
+
+	#[test]
+	fn caught_panic_summaries_are_rate_limited() {
+		let output = run_test_in_another_process("caught_panic_summaries_are_rate_limited", || {
+			set("test", "1.2.3");
+			abort_on_unwind(|| {
+				for _ in 0..5 {
+					assert!(panic::catch_unwind::<_, ()>(|| panic!("repeated")).is_err());
+				}
+				assert!(panic::catch_unwind::<_, ()>(|| panic!("other")).is_err());
+			});
+		});
+
+		if let Some(output) = output {
+			assert!(output.status.success());
+			let stderr = stderr(&output);
+			assert_eq!(stderr.matches("panicked at 'repeated'").count(), 1);
+			assert_eq!(stderr.matches("panicked at 'other'").count(), 1);
+			// Only noted by the next summary of the location.
+			assert!(!stderr.contains("since the previous summary"));
+		}
+	}
+
+	#[test]
+	fn non_unwinding_panic_prints_summary() {
+		struct PanicOnDrop;
+
+		impl Drop for PanicOnDrop {
+			fn drop(&mut self) {
+				panic!("in destructor");
+			}
+		}
+
+		let output = run_test_in_another_process("non_unwinding_panic_prints_summary", || {
+			set("test", "1.2.3");
+			abort_on_unwind::<()>(|| {
+				let _panic_on_drop = PanicOnDrop;
+				panic!("first");
+			});
+		});
+
+		if let Some(output) = output {
+			// Aborted by the runtime: a panic in a destructor during unwinding can't unwind.
+			assert!(!output.status.success());
+			let stderr = stderr(&output);
+			assert!(stderr.contains("panicked at 'first'"));
+			assert!(stderr.contains("panicked at 'in destructor'"));
 		}
 	}
 }

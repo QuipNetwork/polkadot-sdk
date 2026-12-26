@@ -65,6 +65,43 @@ fn fixed_rate_of_fungible_should_work() {
 }
 
 #[test]
+fn fixed_rate_of_fungible_should_not_refund_less_than_one_unit() {
+	parameter_types! {
+		// One unit buys 1_000_000 ps of ref time or 1 MB / 1_000 of proof size.
+		pub static WeightPrice: (AssetId, u128, u128) = (Here.into(), 1_000_000, 1_000);
+	}
+
+	let mut trader = FixedRateOfFungible::<WeightPrice, ()>::new();
+	let ctx = XcmContext { origin: None, message_id: XcmHash::default(), topic: None };
+
+	assert_eq!(
+		trader.buy_weight(
+			Weight::from_parts(WEIGHT_REF_TIME_PER_SECOND, WEIGHT_PROOF_SIZE_PER_MB),
+			asset_to_holding(fungible_multi_asset(Here.into(), 1_001_000)),
+			&ctx,
+		),
+		Ok(assets_to_holding(vec![])),
+	);
+	// Worth less than one unit, so nothing is refunded.
+	assert_eq!(trader.refund_weight(Weight::from_parts(999_999, 0), &ctx), None);
+	assert_eq!(trader.refund_weight(Weight::from_parts(0, 1_048), &ctx), None);
+	// Worth exactly one unit.
+	assert_eq!(
+		trader.refund_weight(Weight::from_parts(1_000_000, 0), &ctx),
+		Some(asset_to_holding(fungible_multi_asset(Here.into(), 1))),
+	);
+	assert_eq!(
+		trader.refund_weight(Weight::from_parts(0, 1_049), &ctx),
+		Some(asset_to_holding(fungible_multi_asset(Here.into(), 1))),
+	);
+	// A quote can be 0.
+	assert_eq!(
+		trader.quote_weight(Weight::from_parts(1, 0), Here.into(), &ctx),
+		Ok(Asset { id: Here.into(), fun: Fungible(0) }),
+	);
+}
+
+#[test]
 fn errors_should_return_unused_weight() {
 	// we'll let them have message execution for free.
 	AllowUnpaidFrom::set(vec![Here.into()]);
@@ -316,4 +353,106 @@ fn weight_trader_tuple_should_work() {
 	);
 	// and no refund
 	assert_eq!(traders.refund_weight(Weight::from_parts(2, 2), &ctx), None);
+}
+
+/// A fee of 1 per unit of ref time plus 1 per unit of proof size.
+fn linear_fee(weight: &Weight) -> Result<u128, ()> {
+	Ok(weight.ref_time() as u128 + weight.proof_size() as u128)
+}
+
+/// A fee of the larger of the ref time and proof size, 1 per unit.
+fn max_fee(weight: &Weight) -> Result<u128, ()> {
+	Ok(weight.ref_time().max(weight.proof_size()) as u128)
+}
+
+#[test]
+fn weight_refund_with_linear_fee_refunds_the_fee_of_the_surplus() {
+	let weight_held = Weight::from_parts(100, 50);
+	let surplus = Weight::from_parts(30, 20);
+	assert_eq!(
+		weight_refund(weight_held, surplus, 150u128, linear_fee),
+		Ok(WeightRefund { amount: 50, remaining_weight: Weight::from_parts(70, 30) }),
+	);
+	assert_eq!(linear_fee(&surplus), Ok(50));
+}
+
+#[test]
+fn weight_refund_with_max_fee_keeps_the_fee_of_the_weight_held() {
+	let weight_held = Weight::from_parts(100, 50);
+	// The surplus is only in proof size, which does not set the fee: nothing is refunded.
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(0, 40), 100u128, max_fee),
+		Ok(WeightRefund { amount: 0, remaining_weight: Weight::from_parts(100, 10) }),
+	);
+	// The fee of the surplus alone would refund 40.
+	assert_eq!(max_fee(&Weight::from_parts(0, 40)), Ok(40));
+	// The surplus in ref time sets the fee: the trader keeps `max(40, 10) = 40`.
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(60, 40), 100u128, max_fee),
+		Ok(WeightRefund { amount: 60, remaining_weight: Weight::from_parts(40, 10) }),
+	);
+}
+
+#[test]
+fn weight_refund_caps_the_surplus_by_the_weight_held_per_dimension() {
+	let weight_held = Weight::from_parts(100, 50);
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(30, 500), 150u128, linear_fee),
+		Ok(WeightRefund { amount: 80, remaining_weight: Weight::from_parts(70, 0) }),
+	);
+	assert_eq!(
+		weight_refund(weight_held, Weight::MAX, 150u128, linear_fee),
+		Ok(WeightRefund { amount: 150, remaining_weight: Weight::zero() }),
+	);
+}
+
+#[test]
+fn weight_refund_of_no_surplus_is_zero() {
+	let weight_held = Weight::from_parts(100, 50);
+	let failing_fee = |_: &Weight| -> Result<u128, ()> { Err(()) };
+	assert_eq!(
+		weight_refund(weight_held, Weight::zero(), 150u128, failing_fee),
+		Ok(WeightRefund { amount: 0, remaining_weight: weight_held }),
+	);
+	assert_eq!(
+		weight_refund(Weight::zero(), Weight::from_parts(10, 10), 0u128, failing_fee),
+		Ok(WeightRefund { amount: 0, remaining_weight: Weight::zero() }),
+	);
+}
+
+#[test]
+fn weight_refund_is_capped_by_the_fee_held() {
+	let weight_held = Weight::from_parts(100, 50);
+	// The fee held is below `fee(weight_held) = 150`: the trader keeps `fee(70, 30) = 100`.
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(30, 20), 120u128, linear_fee),
+		Ok(WeightRefund { amount: 20, remaining_weight: Weight::from_parts(70, 30) }),
+	);
+	// The fee held is below the fee kept: nothing is refunded.
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(30, 20), 90u128, linear_fee),
+		Ok(WeightRefund { amount: 0, remaining_weight: Weight::from_parts(70, 30) }),
+	);
+}
+
+#[test]
+fn weight_refund_fails_if_the_fee_fails() {
+	let weight_held = Weight::from_parts(100, 50);
+	let fee_of_remaining_fails = |weight: &Weight| -> Result<u128, &'static str> {
+		if *weight == weight_held {
+			Ok(150)
+		} else {
+			Err("fee failed")
+		}
+	};
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(30, 20), 150u128, fee_of_remaining_fails),
+		Err("fee failed"),
+	);
+	assert_eq!(
+		weight_refund(weight_held, Weight::from_parts(30, 20), 150u128, |_: &Weight| {
+			Err::<u128, _>("fee failed")
+		}),
+		Err("fee failed"),
+	);
 }

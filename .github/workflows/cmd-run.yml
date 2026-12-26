@@ -54,6 +54,7 @@ jobs:
       run_url: ${{ steps.build-link.outputs.run_url }}
       repo_labels: ${{ steps.fetch-github-data.outputs.repo_labels }}
       pr_status: ${{ steps.fetch-github-data.outputs.pr_status }}
+      changes_build_scripts: ${{ steps.fetch-build-scripts.outputs.changes_build_scripts }}
     steps:
       - name: Build workflow link
         if: ${{ github.event.inputs.is_quiet == 'false' }}
@@ -145,6 +146,23 @@ jobs:
             core.setOutput('repo_labels', JSON.stringify(labelNames));
             core.setOutput('pr_status', JSON.stringify(prStatus));
 
+      - name: Check if the PR changes build scripts
+        id: fetch-build-scripts
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUM),
+              per_page: 100
+            });
+            // The API returns at most 3000 files; beyond that a `build.rs` could be hidden, so assume one changed.
+            const changesBuildScripts = files.length >= 3000 || files.some(f => f.filename.endsWith('build.rs'));
+            console.log(`Changes build scripts: ${changesBuildScripts}`);
+            core.setOutput('changes_build_scripts', changesBuildScripts);
+
   cmd:
     needs: [before-cmd]
     env:
@@ -167,7 +185,7 @@ jobs:
       subweight: ${{ steps.subweight.outputs.result }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.REPO }}
           ref: ${{ env.PR_BRANCH }}
@@ -193,6 +211,7 @@ jobs:
           IMAGE: ${{ github.event.inputs.image }}
           REPO_LABELS: ${{ needs.before-cmd.outputs.repo_labels }}
           PR_STATUS: ${{ needs.before-cmd.outputs.pr_status }}
+          CHANGES_BUILD_SCRIPTS: ${{ needs.before-cmd.outputs.changes_build_scripts }}
         run: |
           echo "Running command: "${CMD} ${PR_ARG}" on "${RUNNER}" runner, container: "${IMAGE}
           echo "RUST_NIGHTLY_VERSION: ${RUST_NIGHTLY_VERSION}"
@@ -208,7 +227,7 @@ jobs:
           BOT_PATH=$TMP_DIR/.github
 
           # install deps and run a command from master
-          python3 -m pip install -r $BOT_PATH/scripts/generate-prdoc.requirements.txt
+          python3 -m pip install --break-system-packages -r $BOT_PATH/scripts/generate-prdoc.requirements.txt
           python3 $BOT_PATH/scripts/cmd/cmd.py $CMD $PR_ARG
           git status > /tmp/cmd/git_status.log
           git diff > /tmp/cmd/git_diff.log
@@ -230,25 +249,25 @@ jobs:
 
       - name: Upload command output
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: command-output
           path: /tmp/cmd/command_output.log
 
       - name: Upload command diff
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: command-diff
           path: /tmp/cmd/command_diff.patch
 
       - name: Upload git status
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: git-status
           path: /tmp/cmd/git_status.log
 
       - name: Upload git diff
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: git-diff
           path: /tmp/cmd/git_diff.log
@@ -261,8 +280,10 @@ jobs:
         id: subweight
         if: startsWith(github.event.inputs.cmd, 'bench')
         shell: bash
+        env:
+          BASE_REPO: ${{ github.repository }}
         run: |
-          git fetch
+          git fetch --depth=1 "https://github.com/${BASE_REPO}.git" master:refs/remotes/base/master
           git remote -v
           echo $(git log -n 2 --oneline)
 
@@ -273,7 +294,7 @@ jobs:
             --no-color \
             --change added changed \
             --ignore-errors \
-            refs/remotes/origin/master $PR_BRANCH)
+            refs/remotes/base/master $PR_BRANCH)
 
           echo $result
 
@@ -302,7 +323,7 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Upload Subweight
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: startsWith(github.event.inputs.cmd, 'bench')
         with:
           name: subweight
@@ -318,28 +339,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # needs to be able to trigger CI, as default token does not retrigger
-      - uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: generate_token
         with:
           app-id: ${{ secrets.CMD_BOT_APP_ID }}
           private-key: ${{ secrets.CMD_BOT_APP_KEY }}
 
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.generate_token.outputs.token }}
           repository: ${{ env.REPO }}
           ref: ${{ env.PR_BRANCH }}
 
       - name: Download command-diff artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: command-diff
           path: command-diff
 
       - name: Download command-output artifact
         if: startsWith(github.event.inputs.cmd, 'label')
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: command-output
           path: command-output
@@ -447,6 +468,30 @@ jobs:
 
             git add .
             git restore --staged Cargo.lock # ignore changes in Cargo.lock
+
+            # The patch comes from a job that executed PR code; only push the files the command produces.
+            SUBCOMMAND=""
+            for word in $CMD; do
+              case "$word" in
+                -*) ;;
+                *) SUBCOMMAND="$word"; break ;;
+              esac
+            done
+            case "$SUBCOMMAND" in
+              bench|bench-omni) ALLOWED='(^|/)weights(\.rs|/.+\.rs)$' ;;
+              fmt) ALLOWED='\.(rs|toml)$' ;;
+              update-ui) ALLOWED='\.stderr$' ;;
+              prdoc) ALLOWED='^prdoc/[^/]+\.prdoc$' ;;
+              *) ALLOWED='^$' ;;
+            esac
+            CHANGED=$(git diff --cached --name-only --no-renames)
+            REJECTED=$( (echo "$CHANGED" | grep -Ev "$ALLOWED"; echo "$CHANGED" | grep -E '^\.github/|(^|/)\.cargo/|(^|/)rust-toolchain(\.toml)?$') | grep . | sort -u || true)
+            if [ -n "$REJECTED" ]; then
+              echo "Refusing to push files that '$SUBCOMMAND' does not produce:"
+              echo "$REJECTED"
+              exit 1
+            fi
+
             git commit -m "Update from ${{ github.actor }} running command '$CMD'" || true
 
             # Attempt to push changes

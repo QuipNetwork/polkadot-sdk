@@ -29,7 +29,16 @@ pub fn genesis() -> Storage {
 	let genesis_config = collectives_westend_runtime::RuntimeGenesisConfig {
 		system: collectives_westend_runtime::SystemConfig::default(),
 		balances: collectives_westend_runtime::BalancesConfig {
-			balances: accounts::init_balances().iter().cloned().map(|k| (k, ED * 4096)).collect(),
+			balances: accounts::init_balances()
+				.iter()
+				.cloned()
+				.map(|k| (k, ED * 4096))
+				.chain(std::iter::once((
+					collectives_westend_runtime::PolkadotXcm::trap_account()
+						.expect("the trap location converts to an account; qed"),
+					ED,
+				)))
+				.collect(),
 			..Default::default()
 		},
 		parachain_info: collectives_westend_runtime::ParachainInfoConfig {
@@ -37,14 +46,18 @@ pub fn genesis() -> Storage {
 			..Default::default()
 		},
 		collator_selection: collectives_westend_runtime::CollatorSelectionConfig {
-			invulnerables: collators::invulnerables().iter().cloned().map(|(acc, _)| acc).collect(),
+			invulnerables: collators::invulnerables()
+				.iter()
+				.cloned()
+				.map(|(acc, _, _)| acc)
+				.collect(),
 			candidacy_bond: ED * 16,
 			..Default::default()
 		},
 		session: collectives_westend_runtime::SessionConfig {
 			keys: collators::invulnerables()
 				.into_iter()
-				.map(|(acc, aura)| {
+				.map(|(acc, aura, _)| {
 					(
 						acc.clone(),                                       // account id
 						acc,                                               // validator id

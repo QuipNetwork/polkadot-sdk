@@ -1,0 +1,7 @@
+title: 'pallet-revive: bump alloy-core'
+doc:
+- audience: Runtime Dev
+  description: This was falling behind a bunch of minor releases.
+crates:
+- name: pallet-revive
+  bump: minor

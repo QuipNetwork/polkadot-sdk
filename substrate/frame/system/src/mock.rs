@@ -91,8 +91,15 @@ impl Get<u64> for DefaultNonceProvider {
 	}
 }
 
+parameter_types! {
+	/// Reference time of decoding one byte of an extrinsic.
+	pub static DecodeRefTimePerByte: u64 = 0;
+}
+
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl Config for Test {
+	type ExtensionsWeightInfo =
+		frame_system::config_preludes::TestExtensionsWeight<DecodeRefTimePerByte>;
 	type BlockWeights = RuntimeBlockWeights;
 	type BlockLength = RuntimeBlockLength;
 	type Block = Block;

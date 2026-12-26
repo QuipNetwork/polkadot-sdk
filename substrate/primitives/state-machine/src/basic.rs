@@ -41,17 +41,28 @@ use sp_trie::{empty_child_trie_root, LayoutV0, LayoutV1, TrieConfiguration};
 pub struct BasicExternalities {
 	overlay: OverlayedChanges<Blake2Hasher>,
 	extensions: Extensions,
+	state_version: StateVersion,
 }
 
 impl BasicExternalities {
 	/// Create a new instance of `BasicExternalities`
 	pub fn new(inner: Storage) -> Self {
-		BasicExternalities { overlay: inner.into(), extensions: Default::default() }
+		BasicExternalities {
+			overlay: inner.into(),
+			extensions: Default::default(),
+			state_version: StateVersion::default(),
+		}
 	}
 
 	/// New basic externalities with empty storage.
 	pub fn new_empty() -> Self {
 		Self::new(Storage::default())
+	}
+
+	/// Set the state version used by `storage_root` and `child_storage_root`.
+	pub fn with_state_version(mut self, state_version: StateVersion) -> Self {
+		self.state_version = state_version;
+		self
 	}
 
 	/// Insert key/value
@@ -268,7 +279,15 @@ impl Externalities for BasicExternalities {
 		self.overlay.append_storage(key, element, Default::default);
 	}
 
-	fn storage_root(&mut self, state_version: StateVersion) -> Vec<u8> {
+	fn storage_append_v2(&mut self, key: Vec<u8>, element: Vec<u8>) {
+		self.overlay.append_storage_clearing_root_cache(key, element, Default::default);
+	}
+
+	fn storage_root(&mut self) -> Vec<u8> {
+		self.storage_root_with_version(self.state_version)
+	}
+
+	fn storage_root_with_version(&mut self, state_version: StateVersion) -> Vec<u8> {
 		let mut top = self
 			.overlay
 			.changes_mut()
@@ -279,7 +298,7 @@ impl Externalities for BasicExternalities {
 		// type of child trie support.
 		let empty_hash = empty_child_trie_root::<LayoutV1<Blake2Hasher>>();
 		for child_info in self.overlay.children().map(|d| d.1.clone()).collect::<Vec<_>>() {
-			let child_root = self.child_storage_root(&child_info, state_version);
+			let child_root = self.child_storage_root_with_version(&child_info, state_version);
 			if empty_hash[..] == child_root[..] {
 				top.remove(child_info.prefixed_storage_key().as_slice());
 			} else {
@@ -293,7 +312,11 @@ impl Externalities for BasicExternalities {
 		}
 	}
 
-	fn child_storage_root(
+	fn child_storage_root(&mut self, child_info: &ChildInfo) -> Vec<u8> {
+		self.child_storage_root_with_version(child_info, self.state_version)
+	}
+
+	fn child_storage_root_with_version(
 		&mut self,
 		child_info: &ChildInfo,
 		state_version: StateVersion,
@@ -308,6 +331,16 @@ impl Externalities for BasicExternalities {
 			empty_child_trie_root::<LayoutV1<Blake2Hasher>>()
 		}
 		.encode()
+	}
+
+	fn child_storage_root_v3(&mut self, child_info: &ChildInfo) -> Vec<u8> {
+		// Same as `child_storage_root`: `BasicExternalities` computes child roots from its overlay
+		// without writing them back and never caches a root.
+		self.child_storage_root(child_info)
+	}
+
+	fn record_proof_for_dirty_keys(&mut self) {
+		unimplemented!("record_proof_for_dirty_keys not supported for Basic")
 	}
 
 	fn storage_start_transaction(&mut self) {
@@ -390,7 +423,29 @@ mod tests {
 			"39245109cef3758c2eed2ccba8d9b370a917850af3824bc8348d505df2c298fa",
 		);
 
-		assert_eq!(&ext.storage_root(StateVersion::default())[..], &root);
+		assert_eq!(&ext.storage_root()[..], &root);
+	}
+
+	#[test]
+	fn storage_root_follows_runtime_state_version() {
+		let mut ext = BasicExternalities::default();
+		// A value of at least `TRIE_VALUE_NODE_THRESHOLD` bytes is inlined under V0 but stored as a
+		// separate hashed node under V1, producing distinct roots.
+		let key = b"key".to_vec();
+		let value = vec![0x42; sp_core::storage::TRIE_VALUE_NODE_THRESHOLD as usize + 1];
+		ext.set_storage(key.clone(), value.clone());
+
+		let root_v1 = ext.storage_root();
+		let mut ext = ext.with_state_version(StateVersion::V0);
+		let root_v0 = ext.storage_root();
+
+		assert_ne!(root_v0, root_v1);
+		let expected_v0 = LayoutV0::<Blake2Hasher>::trie_root(
+			vec![(key, value)].into_iter().collect::<BTreeMap<_, _>>(),
+		)
+		.as_ref()
+		.to_vec();
+		assert_eq!(root_v0, expected_v0);
 	}
 
 	#[test]

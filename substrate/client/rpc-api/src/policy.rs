@@ -19,7 +19,8 @@
 //! Policy-related types.
 //!
 //! Contains a `DenyUnsafe` type that can be used to deny potentially unsafe
-//! RPC when accessed externally.
+//! RPC when accessed externally, and a `MaxResponseSize` type that tells an RPC
+//! how big its response is allowed to be.
 
 use jsonrpsee::types::{error::ErrorCode, ErrorObject, ErrorObjectOwned};
 
@@ -49,6 +50,26 @@ impl DenyUnsafe {
 			DenyUnsafe::Yes => Err(UnsafeRpcError),
 			DenyUnsafe::No => Ok(()),
 		}
+	}
+}
+
+/// The maximum size in bytes of a single RPC response.
+///
+/// Set by the substrate rpc server to the limit of the endpoint that received the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxResponseSize(pub u32);
+
+impl MaxResponseSize {
+	/// Returns the limit set in `ext`, or the default if there is none.
+	pub fn from_extensions(ext: &jsonrpsee::Extensions) -> Self {
+		ext.get::<Self>().copied().unwrap_or_default()
+	}
+}
+
+impl Default for MaxResponseSize {
+	/// 15 MiB, the default of `--rpc-max-response-size`.
+	fn default() -> Self {
+		Self(15 * 1024 * 1024)
 	}
 }
 

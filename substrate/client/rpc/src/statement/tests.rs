@@ -240,7 +240,7 @@ async fn subscribe_works_with_raw_json() {
 		.expect("Raw JSON request should succeed");
 	println!("response: {}", response);
 	assert!(
-		response.contains("\"result\""),
+		response.get().contains("\"result\""),
 		"Expected successful subscription response, got: {}",
 		response
 	);
@@ -272,7 +272,7 @@ async fn subscribe_rejects_more_than_4_topics_in_match_all() {
 		.expect("Raw JSON request should succeed");
 	println!("response: {}", response);
 	assert!(
-		response.contains("\"error\""),
+		response.get().contains("\"error\""),
 		"Expected error response for more than 4 topics, got: {}",
 		response
 	);

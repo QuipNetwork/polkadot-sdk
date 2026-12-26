@@ -22,9 +22,9 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec::Vec};
 use codec::{Compact, Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
-use core::ops::Deref;
+use core::{ops::Deref, str::FromStr};
 use scale_info::{build::Fields, Path, Type, TypeInfo};
 use sp_application_crypto::RuntimeAppPublic;
 #[cfg(feature = "std")]
@@ -108,6 +108,17 @@ impl Deref for Topic {
 	}
 }
 
+impl FromStr for Topic {
+	type Err = String;
+
+	/// Parse a topic from exactly 64 hex digits (32 bytes), with an optional `0x` prefix.
+	fn from_str(input: &str) -> core::result::Result<Self, Self::Err> {
+		array_bytes::hex2array(input)
+			.map(Topic)
+			.map_err(|e| format!("invalid topic '{input}': {e:?}"))
+	}
+}
+
 /// Decryption key identifier.
 pub type DecryptionKey = [u8; 32];
 /// Statement hash.
@@ -144,7 +155,18 @@ pub const MAX_ANY_TOPICS: usize = 128;
 /// the runtime via [`increase_allowance_by`] / [`decrease_allowance_by`]; the store reads the
 /// current value with [`get_allowance`] when validating a submission. An account with no allowance
 /// (or a depleted one) cannot store statements.
-#[derive(Clone, Default, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo)]
+#[derive(
+	Clone,
+	Default,
+	PartialEq,
+	Eq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Debug,
+	TypeInfo,
+	MaxEncodedLen,
+)]
 pub struct StatementAllowance {
 	/// Maximum number of statements allowed
 	pub max_count: u32,
@@ -228,9 +250,10 @@ pub use event::{
 };
 #[cfg(feature = "std")]
 pub use store_api::{
-	AdmittedBatch, Error, FilterDecision, FilterId, InvalidReason, LiveStatementEvent,
-	OptimizedTopicFilter, RejectionReason, Result, StatementEvent, StatementSource, StatementStore,
-	SubmitInvalidReason, SubmitOutcome, SubmitRejectionReason, SubmitResult, TopicFilter,
+	short_hash, AdmittedBatch, Error, FilterDecision, FilterId, HashWalkCursor, HashesBatch,
+	InvalidReason, LiveStatementEvent, OptimizedTopicFilter, RejectionReason, Result, ShortHash,
+	StatementEvent, StatementSource, StatementStore, SubmitInvalidReason, SubmitOutcome,
+	SubmitRejectionReason, SubmitResult, TopicFilter,
 };
 
 #[cfg(feature = "std")]
@@ -848,9 +871,28 @@ mod test {
 		hash_encoded, Field, Proof, SignatureVerificationResult, Statement, Topic, MAX_TOPICS,
 	};
 	use codec::{Decode, Encode, MaxEncodedLen};
+	use core::str::FromStr;
 	use scale_info::{MetaType, TypeInfo};
 	use sp_application_crypto::Pair;
 	use sp_core::sr25519;
+
+	#[test]
+	fn topic_from_str_accepts_either_case_with_optional_prefix() {
+		let expected = Topic([0xAB; 32]);
+		let lower = "ab".repeat(32);
+		let upper = "AB".repeat(32);
+		assert_eq!(Topic::from_str(&lower), Ok(expected));
+		assert_eq!(Topic::from_str(&upper), Ok(expected));
+		assert_eq!(Topic::from_str(&format!("0x{lower}")), Ok(expected));
+		assert_eq!(Topic::from_str(&format!("0x{upper}")), Ok(expected));
+	}
+
+	#[test]
+	fn topic_from_str_rejects_empty_wrong_length_and_bad_hex() {
+		assert!(Topic::from_str("").is_err());
+		assert!(Topic::from_str("0xdead").is_err());
+		assert!(Topic::from_str(&"zz".repeat(32)).is_err());
+	}
 
 	#[test]
 	fn statement_encoding_matches_vec() {

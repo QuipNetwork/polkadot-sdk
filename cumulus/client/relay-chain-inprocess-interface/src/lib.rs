@@ -452,10 +452,11 @@ fn build_polkadot_full_node(
 		execute_workers_max_num: None,
 		prepare_workers_hard_max_num: None,
 		prepare_workers_soft_max_num: None,
+		experimental_collator_protocol: false,
 		keep_finalized_for: None,
+		enable_pvf_logging: false,
 		invulnerable_ah_collators: HashSet::new(),
 		collator_protocol_hold_off: None,
-		experimental_collator_protocol: false,
 		collator_reputation_persist_interval: None,
 	};
 

@@ -1,0 +1,11 @@
+title: '`pallet-core-fellowship`: charge `import_member` its own weight'
+doc:
+- audience: Runtime Dev
+  description: |-
+    The `import_member` call was annotated with `T::WeightInfo::set_partial_params()` since
+    it was introduced in #7030. That commit added the `import_member` benchmark and its
+    `WeightInfo` entry but never wired them to the call. The call is now charged its
+    benchmarked weight: 2 reads / 1 write, instead of `set_partial_params`' 1 read / 1 write.
+crates:
+- name: pallet-core-fellowship
+  bump: patch

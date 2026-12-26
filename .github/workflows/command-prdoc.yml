@@ -34,6 +34,11 @@ on:
         description: Overwrite existing PrDoc
         default: true
         required: true
+      topic:
+        type: string
+        description: Optional changelog topic, an id from prdoc/topics.yaml (derived from the crates when empty)
+        default: ""
+        required: false
 
 concurrency:
   group: command-prdoc
@@ -54,7 +59,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Download repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install gh cli
         id: gh
         uses: ./.github/actions/set-up-gh
@@ -62,10 +67,13 @@ jobs:
           pr-number: ${{ inputs.pr }}
           GH_TOKEN: ${{ github.token }}
       - name: Generate PrDoc
+        env:
+          # Free-text input: passed through the environment, never interpolated into the script.
+          TOPIC: ${{ inputs.topic }}
         run: |
-          python3 -m pip install -q cargo-workspace PyGithub whatthepatch pyyaml toml
+          python3 -m pip install --break-system-packages -q cargo-workspace PyGithub whatthepatch pyyaml toml
 
-          python3 .github/scripts/generate-prdoc.py --pr "${{ inputs.pr }}" --bump "${{ inputs.bump }}" --audience "${{ inputs.audience }}" --force "${{ inputs.overwrite }}"
+          python3 .github/scripts/generate-prdoc.py --pr "${{ inputs.pr }}" --bump "${{ inputs.bump }}" --audience "${{ inputs.audience }}" ${{ inputs.overwrite && '--force' || '' }} ${TOPIC:+--topic "$TOPIC"}
 
       - name: Report failure
         if: ${{ failure() }}
@@ -74,7 +82,7 @@ jobs:
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
       - name: Push Commit
-        uses: stefanzweifel/git-auto-commit-action@04702edda442b2e678b25b537cec683a1493fcb9 # v7.1.0
+        uses: stefanzweifel/git-auto-commit-action@ba8f12b1ba51822476f48735ae8e6308bd9f8be6 # v7.3.1
         with:
           commit_message: Add PrDoc (auto generated)
           branch: ${{ steps.gh.outputs.branch }}

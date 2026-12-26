@@ -1,0 +1,15 @@
+title: 'cumulus-client-consensus-common: take parachain head streams as arguments'
+doc:
+- audience: Node Dev
+  description: |-
+    `run_parachain_consensus` no longer takes a `para_id` and a `RelayChainInterface` to build the
+    parachain head streams itself. It takes the best and finalized head streams as arguments, and
+    is now exported from the crate. This lets a node that follows parachain heads from another
+    source than the relay chain reuse the same head-following logic.
+
+    `spawn_parachain_consensus_tasks` keeps its signature and builds the streams from the relay
+    chain as before, so existing nodes are unaffected.
+    `finalized_head_stream_worker` now stops when its stream ends, instead of spinning forever.
+crates:
+- name: cumulus-client-consensus-common
+  bump: minor

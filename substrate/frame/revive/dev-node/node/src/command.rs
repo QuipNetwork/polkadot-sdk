@@ -68,10 +68,6 @@ pub fn run_with_args(args: Vec<String>) -> sc_cli::Result<()> {
 
 	match &cli.subcommand {
 		Some(Subcommand::Key(cmd)) => cmd.run(&cli),
-		Some(Subcommand::BuildSpec(cmd)) => {
-			let runner = cli.create_runner(cmd)?;
-			runner.sync_run(|config| cmd.run(config.chain_spec, config.network))
-		},
 		Some(Subcommand::CheckBlock(cmd)) => {
 			let runner = cli.create_runner(cmd)?;
 			runner.async_run(|config| {
@@ -142,6 +138,7 @@ pub fn run_with_args(args: Vec<String>) -> sc_cli::Result<()> {
 			if matches!(cli.consensus, crate::cli::Consensus::InstantSeal) {
 				cli.run.pool_config.pool_type = sc_cli::TransactionPoolType::SingleState
 			}
+			cli.run.network_params.disable_webrtc = true;
 			let runner = cli.create_runner(&cli.run)?;
 
 			runner.run_node_until_exit(|config| async move {

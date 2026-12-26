@@ -1,6 +1,6 @@
 [package]
 name = "asset-hub-westend-runtime"
-version = "0.57.0"
+version = "0.62.0"
 authors.workspace = true
 edition.workspace = true
 description = "Westend variant of Asset Hub parachain runtime"
@@ -41,6 +41,7 @@ pallet-assets-freezer = { workspace = true }
 pallet-assets-holder = { workspace = true }
 pallet-assets-precompiles = { workspace = true }
 pallet-aura = { workspace = true }
+pallet-authority-discovery = { workspace = true }
 pallet-authorship = { workspace = true }
 pallet-bags-list = { workspace = true }
 pallet-balances = { workspace = true }
@@ -70,6 +71,7 @@ pallet-scheduler = { workspace = true }
 pallet-session = { workspace = true }
 pallet-staking = { workspace = true }
 pallet-staking-async = { workspace = true }
+pallet-staking-async-points-converter = { workspace = true }
 pallet-staking-async-rc-client = { workspace = true, features = ["xcm-sender"] }
 pallet-staking-runtime-api = { workspace = true }
 pallet-state-trie-migration = { workspace = true }
@@ -140,6 +142,8 @@ cumulus-primitives-utility = { workspace = true }
 pallet-collator-selection = { workspace = true }
 pallet-dap = { workspace = true }
 pallet-message-queue = { workspace = true }
+pallet-validator-collators = { workspace = true }
+pallet-validator-set-announcer = { workspace = true }
 parachain-info = { workspace = true }
 parachains-common = { workspace = true }
 testnet-parachains-constants = { features = ["westend"], workspace = true }
@@ -158,6 +162,7 @@ snowbridge-runtime-common = { workspace = true }
 alloy-core = { workspace = true, features = ["sol-types"] }
 approx = { workspace = true }
 asset-test-utils = { workspace = true, default-features = true }
+ethereum-standards = { workspace = true, default-features = true }
 pallet-revive-fixtures = { workspace = true, default-features = true }
 parachains-runtimes-test-utils = { workspace = true, default-features = true }
 remote-externalities = { workspace = true, default-features = true }
@@ -223,6 +228,7 @@ runtime-benchmarks = [
 	"pallet-revive/runtime-benchmarks",
 	"pallet-scheduler/runtime-benchmarks",
 	"pallet-session/runtime-benchmarks",
+	"pallet-staking-async-points-converter/runtime-benchmarks",
 	"pallet-staking-async-rc-client/runtime-benchmarks",
 	"pallet-staking-async/runtime-benchmarks",
 	"pallet-staking/runtime-benchmarks",
@@ -233,6 +239,8 @@ runtime-benchmarks = [
 	"pallet-treasury/runtime-benchmarks",
 	"pallet-uniques/runtime-benchmarks",
 	"pallet-utility/runtime-benchmarks",
+	"pallet-validator-collators/runtime-benchmarks",
+	"pallet-validator-set-announcer/runtime-benchmarks",
 	"pallet-verify-signature/runtime-benchmarks",
 	"pallet-vesting-precompiles/runtime-benchmarks",
 	"pallet-vesting/runtime-benchmarks",
@@ -282,6 +290,7 @@ try-runtime = [
 	"pallet-assets-precompiles/try-runtime",
 	"pallet-assets/try-runtime",
 	"pallet-aura/try-runtime",
+	"pallet-authority-discovery/try-runtime",
 	"pallet-authorship/try-runtime",
 	"pallet-bags-list/try-runtime",
 	"pallet-balances/try-runtime",
@@ -309,6 +318,7 @@ try-runtime = [
 	"pallet-revive/try-runtime",
 	"pallet-scheduler/try-runtime",
 	"pallet-session/try-runtime",
+	"pallet-staking-async-points-converter/try-runtime",
 	"pallet-staking-async-rc-client/try-runtime",
 	"pallet-staking-async/try-runtime",
 	"pallet-staking/try-runtime",
@@ -319,6 +329,8 @@ try-runtime = [
 	"pallet-treasury/try-runtime",
 	"pallet-uniques/try-runtime",
 	"pallet-utility/try-runtime",
+	"pallet-validator-collators/try-runtime",
+	"pallet-validator-set-announcer/try-runtime",
 	"pallet-verify-signature/try-runtime",
 	"pallet-vesting-precompiles/try-runtime",
 	"pallet-vesting/try-runtime",
@@ -374,6 +386,7 @@ std = [
 	"pallet-assets-precompiles/std",
 	"pallet-assets/std",
 	"pallet-aura/std",
+	"pallet-authority-discovery/std",
 	"pallet-authorship/std",
 	"pallet-bags-list/std",
 	"pallet-balances/std",
@@ -404,6 +417,7 @@ std = [
 	"pallet-revive/std",
 	"pallet-scheduler/std",
 	"pallet-session/std",
+	"pallet-staking-async-points-converter/std",
 	"pallet-staking-async-rc-client/std",
 	"pallet-staking-async/std",
 	"pallet-staking-runtime-api/std",
@@ -416,6 +430,8 @@ std = [
 	"pallet-treasury/std",
 	"pallet-uniques/std",
 	"pallet-utility/std",
+	"pallet-validator-collators/std",
+	"pallet-validator-set-announcer/std",
 	"pallet-verify-signature/std",
 	"pallet-vesting-precompiles/std",
 	"pallet-vesting/std",

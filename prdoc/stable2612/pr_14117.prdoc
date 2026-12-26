@@ -1,0 +1,19 @@
+title: Refactor storage RPC to abort earlier
+doc:
+- audience: Node Dev
+  description: |-
+    `--rpc-max-response-size` was already respected, but the storage RPCs now also count the size
+    of their output while gathering it and abort once the limit is reached.
+
+    The RPC server passes the limit to the RPCs through the new `MaxResponseSize` extension. Some
+    methods of `StateBackend` and `ChildStateBackend` take it as an additional parameter, and
+    `state::Error` has the new variant `ResponseTooBig`.
+crates:
+- name: sc-rpc-api
+  bump: major
+- name: sc-rpc
+  bump: major
+- name: sc-rpc-server
+  bump: patch
+- name: sc-service
+  bump: patch

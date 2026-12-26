@@ -17,7 +17,10 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use super::{
-	error::{json_rpc_spec::INVALID_PARAM_ERROR, rpc_spec_v2::INVALID_SUBSCRIPTION},
+	error::{
+		json_rpc_spec::INVALID_PARAM_ERROR,
+		rpc_spec_v2::{INVALID_SUBSCRIPTION, REACHED_LIMITS},
+	},
 	StatementSpec, StatementSpecApiServer, SubmitOutcome,
 };
 use codec::Encode;
@@ -409,6 +412,25 @@ async fn add_filter_for_unknown_subscription_yields_invalid_subscription() {
 		other => panic!("expected ErrorObject, got {other:?}"),
 	};
 	assert_eq!(object.code(), INVALID_SUBSCRIPTION);
+}
+
+#[tokio::test]
+async fn third_subscription_on_a_connection_is_rejected_with_reached_limits() {
+	// The spec lets a server refuse more than two subscriptions per connection with -32800.
+	let (rpc, _store_dir) = make_server();
+	let _first = subscribe(&rpc).await;
+	let _second = subscribe(&rpc).await;
+
+	let err = rpc
+		.subscribe_unbounded("statement_unstable_subscribe", jsonrpsee::rpc_params![])
+		.await
+		.expect_err("third subscription on the connection must be refused");
+
+	let object = match err {
+		MethodsError::JsonRpc(e) => e,
+		other => panic!("expected ErrorObject, got {other:?}"),
+	};
+	assert_eq!(object.code(), REACHED_LIMITS);
 }
 
 #[tokio::test]

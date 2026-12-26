@@ -50,6 +50,11 @@ on:
         required: false
         type: string
         default: '0'
+      publish_delay:
+        description: 'Delay in seconds between parallel publish batches to avoid crates.io rate limits. Only applies when publish_jobs > 0. (0 = no delay, preserves existing behavior)'
+        required: false
+        type: string
+        default: '0'
 
 permissions:
   contents: write
@@ -70,7 +75,7 @@ jobs:
       IMAGE: ${{ steps.set_image.outputs.IMAGE }}
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - id: set_image
         run: cat .github/env >> $GITHUB_OUTPUT
@@ -117,7 +122,7 @@ jobs:
           echo "CRATES_RELEASE_BRANCH=post-crates-release-$RELEASE_NAME" >> $GITHUB_OUTPUT
 
       - name: Checkout stable branch
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.derive_branch.outputs.STABLE_BRANCH }}
           fetch-depth: 0
@@ -177,7 +182,7 @@ jobs:
       - name: Install parity-publish
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev pkg-config
-          cargo install parity-publish@0.10.17 --locked -q
+          cargo install parity-publish@0.10.19 --locked -q
 
       - name: Run parity-publish plan
         if: inputs.resume_from == 'full'
@@ -339,6 +344,7 @@ jobs:
           REGISTRY: ${{ inputs.registry }}
           PUBLISH_JOBS: ${{ inputs.publish_jobs }}
           CLEAN_EVERY: ${{ inputs.clean_every }}
+          PUBLISH_DELAY: ${{ inputs.publish_delay }}
         run: |
           PARALLEL_ARGS=""
           if [ "$PUBLISH_JOBS" -gt 0 ] 2>/dev/null; then
@@ -352,6 +358,12 @@ jobs:
             CLEAN_ARGS="--clean-every $CLEAN_EVERY"
           fi
 
+          DELAY_ARGS=""
+          if [ "$PUBLISH_DELAY" -gt 0 ] 2>/dev/null; then
+            echo "Publish delay enabled: ${PUBLISH_DELAY}s between parallel batches"
+            DELAY_ARGS="--publish-delay $PUBLISH_DELAY"
+          fi
+
           STAGING_ARG=""
           if [ "$REGISTRY" = "staging.crates.io" ]; then
             STAGING_ARG="--staging"
@@ -360,10 +372,10 @@ jobs:
           if [ "$DRY_RUN" = true ]; then
             echo "DRY RUN - Not actually publishing crates"
             echo "Target registry: $REGISTRY"
-            parity-publish apply -p -d $STAGING_ARG $PARALLEL_ARGS $CLEAN_ARGS
+            parity-publish apply -p -d $STAGING_ARG $PARALLEL_ARGS $CLEAN_ARGS $DELAY_ARGS
           else
             echo "Publishing crates to $REGISTRY..."
-            parity-publish apply -p $STAGING_ARG $PARALLEL_ARGS $CLEAN_ARGS
+            parity-publish apply -p $STAGING_ARG $PARALLEL_ARGS $CLEAN_ARGS $DELAY_ARGS
             echo "Crates published successfully to $REGISTRY!"
           fi
 
@@ -389,7 +401,7 @@ jobs:
 
       - name: Generate token for paritytech/polkadot-sdk
         id: generate_write_token
-        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
             app-id: ${{ vars.POLKADOT_SDK_RELEASE_RW_APP_ID }}
             private-key: ${{ secrets.POLKADOT_SDK_RELEASE_RW_APP_KEY }}

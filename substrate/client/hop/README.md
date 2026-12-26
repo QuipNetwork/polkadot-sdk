@@ -14,8 +14,10 @@ mean; both are delegated to the runtime via the `sp_hop::HopRuntimeApi`.
 
 ## Overview
 
-- **Disk-backed** — blobs are written to disk immediately, only metadata lives
-  in RAM. The in-memory index is rebuilt from on-disk `.meta` files on restart.
+- **Disk-backed** — blobs are written to disk immediately as content-addressed
+  files, and metadata is persisted to a `parity-db` key-value store. In-memory
+  state is limited to derived counter caches that are rebuilt by iterating
+  the metadata column at startup.
 - **Content-addressed** — entries are keyed by `blake2_256(data)`; duplicates
   are rejected at submit time.
 - **Per-recipient ephemeral keypairs** — the sender generates a one-time
@@ -27,12 +29,13 @@ mean; both are delegated to the runtime via the `sp_hop::HopRuntimeApi`.
   so a signature from one operation cannot be replayed as another. Submit
   signatures also bind `submit_timestamp` so an old `(data, signer, signature)`
   cannot be replayed indefinitely.
-- **Runtime-defined limits and authorization** — per-submission size cap comes
-  from `HopRuntimeApi::max_promotion_size` (authoritative, no separate node
-  ceiling); per-account authorization is gated by
-  `HopRuntimeApi::can_account_promote`, so the runtime decides what
-  "authorized" means (e.g. reuse an existing on-chain authorization, check a
-  dedicated HOP allowlist, or any other policy).
+- **Runtime-defined limits and authorization** — the per-submission size cap
+  comes from `HopRuntimeApi::max_promotion_size` (the largest blob that fits a
+  block when promoted), and submit is further gated by
+  `HopRuntimeApi::can_account_promote(account, data_len)`; the runtime decides
+  what "authorized" means and can express size-tiered policies (e.g. reuse an
+  existing on-chain authorization, check a dedicated HOP allowlist, or any
+  other policy). A crate-level `MAX_DATA_SIZE` (2 MiB) anchors the worst case.
 - **Per-account rate limiting** — token-bucket caps on both submit rate and
   bandwidth; see [CLI flags](#cli-flags).
 - **Best-effort on-chain promotion** — near-expiry entries are promoted via a
@@ -44,7 +47,7 @@ mean; both are delegated to the runtime via the `sp_hop::HopRuntimeApi`.
 | Module | Purpose |
 |---|---|
 | `cli` | `HopParams` — `clap`-flattenable CLI parameters |
-| `pool` | `HopDataPool` — disk-backed blob store + in-memory metadata index |
+| `pool` | `HopDataPool` — content-addressed blob files + `parity-db` metadata KV store |
 | `metrics` | `HopMetrics` — Prometheus metrics; no-ops without a registry |
 | `rpc` | `HopApi` / `HopRpcServer` — jsonrpsee methods (`hop_submit`/`claim`/`ack`/`poolStatus`) |
 | `promotion` | `HopPromoter`, `HopMaintenanceTask`, `build_maintenance_task` — background promotion + cleanup |
@@ -148,8 +151,9 @@ All HOP RPC methods are also subject to the node-global `--rpc-rate-limit`.
 
 Store a blob for the given list of recipients.
 
-- `data`: raw bytes, must be ≤ `HopRuntimeApi::max_promotion_size()` (the runtime
-  cap is authoritative — no separate node-side ceiling).
+- `data`: raw bytes, must be ≤ `HopRuntimeApi::max_promotion_size()` (also
+  bounded by the crate-level 2 MiB `MAX_DATA_SIZE`) and further gated by
+  `HopRuntimeApi::can_account_promote(account, data_len)`.
 - `recipients`: up to **256** SCALE-encoded `MultiSigner` values (ed25519,
   sr25519, or ecdsa ephemeral public keys).
 - `signature`: SCALE-encoded `MultiSignature` over
@@ -161,12 +165,14 @@ Store a blob for the given list of recipients.
   signature)` cannot be replayed indefinitely.
 
 Submit fails with:
-- `DataTooLarge` if `data.len() > HopRuntimeApi::max_promotion_size()`.
+- `DataTooLarge` if `data.len()` exceeds `HopRuntimeApi::max_promotion_size()`
+  or the crate-level `MAX_DATA_SIZE`.
 - `NotAuthorized` if `HopRuntimeApi::can_account_promote(account_id, data_len)`
   returns `false` (where `account_id` is `signer.into_account()`). The runtime
-  sees `data_len` so it can express size-tiered authorization policies on top
-  of the absolute cap.
-- `RateLimited` if the per-account submit-rate or bandwidth bucket is empty.
+  sees `data_len` so it can express size-tiered authorization policies (e.g.
+  "up to 1 MiB per submit") on top of the absolute size cap.
+- `RateLimited` if the per-account or global submit-rate / bandwidth bucket is
+  empty.
 
 Size and authorization are both checked *before* signature verification so
 oversized or unauthorized floods don't force crypto work.
@@ -219,6 +225,7 @@ Returns `{ entryCount, totalBytes, maxBytes }` (camelCase on the wire).
 | 1019 | `DuplicateRecipient` | Recipient list contains duplicates |
 | 1020 | `RateLimited` | Per-account rate limit exceeded; response includes `retry_after_secs` |
 | 1021 | `MissingDataDir` | Neither `--hop-data-dir` nor a chain database path was available |
+| 1022 | `Db` | Metadata KV store failure (open, read, write, or decode error from `parity-db`) |
 
 ## Metrics
 
@@ -238,14 +245,35 @@ Returns `{ entryCount, totalBytes, maxBytes }` (camelCase on the wire).
 
 ## Limits and fixed parameters
 
-- Max blob size: whatever `HopRuntimeApi::max_promotion_size()` returns on the
-  current runtime — authoritative, no separate node-side ceiling.
-- `MAX_RECIPIENTS` = 256 per entry (enforced by `BoundedVec` — corrupt on-disk
-  `.meta` files with too many recipients fail to SCALE-decode and are
+- `MAX_DATA_SIZE` = 2 MiB — crate-level upper bound on a single blob. The
+  effective per-submit cap is `min(MAX_DATA_SIZE, max_promotion_size())`, with
+  `HopRuntimeApi::can_account_promote` free to impose tighter per-account rules.
+- `MAX_RECIPIENTS` = 256 per entry (enforced by `BoundedVec` — corrupt
+  metadata rows with too many recipients fail to SCALE-decode and are
   discarded during startup recovery).
 - Hash: Blake2-256.
-- On-disk layout: 256 shard directories under `<data_dir>/blobs/` and
-  `<data_dir>/meta/`.
+- On-disk layout: 256 shard directories of blob files under
+  `<data_dir>/blobs/{00..ff}/<hash>.blob`, plus a `parity-db` instance at
+  `<data_dir>/meta-db/` holding the metadata column keyed by content hash and a
+  second column holding pool-wide metadata (currently just the schema version).
+
+## Database schema version
+
+The `parity-db` instance carries a schema version under the key `version`,
+checked on every open. A database written by a newer binary is rejected with
+error code `1022` rather than misread; a database with no version row is
+stamped with the current one. Column-layout changes are applied before the
+database is opened, appending any columns an older layout is missing.
+
+Startup also imports leftover metadata from the pre-KV-store layout: if
+`<data_dir>/meta/{00..ff}/<hash>.meta` files are present they are read
+into the metadata column and the tree is removed. The record format is
+unchanged between the two layouts, so this is a move rather than a conversion.
+Sidecar files that are unreadable, fail to decode, carry an unsupported
+`HOP_META_VERSION`, or have no matching blob are skipped, leaving their blobs
+to the orphan pass. The import runs before startup recovery, so imported
+entries count towards `hop_poolStatus` and their blobs are not treated as
+orphans.
 
 ## Graceful degradation
 

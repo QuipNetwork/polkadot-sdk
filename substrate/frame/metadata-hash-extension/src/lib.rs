@@ -144,7 +144,12 @@ impl<T> CheckMetadataHash<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMetadataHash<T> {
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckMetadataHash<T>
+where
+	Call: sp_runtime::traits::Dispatchable<
+		RuntimeOrigin = <T as frame_system::Config>::RuntimeOrigin,
+	>,
+{
 	const IDENTIFIER: &'static str = "CheckMetadataHash";
 	type Implicit = Option<[u8; 32]>;
 	fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
@@ -167,11 +172,11 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckMeta
 	type Val = ();
 	type Pre = ();
 
-	fn weight(&self, _: &T::RuntimeCall) -> Weight {
+	fn weight(&self, _: &Call) -> Weight {
 		// The weight is the weight of implicit, it consists of a few match operation, it is
 		// negligible.
 		Weight::zero()
 	}
 
-	impl_tx_ext_default!(T::RuntimeCall; validate prepare);
+	impl_tx_ext_default!(Call; validate prepare);
 }

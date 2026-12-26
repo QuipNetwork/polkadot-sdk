@@ -1,0 +1,54 @@
+title: '[pallet-revive] Charge the modexp precompile from benchmarks'
+doc:
+- audience: Runtime Dev
+  description: |-
+    The modexp precompile (address `0x05`) is now charged from ten new benchmarks,
+    `modexp_odd_{32,128,256,512,1024}` and `modexp_even_{32,128,256,512,1024}`.
+    `pallet_revive::WeightInfo` gains the ten matching required methods, each with one
+    component.
+
+    Runtimes with their own `pallet_revive` weights file do not compile until they implement the
+    new methods: re-run the `pallet_revive` benchmarks for your runtime, or at least the ten
+    `modexp_*` benchmarks, and regenerate the weights file. Do not implement the methods by hand
+    as zero weight.
+
+    `RuntimeCosts::Modexp`, re-exported from `pallet_revive::precompiles`, changes from
+    `Modexp(u64)` to a struct variant. Code that builds or matches it needs updating:
+
+    ```rust
+    // before
+    RuntimeCosts::Modexp(gas)
+    // after
+    RuntimeCosts::Modexp { exp_bits, mod_len, mod_is_even }
+    ```
+
+    The weight is computed from the bit length of the exponent value, the declared modulus
+    length and the parity of the modulus value:
+
+    - An odd modulus uses the `modexp_odd_*` benchmarks and is charged per exponent digit of
+      `num-bigint` on the runtime's build target: 32 bits on 32-bit targets such as wasm32,
+      64 bits on targets with 64-bit pointers. An even modulus uses the `modexp_even_*`
+      benchmarks and is charged per exponent bit. A zero exponent is charged as one digit or one
+      bit.
+    - A modulus of at most 32 bytes, including an empty one, pays the 32-byte benchmark.
+    - A longer modulus is rounded up to whole digits and interpolated linearly in digits
+      between the two neighbouring benchmarked lengths.
+    - A modulus above 1024 bytes pays the 1024-byte benchmark scaled quadratically: multiplied
+      by `f * f`, where `f` is its length in digits divided by the length of 1024 bytes in
+      digits, rounded up. The precompile itself rejects such lengths.
+    - The benchmarks use a 1024-byte base, the longest the precompile accepts, so the weight
+      covers every base length.
+
+    The charge depends on the input bytes and on the `num-bigint` digit width of the build target.
+- audience: Runtime User
+  description: |-
+    The gas used by calls to the modexp precompile (address `0x05`) changes. It follows the
+    weight measured for the modulus length, the exponent bit length and the parity of the
+    modulus; the base length does not change it. Contracts that forward a fixed gas amount to
+    `0x05` should re-estimate that amount. Transactions whose gas limit comes from
+    `eth_estimateGas` need no change.
+crates:
+- name: pallet-revive
+  bump: major
+- name: asset-hub-westend-runtime
+  bump: patch

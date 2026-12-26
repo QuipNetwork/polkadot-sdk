@@ -1308,8 +1308,11 @@ where
 				},
 			}
 		};
+		// The verifier moved the seal to `post_digests`, but the runtime checks the seal of both
+		// headers in an equivocation proof, so the proof must be built from sealed headers.
+		let header = block.post_header();
 		if let Err(err) = self
-			.check_and_report_equivocation(slot_now, slot, &block.header, &author, &block.origin)
+			.check_and_report_equivocation(slot_now, slot, &header, &author, &block.origin)
 			.await
 		{
 			warn!(
@@ -1547,8 +1550,6 @@ where
 				));
 			}
 
-			let mut epoch_changes = self.epoch_changes.shared_data_locked();
-
 			// check if there's any epoch change expected to happen at this slot.
 			// `epoch` is the epoch to verify the block under, and `first_in_epoch` is true
 			// if this is the first block in its chain for that epoch.
@@ -1603,6 +1604,46 @@ where
 					))
 				},
 			}
+
+			// The fork choice rule is that we pick the heaviest chain (i.e.
+			// more primary blocks), if there's a tie we go with the longest
+			// chain.
+			//
+			// This runs before the epoch changes are locked and modified, so waiting here doesn't
+			// block them and failing here leaves them as they are.
+			let mut retries = 0;
+			let is_new_best = loop {
+				let best = self.client.info();
+				let best_weight = if best.best_hash == parent_hash {
+					// the parent=genesis case is already covered for loading parent weight,
+					// so we don't need to cover again here.
+					parent_weight
+				} else {
+					match aux_schema::load_block_weight(&*self.client, best.best_hash)
+						.map_err(|e| ConsensusError::ChainLookup(e.to_string()))?
+					{
+						Some(weight) => weight,
+						// Finality removed the weight of the best block during this import and
+						// makes another block the best block, so get the best block again.
+						None if retries < 20 => {
+							retries += 1;
+							futures_timer::Delay::new(Duration::from_millis(50)).await;
+							continue;
+						},
+						None => {
+							return Err(ConsensusError::ChainLookup(
+								"No block weight for parent header.".to_string(),
+							))
+						},
+					}
+				};
+
+				break total_weight > best_weight ||
+					(total_weight == best_weight && number > best.best_number);
+			};
+			block.fork_choice = Some(ForkChoiceStrategy::Custom(is_new_best));
+
+			let mut epoch_changes = self.epoch_changes.shared_data_locked();
 
 			if let Some(next_epoch_descriptor) = next_epoch_digest {
 				old_epoch_changes = Some((*epoch_changes).clone());
@@ -1716,35 +1757,6 @@ where
 					.extend(values.iter().map(|(k, v)| (k.to_vec(), Some(v.to_vec()))))
 			});
 
-			// The fork choice rule is that we pick the heaviest chain (i.e.
-			// more primary blocks), if there's a tie we go with the longest
-			// chain.
-			block.fork_choice = {
-				let (last_best, last_best_number) = (info.best_hash, info.best_number);
-
-				let last_best_weight = if &last_best == block.header.parent_hash() {
-					// the parent=genesis case is already covered for loading parent weight,
-					// so we don't need to cover again here.
-					parent_weight
-				} else {
-					aux_schema::load_block_weight(&*self.client, last_best)
-						.map_err(|e| ConsensusError::ChainLookup(e.to_string()))?
-						.ok_or_else(|| {
-							ConsensusError::ChainLookup(
-								"No block weight for parent header.".to_string(),
-							)
-						})?
-				};
-
-				Some(ForkChoiceStrategy::Custom(if total_weight > last_best_weight {
-					true
-				} else if total_weight == last_best_weight {
-					number > last_best_number
-				} else {
-					false
-				}))
-			};
-
 			// Release the mutex, but it stays locked
 			Some(epoch_changes.release_mutex())
 		} else {
@@ -1754,9 +1766,10 @@ where
 
 		let import_result = self.inner.import_block(block).await;
 
-		// revert to the original epoch changes in case there's an error
-		// importing the block
-		if import_result.is_err() {
+		// Revert to the original epoch changes unless the block was imported. The inner import can
+		// also return `Ok` without importing it, e.g. `MissingState`.
+		let block_imported = matches!(import_result, Ok(ImportResult::Imported(_)));
+		if !block_imported {
 			if let (Some(mut epoch_changes), Some(old_epoch_changes)) =
 				(epoch_changes, old_epoch_changes)
 			{

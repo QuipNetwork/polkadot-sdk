@@ -1,12 +1,15 @@
 [package]
 name = "bridge-hub-test-utils"
-version = "0.41.0"
+version = "0.46.0"
 authors.workspace = true
 edition.workspace = true
 description = "Utils for BridgeHub testing"
 license = "Apache-2.0"
 homepage.workspace = true
 repository.workspace = true
+
+[package.metadata.polkadot-sdk]
+exclude-from-umbrella = true # test utilities, used as direct dependencies
 
 [lints]
 workspace = true

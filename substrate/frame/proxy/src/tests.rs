@@ -26,12 +26,62 @@ use frame::testing_prelude::*;
 
 type Block = frame_system::mocking::MockBlock<Test>;
 
+// Mock pallet to control the post-dispatch info of inner calls.
+#[frame::pallet(dev_mode)]
+pub mod mock_pallet {
+	use frame::prelude::*;
+
+	#[pallet::pallet]
+	pub struct Pallet<T>(_);
+
+	#[pallet::config]
+	pub trait Config: frame_system::Config {}
+
+	#[pallet::call]
+	impl<T: Config> Pallet<T> {
+		#[pallet::call_index(0)]
+		#[pallet::weight(*declared_weight)]
+		pub fn succeed(
+			origin: OriginFor<T>,
+			declared_weight: Weight,
+			actual_weight: Option<Weight>,
+		) -> DispatchResultWithPostInfo {
+			ensure_signed(origin)?;
+			let _ = declared_weight; // No need to check the weight witness.
+			Ok(actual_weight.into())
+		}
+
+		#[pallet::call_index(1)]
+		#[pallet::weight(*declared_weight)]
+		pub fn fail(
+			origin: OriginFor<T>,
+			declared_weight: Weight,
+			actual_weight: Option<Weight>,
+		) -> DispatchResultWithPostInfo {
+			ensure_signed(origin)?;
+			let _ = declared_weight; // No need to check the weight witness.
+			Err(DispatchErrorWithPostInfo {
+				post_info: actual_weight.into(),
+				error: DispatchError::Other("inner call failed"),
+			})
+		}
+
+		#[pallet::call_index(2)]
+		#[pallet::weight(Weight::zero())]
+		pub fn pays_no(origin: OriginFor<T>) -> DispatchResultWithPostInfo {
+			ensure_signed(origin)?;
+			Ok(Pays::No.into())
+		}
+	}
+}
+
 construct_runtime!(
 	pub struct Test {
 		System: frame_system,
 		Balances: pallet_balances,
 		Proxy: proxy,
 		Utility: pallet_utility,
+		MockPallet: mock_pallet,
 	}
 );
 
@@ -54,6 +104,8 @@ impl pallet_utility::Config for Test {
 	type PalletsOrigin = OriginCaller;
 	type WeightInfo = ();
 }
+
+impl mock_pallet::Config for Test {}
 
 #[derive(
 	Copy,
@@ -137,6 +189,12 @@ use pallet_balances::{Call as BalancesCall, Error as BalancesError, Event as Bal
 use pallet_utility::{Call as UtilityCall, Event as UtilityEvent};
 
 type SystemError = frame_system::Error<Test>;
+type MockPalletCall = mock_pallet::Call<Test>;
+
+/// Declared weight of the inner call.
+const DECLARED_WEIGHT: Weight = Weight::from_parts(100, 100);
+/// Weight the inner call reports as actually used.
+const ACTUAL_WEIGHT: Weight = Weight::from_parts(75, 50);
 
 pub fn new_test_ext() -> TestState {
 	let mut t = frame_system::GenesisConfig::<Test>::default().build_storage().unwrap();
@@ -167,6 +225,37 @@ fn expect_events(e: Vec<RuntimeEvent>) {
 
 fn call_transfer(dest: u64, value: u64) -> RuntimeCall {
 	RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest, value })
+}
+
+fn call_succeed(declared_weight: Weight, actual_weight: Option<Weight>) -> RuntimeCall {
+	RuntimeCall::MockPallet(MockPalletCall::succeed { declared_weight, actual_weight })
+}
+
+fn call_fail(declared_weight: Weight, actual_weight: Option<Weight>) -> RuntimeCall {
+	RuntimeCall::MockPallet(MockPalletCall::fail { declared_weight, actual_weight })
+}
+
+fn call_pays_no() -> RuntimeCall {
+	RuntimeCall::MockPallet(MockPalletCall::pays_no {})
+}
+
+fn call_proxy(real: u64, call: RuntimeCall) -> RuntimeCall {
+	RuntimeCall::Proxy(ProxyCall::proxy {
+		real,
+		force_proxy_type: None,
+		call: Box::new(call.into()),
+	})
+}
+
+/// Announces `call` from `delegate` and returns the `proxy_announced` call executing it.
+fn announce_call(delegate: u64, real: u64, call: RuntimeCall) -> RuntimeCall {
+	assert_ok!(Proxy::announce(RuntimeOrigin::signed(delegate), real, BlakeTwo256::hash_of(&call)));
+	RuntimeCall::Proxy(ProxyCall::proxy_announced {
+		delegate,
+		real,
+		force_proxy_type: None,
+		call: Box::new(call.into()),
+	})
 }
 
 #[test]
@@ -270,7 +359,7 @@ fn calling_proxy_doesnt_remove_announcement() {
 		let call_hash = BlakeTwo256::hash_of(&call);
 
 		assert_ok!(Proxy::announce(RuntimeOrigin::signed(2), 1, call_hash));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call));
+		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, Box::new((*call).into())));
 
 		// The announcement is not removed by calling proxy.
 		let announcements = Announcements::<Test>::get(2);
@@ -284,13 +373,31 @@ fn delayed_requires_pre_announcement() {
 		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 1));
 		let call = Box::new(call_transfer(6, 1));
 		let e = Error::<Test>::Unannounced;
-		assert_noop!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()), e);
+		assert_noop!(
+			Proxy::proxy(RuntimeOrigin::signed(2), 1, None, Box::new((*call.clone()).into())),
+			e
+		);
 		let e = Error::<Test>::Unannounced;
-		assert_noop!(Proxy::proxy_announced(RuntimeOrigin::signed(0), 2, 1, None, call.clone()), e);
+		assert_noop!(
+			Proxy::proxy_announced(
+				RuntimeOrigin::signed(0),
+				2,
+				1,
+				None,
+				Box::new((*call.clone()).into())
+			),
+			e
+		);
 		let call_hash = BlakeTwo256::hash_of(&call);
 		assert_ok!(Proxy::announce(RuntimeOrigin::signed(2), 1, call_hash));
 		frame_system::Pallet::<Test>::set_block_number(2);
-		assert_ok!(Proxy::proxy_announced(RuntimeOrigin::signed(0), 2, 1, None, call.clone()));
+		assert_ok!(Proxy::proxy_announced(
+			RuntimeOrigin::signed(0),
+			2,
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 	});
 }
 
@@ -305,10 +412,25 @@ fn proxy_announced_removes_announcement_and_returns_deposit() {
 		assert_ok!(Proxy::announce(RuntimeOrigin::signed(3), 2, call_hash));
 		// Too early to execute announced call
 		let e = Error::<Test>::Unannounced;
-		assert_noop!(Proxy::proxy_announced(RuntimeOrigin::signed(0), 3, 1, None, call.clone()), e);
+		assert_noop!(
+			Proxy::proxy_announced(
+				RuntimeOrigin::signed(0),
+				3,
+				1,
+				None,
+				Box::new((*call.clone()).into())
+			),
+			e
+		);
 
 		frame_system::Pallet::<Test>::set_block_number(2);
-		assert_ok!(Proxy::proxy_announced(RuntimeOrigin::signed(0), 3, 1, None, call.clone()));
+		assert_ok!(Proxy::proxy_announced(
+			RuntimeOrigin::signed(0),
+			3,
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		let announcements = Announcements::<Test>::get(3);
 		assert_eq!(announcements.0, vec![Announcement { real: 2, call_hash, height: 1 }]);
 		assert_eq!(Balances::reserved_balance(3), announcements.1);
@@ -324,11 +446,26 @@ fn filtering_works() {
 		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 4, ProxyType::JustUtility, 0));
 
 		let call = Box::new(call_transfer(6, 1));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(4),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
@@ -339,30 +476,61 @@ fn filtering_works() {
 
 		let call = Box::new(RuntimeCall::Utility(UtilityCall::as_derivative {
 			index: 0,
-			call: inner.clone(),
+			call: Box::new((*inner.clone()).into()),
 		}));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(4),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
 
-		let call = Box::new(RuntimeCall::Utility(UtilityCall::batch { calls: vec![*inner] }));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		let call =
+			Box::new(RuntimeCall::Utility(UtilityCall::batch { calls: vec![(*inner).into()] }));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		expect_events(vec![
 			UtilityEvent::BatchCompleted.into(),
 			ProxyEvent::ProxyExecuted { result: Ok(()) }.into(),
 		]);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(4),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		expect_events(vec![
 			UtilityEvent::BatchInterrupted { index: 0, error: SystemError::CallFiltered.into() }
 				.into(),
@@ -374,17 +542,33 @@ fn filtering_works() {
 			ProxyType::Any,
 			0,
 		)));
-		let call = Box::new(RuntimeCall::Utility(UtilityCall::batch { calls: vec![*inner] }));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		let call =
+			Box::new(RuntimeCall::Utility(UtilityCall::batch { calls: vec![(*inner).into()] }));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		expect_events(vec![
 			UtilityEvent::BatchCompleted.into(),
 			ProxyEvent::ProxyExecuted { result: Ok(()) }.into(),
 		]);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(4),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		expect_events(vec![
 			UtilityEvent::BatchInterrupted { index: 0, error: SystemError::CallFiltered.into() }
 				.into(),
@@ -392,15 +576,30 @@ fn filtering_works() {
 		]);
 
 		let call = Box::new(RuntimeCall::Proxy(ProxyCall::remove_proxies {}));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(4),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		expect_events(vec![
 			BalancesEvent::<Test>::Unreserved { who: 1, amount: 5 }.into(),
 			ProxyEvent::ProxyRemoved {
@@ -530,19 +729,34 @@ fn proxying_works() {
 
 		let call = Box::new(call_transfer(6, 1));
 		assert_noop!(
-			Proxy::proxy(RuntimeOrigin::signed(4), 1, None, call.clone()),
+			Proxy::proxy(RuntimeOrigin::signed(4), 1, None, Box::new((*call.clone()).into())),
 			Error::<Test>::NotProxy
 		);
 		assert_noop!(
-			Proxy::proxy(RuntimeOrigin::signed(2), 1, Some(ProxyType::Any), call.clone()),
+			Proxy::proxy(
+				RuntimeOrigin::signed(2),
+				1,
+				Some(ProxyType::Any),
+				Box::new((*call.clone()).into())
+			),
 			Error::<Test>::NotProxy
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
 		assert_eq!(Balances::free_balance(6), 1);
 
 		let call = Box::new(RuntimeCall::System(SystemCall::set_code { code: vec![] }));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
@@ -551,14 +765,143 @@ fn proxying_works() {
 			dest: 6,
 			value: 1,
 		}));
-		assert_ok!(RuntimeCall::Proxy(super::Call::new_call_variant_proxy(1, None, call.clone()))
-			.dispatch(RuntimeOrigin::signed(2)));
+		assert_ok!(RuntimeCall::Proxy(super::Call::new_call_variant_proxy(
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		))
+		.dispatch(RuntimeOrigin::signed(2)));
 		System::assert_last_event(
 			ProxyEvent::ProxyExecuted { result: Err(SystemError::CallFiltered.into()) }.into(),
 		);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(3), 1, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(3),
+			1,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
 		assert_eq!(Balances::free_balance(6), 2);
+	});
+}
+
+#[test]
+fn proxying_charges_full_weight() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = call_proxy(1, call_succeed(DECLARED_WEIGHT, None));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(2)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(post_info.calc_actual_weight(&info), info.call_weight);
+
+		let call = call_proxy(1, call_fail(DECLARED_WEIGHT, None));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(2)).unwrap();
+		System::assert_last_event(
+			ProxyEvent::ProxyExecuted { result: Err(DispatchError::Other("")) }.into(),
+		);
+		assert_eq!(post_info.calc_actual_weight(&info), info.call_weight);
+	});
+}
+
+#[test]
+fn proxying_refunds_unused_weight() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = call_proxy(1, call_succeed(DECLARED_WEIGHT, Some(ACTUAL_WEIGHT)));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(2)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(
+			post_info.calc_actual_weight(&info),
+			info.call_weight - DECLARED_WEIGHT + ACTUAL_WEIGHT
+		);
+
+		let call = call_proxy(1, call_fail(DECLARED_WEIGHT, Some(ACTUAL_WEIGHT)));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(2)).unwrap();
+		System::assert_last_event(
+			ProxyEvent::ProxyExecuted { result: Err(DispatchError::Other("")) }.into(),
+		);
+		assert_eq!(
+			post_info.calc_actual_weight(&info),
+			info.call_weight - DECLARED_WEIGHT + ACTUAL_WEIGHT
+		);
+	});
+}
+
+#[test]
+fn proxying_doesnt_inherit_pays_no() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = call_proxy(1, call_pays_no());
+		let post_info = call.dispatch(RuntimeOrigin::signed(2)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(post_info.pays_fee, Pays::Yes);
+	});
+}
+
+#[test]
+fn proxy_announced_charges_full_weight() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = announce_call(2, 1, call_succeed(DECLARED_WEIGHT, None));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(0)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(post_info.calc_actual_weight(&info), info.call_weight);
+
+		let call = announce_call(2, 1, call_fail(DECLARED_WEIGHT, None));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(0)).unwrap();
+		System::assert_last_event(
+			ProxyEvent::ProxyExecuted { result: Err(DispatchError::Other("")) }.into(),
+		);
+		assert_eq!(post_info.calc_actual_weight(&info), info.call_weight);
+	});
+}
+
+#[test]
+fn proxy_announced_refunds_unused_weight() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = announce_call(2, 1, call_succeed(DECLARED_WEIGHT, Some(ACTUAL_WEIGHT)));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(0)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(
+			post_info.calc_actual_weight(&info),
+			info.call_weight - DECLARED_WEIGHT + ACTUAL_WEIGHT
+		);
+
+		let call = announce_call(2, 1, call_fail(DECLARED_WEIGHT, Some(ACTUAL_WEIGHT)));
+		let info = call.get_dispatch_info();
+		let post_info = call.dispatch(RuntimeOrigin::signed(0)).unwrap();
+		System::assert_last_event(
+			ProxyEvent::ProxyExecuted { result: Err(DispatchError::Other("")) }.into(),
+		);
+		assert_eq!(
+			post_info.calc_actual_weight(&info),
+			info.call_weight - DECLARED_WEIGHT + ACTUAL_WEIGHT
+		);
+	});
+}
+
+#[test]
+fn proxy_announced_doesnt_inherit_pays_no() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Proxy::add_proxy(RuntimeOrigin::signed(1), 2, ProxyType::Any, 0));
+
+		let call = announce_call(2, 1, call_pays_no());
+		let post_info = call.dispatch(RuntimeOrigin::signed(0)).unwrap();
+		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
+		assert_eq!(post_info.pays_fee, Pays::Yes);
 	});
 }
 
@@ -598,7 +941,7 @@ fn pure_works() {
 		let call = Box::new(call_transfer(6, 1));
 		assert_ok!(Balances::transfer_allow_death(RuntimeOrigin::signed(3), anon, 5));
 		assert_eq!(Balances::free_balance(6), 0);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(1), anon, None, call));
+		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(1), anon, None, Box::new((*call).into())));
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Ok(()) }.into());
 		assert_eq!(Balances::free_balance(6), 1);
 
@@ -609,7 +952,12 @@ fn pure_works() {
 			1,
 			0,
 		)));
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(2), anon2, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(2),
+			anon2,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		let de: DispatchError = DispatchError::from(Error::<Test>::NoPermission).stripped();
 		System::assert_last_event(ProxyEvent::ProxyExecuted { result: Err(de) }.into());
 		assert_noop!(
@@ -617,10 +965,15 @@ fn pure_works() {
 			Error::<Test>::NoPermission
 		);
 		assert_eq!(Balances::free_balance(1), 1);
-		assert_ok!(Proxy::proxy(RuntimeOrigin::signed(1), anon, None, call.clone()));
+		assert_ok!(Proxy::proxy(
+			RuntimeOrigin::signed(1),
+			anon,
+			None,
+			Box::new((*call.clone()).into())
+		));
 		assert_eq!(Balances::free_balance(1), 3);
 		assert_noop!(
-			Proxy::proxy(RuntimeOrigin::signed(1), anon, None, call.clone()),
+			Proxy::proxy(RuntimeOrigin::signed(1), anon, None, Box::new((*call.clone()).into())),
 			Error::<Test>::NotProxy
 		);
 

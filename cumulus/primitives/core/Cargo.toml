@@ -1,6 +1,6 @@
 [package]
 name = "cumulus-primitives-core"
-version = "0.27.0"
+version = "0.29.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -27,10 +27,14 @@ polkadot-parachain-primitives = { workspace = true }
 polkadot-primitives = { workspace = true }
 xcm = { workspace = true }
 
+# Cumulus
+cumulus-primitives-spec-messaging = { workspace = true }
+
 [features]
 default = ["std"]
 std = [
 	"codec/std",
+	"cumulus-primitives-spec-messaging/std",
 	"polkadot-core-primitives/std",
 	"polkadot-parachain-primitives/std",
 	"polkadot-primitives/std",

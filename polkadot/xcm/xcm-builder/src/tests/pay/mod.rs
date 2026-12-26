@@ -16,7 +16,7 @@
 
 use super::*;
 
-mod mock;
+pub(crate) mod mock;
 mod pay;
 mod salary;
 mod transfer;

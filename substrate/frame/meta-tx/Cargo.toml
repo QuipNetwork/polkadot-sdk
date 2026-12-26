@@ -2,7 +2,7 @@
 name = "pallet-meta-tx"
 description = "FRAME pallet enabling meta transactions."
 license = "Apache-2.0"
-version = "0.12.0"
+version = "0.14.0"
 edition.workspace = true
 authors.workspace = true
 homepage.workspace = true
@@ -23,7 +23,6 @@ frame-system = { workspace = true }
 sp-core = { workspace = true }
 sp-io = { workspace = true }
 sp-runtime = { workspace = true }
-sp-std = { workspace = true }
 
 [dev-dependencies]
 pallet-balances = { workspace = true, default-features = true }
@@ -44,7 +43,6 @@ std = [
 	"sp-core/std",
 	"sp-io/std",
 	"sp-runtime/std",
-	"sp-std/std",
 ]
 runtime-benchmarks = [
 	"frame-benchmarking/runtime-benchmarks",

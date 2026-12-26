@@ -1549,14 +1549,15 @@ impl<T: Config> Pallet<T> {
 	/// Get a list of the first [`MAX_PARA_HEADS`] para heads sorted by para_id.
 	/// This method is likely to be removed in the future.
 	pub fn sorted_para_heads() -> Vec<(u32, Vec<u8>)> {
-		let mut heads: Vec<(u32, Vec<u8>)> = Heads::<T>::iter()
-			.map(|(id, head)| (id.into(), head.0))
+		// Only collect the ids, heads are loaded lazily up to the limit.
+		let mut ids: Vec<ParaId> = Heads::<T>::iter_keys().collect();
+		ids.sort();
+		ids.into_iter()
+			.filter_map(|id| Heads::<T>::get(id).map(|head| (id.into(), head.0)))
 			// Skip undersized heads; see `MIN_PARA_HEAD_LEN`.
 			.filter(|(_id, head_data)| head_data.len() >= MIN_PARA_HEAD_LEN)
-			.collect();
-		heads.sort_by_key(|(id, _)| *id);
-		heads.truncate(MAX_PARA_HEADS);
-		heads
+			.take(MAX_PARA_HEADS)
+			.collect()
 	}
 
 	// Apply all para actions queued for the given session index.

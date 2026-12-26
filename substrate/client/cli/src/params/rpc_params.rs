@@ -170,7 +170,7 @@ pub struct RpcParams {
 	/// This applies per connection which includes both
 	/// JSON-RPC methods calls and subscriptions.
 	#[arg(long, default_value_t = RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN)]
-	pub rpc_message_buffer_capacity_per_connection: u32,
+	pub rpc_message_buffer_capacity_per_connection: NonZeroU32,
 
 	/// Disable RPC batch requests
 	#[arg(long, alias = "rpc_no_batch_requests", conflicts_with_all = &["rpc_max_batch_request_len"])]
@@ -342,7 +342,7 @@ pub struct RpcEndpoint {
 	/// Maximum number of subscriptions per connection.
 	pub max_subscriptions_per_connection: u32,
 	/// Maximum buffer capacity per connection.
-	pub max_buffer_capacity_per_connection: u32,
+	pub max_buffer_capacity_per_connection: NonZeroU32,
 	/// Rate limit per minute.
 	pub rate_limit: Option<NonZeroU32>,
 	/// Whether to trust proxy headers for rate limiting.
@@ -641,7 +641,27 @@ mod tests {
 		assert_eq!(endpoint.max_payload_in_mb, 4);
 		assert_eq!(endpoint.max_payload_out_mb, 3);
 		assert_eq!(endpoint.max_subscriptions_per_connection, 7);
-		assert_eq!(endpoint.max_buffer_capacity_per_connection, 8);
+		assert_eq!(endpoint.max_buffer_capacity_per_connection.get(), 8);
+	}
+
+	#[test]
+	fn zero_message_buffer_capacity_is_rejected() {
+		use clap::Parser;
+
+		#[derive(Parser)]
+		struct Cli {
+			#[clap(flatten)]
+			rpc_params: RpcParams,
+		}
+
+		const FLAG: &str = "--rpc-message-buffer-capacity-per-connection";
+		assert!(Cli::try_parse_from(["cli", FLAG, "0"]).is_err());
+		assert!(Cli::try_parse_from(["cli", FLAG, "8"]).is_ok());
+
+		assert!(RpcEndpoint::from_str(
+			"listen-addr=127.0.0.1:9944,max-buffer-capacity-per-connection=0"
+		)
+		.is_err());
 	}
 
 	#[test]

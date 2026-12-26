@@ -25,6 +25,7 @@ use people_westend_runtime::{
 	Balances, Block, Executive, ExistentialDeposit, Runtime, RuntimeCall, RuntimeOrigin,
 	TxExtension, UncheckedExtrinsic,
 };
+use sp_authority_discovery::AuthorityId as AuthorityDiscoveryId;
 use sp_core::crypto::Ss58Codec;
 use sp_keyring::Sr25519Keyring;
 use sp_runtime::{generic::Era, AccountId32, Either};
@@ -63,7 +64,10 @@ fn collator_session_keys() -> parachains_runtimes_test_utils::CollatorSessionKey
 	parachains_runtimes_test_utils::CollatorSessionKeys::new(
 		AccountId::from(Sr25519Keyring::Alice),
 		AccountId::from(Sr25519Keyring::Alice),
-		people_westend_runtime::SessionKeys { aura: AuraId::from(Sr25519Keyring::Alice.public()) },
+		people_westend_runtime::SessionKeys {
+			aura: AuraId::from(Sr25519Keyring::Alice.public()),
+			authority_discovery: AuthorityDiscoveryId::from(Sr25519Keyring::Alice.public()),
+		},
 	)
 }
 
@@ -307,4 +311,78 @@ fn dust_removal_goes_to_accumulation_account() {
 			assert_eq!(accumulation_after, accumulation_before + dust);
 			assert_eq!(<Balances as Inspect<AccountId>>::balance(&bob), 0);
 		});
+}
+
+#[test]
+fn relay_proof_request_includes_the_validator_collators_randomness_key() {
+	use cumulus_primitives_core::{
+		relay_chain::well_known_keys::ONE_EPOCH_AGO_RANDOMNESS,
+		runtime_decl_for_key_to_include_in_relay_proof::KeyToIncludeInRelayProofV1,
+		RelayStorageKey,
+	};
+	// GIVEN the runtime wires pallet-validator-collators, which reads the relay chain epoch
+	// randomness from every relay chain state proof
+	// WHEN a collator asks the runtime which relay chain keys to prove
+	let keys = Runtime::keys_to_prove().keys;
+	// THEN the randomness key is requested
+	assert!(keys.contains(&RelayStorageKey::Top(ONE_EPOCH_AGO_RANDOMNESS.to_vec())));
+}
+
+#[test]
+fn staking_operator_proxy_manages_session_keys_only() {
+	use frame_support::traits::InstanceFilter;
+	use people_westend_runtime::ProxyType;
+
+	let operator = ProxyType::StakingOperator;
+	let remark = || RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+
+	// GIVEN a `StakingOperator` proxy
+	// THEN it can manage the session keys with which a validator collates here, also in a batch
+	assert!(operator.filter(&RuntimeCall::Session(pallet_session::Call::set_keys {
+		keys: people_westend_runtime::SessionKeys {
+			aura: AuraId::from(Sr25519Keyring::Alice.public()),
+			authority_discovery: AuthorityDiscoveryId::from(Sr25519Keyring::Alice.public()),
+		},
+		proof: vec![],
+	})));
+	assert!(operator.filter(&RuntimeCall::Session(pallet_session::Call::purge_keys {})));
+	assert!(operator.filter(&RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![] })));
+	assert!(
+		operator.filter(&RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: vec![] }))
+	);
+	assert!(
+		operator.filter(&RuntimeCall::Utility(pallet_utility::Call::force_batch { calls: vec![] }))
+	);
+
+	// AND it can do nothing else, neither move funds nor dispatch as another origin
+	assert!(!operator.filter(&remark()));
+	assert!(!operator.filter(&RuntimeCall::Balances(pallet_balances::Call::transfer_all {
+		dest: AccountId::from(ALICE).into(),
+		keep_alive: false,
+	})));
+	assert!(!operator.filter(&RuntimeCall::Utility(pallet_utility::Call::as_derivative {
+		index: 0,
+		call: Box::new(remark().into()),
+	})));
+	assert!(!operator.filter(&RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
+		delegate: AccountId::from(ALICE).into(),
+		proxy_type: ProxyType::Any,
+		delay: 0,
+	})));
+
+	// AND only `Any` and `NonTransfer`, which admit every call it admits, are its supersets
+	assert!(ProxyType::Any.is_superset(&operator));
+	assert!(ProxyType::NonTransfer.is_superset(&operator));
+	assert!(!ProxyType::Collator.is_superset(&operator));
+	assert!(!operator.is_superset(&ProxyType::NonTransfer));
+}
+
+/// The trap account migration of `pallet_xcm` funds the trap account and keeps the existing traps
+/// claimable as legacy traps.
+#[test]
+fn pallet_xcm_trap_account_migration_works() {
+	parachains_runtimes_test_utils::test_cases::pallet_xcm_trap_account_migration_works::<Runtime>(
+		collator_session_keys(),
+		1004,
+	)
 }

@@ -39,7 +39,10 @@ use cumulus_primitives_core::{
 	ParaId, PersistedValidationData, UpwardMessage, UpwardMessageSender, VerifySchedulingSignature,
 	XcmpMessageHandler, XcmpMessageSource,
 };
-use cumulus_primitives_parachain_inherent::{v0, MessageQueueChain, ParachainInherentData};
+use cumulus_primitives_parachain_inherent::{
+	v0, HashedMessage, MessageQueueChain, ParachainInherentData,
+};
+use cumulus_primitives_spec_messaging::ProvideConsumptionRecord;
 use frame_support::{
 	dispatch::{DispatchClass, DispatchResult},
 	ensure,
@@ -107,7 +110,7 @@ pub use relay_state_snapshot::{MessagingStateSnapshot, RelayChainStateProof};
 pub use unincluded_segment::{Ancestor, UsedBandwidth};
 pub use weights::WeightInfo;
 
-use crate::parachain_inherent::AbridgedInboundMessagesSizeInfo;
+use crate::parachain_inherent::{AbridgedInboundMessagesSizeInfo, InboundHrmpMessageId};
 pub use pallet::*;
 
 const LOG_TARGET: &str = "runtime::parachain-system";
@@ -327,6 +330,15 @@ pub mod pallet {
 		///
 		/// The `RelayParentOffset` config continues to define the header chain length.
 		type SchedulingSignatureVerifier: cumulus_primitives_core::VerifySchedulingSignature;
+
+		/// Source of the speculative-messaging consumption records `validate_block` turns into
+		/// `Requires`. `()` if the chain does not participate.
+		///
+		/// Before emitting either signal, deploy validators that decode `Provides` and `Requires`
+		/// and a relay runtime that checks `Requires`. Before emitting SPMS digests, upgrade
+		/// collators to append `Provides`. Before enabling consumption, upgrade parachain nodes to
+		/// recover V3 PoVs and collators to include the required lifts in them.
+		type ConsumptionRecordSource: ProvideConsumptionRecord;
 	}
 
 	#[pallet::hooks]
@@ -468,13 +480,15 @@ pub mod pallet {
 					Self::send_ump_signals(core_info);
 				}
 
+				let remaining_total_size: usize = up.iter().map(UpwardMessage::len).sum();
+				PendingUpwardMessagesSize::<T>::set(remaining_total_size.saturated_into());
+
 				// If the total size of the pending messages is less than the threshold,
 				// we decrease the fee factor, since the queue is less congested.
 				// This makes delivery of new messages cheaper.
 				let threshold = host_config
 					.max_upward_queue_size
 					.saturating_div(ump_constants::THRESHOLD_FACTOR);
-				let remaining_total_size: usize = up.iter().map(UpwardMessage::len).sum();
 				if remaining_total_size <= threshold as usize {
 					Self::decrease_fee_factor(());
 				}
@@ -1049,7 +1063,7 @@ pub mod pallet {
 	///
 	/// We need to keep track of this to filter the messages that have been already processed.
 	#[pallet::storage]
-	pub type LastProcessedHrmpMessage<T: Config> = StorageValue<_, InboundMessageId>;
+	pub type LastProcessedHrmpMessage<T: Config> = StorageValue<_, InboundHrmpMessageId>;
 
 	/// HRMP messages that were sent in a block.
 	///
@@ -1067,6 +1081,11 @@ pub mod pallet {
 	/// Upward messages that are still pending and not yet sent to the relay chain.
 	#[pallet::storage]
 	pub type PendingUpwardMessages<T: Config> = StorageValue<_, Vec<UpwardMessage>, ValueQuery>;
+
+	/// The total size of the upward messages that are still pending and not yet sent to
+	/// the relay chain.
+	#[pallet::storage]
+	pub type PendingUpwardMessagesSize<T: Config> = StorageValue<_, u64, ValueQuery>;
 
 	/// Upward signals that are still pending and not yet sent to the relay chain.
 	///
@@ -1305,9 +1324,11 @@ impl<T: Config> Pallet<T> {
 		let downward_messages = downward_messages.into_abridged(&mut size_limit);
 
 		// HRMP.
-		let last_processed_msg = LastProcessedHrmpMessage::<T>::get()
-			.unwrap_or(InboundMessageId { sent_at: last_relay_block_number, reverse_idx: 0 });
-		horizontal_messages.drop_processed_messages(&last_processed_msg);
+		let last_processed_msg =
+			LastProcessedHrmpMessage::<T>::get().unwrap_or(InboundHrmpMessageId::Generic(
+				InboundMessageId { sent_at: last_relay_block_number, reverse_idx: 0 },
+			));
+		horizontal_messages.drop_hrmp_processed_messages(&last_processed_msg);
 		size_limit = size_limit.saturating_add(messages_collection_size_limit);
 		let horizontal_messages = horizontal_messages.into_abridged(&mut size_limit);
 
@@ -1468,20 +1489,32 @@ impl<T: Config> Pallet<T> {
 
 		if messages.is_empty() {
 			Self::check_hrmp_mcq_heads(ingress_channels, &mut mqc_heads);
-			let last_processed_msg =
-				InboundMessageId { sent_at: relay_parent_number, reverse_idx: 0 };
 
-			LastProcessedHrmpMessage::<T>::put(last_processed_msg);
 			HrmpWatermark::<T>::put(relay_parent_number);
 			LastHrmpMqcHeads::<T>::put(&mqc_heads); // write back in case of modification
 
 			return T::DbWeight::get().reads_writes(1, 2);
 		}
 
+		let max_weight =
+			<ReservedXcmpWeightOverride<T>>::get().unwrap_or_else(T::ReservedXcmpWeight::get);
+		let (mut num_processed_pages, weight_used) = T::XcmpMessageHandler::handle_xcmp_messages(
+			horizontal_messages.flat_msgs_iter(),
+			max_weight,
+		);
+		num_processed_pages = cmp::min(num_processed_pages, messages.len());
+		let (processed_messages, unprocessed_messages) = messages.split_at(num_processed_pages);
+
 		let mut prev_msg_metadata = None;
 		let mut last_processed_block = HrmpWatermark::<T>::get();
-		let mut last_processed_msg = InboundMessageId { sent_at: 0, reverse_idx: 0 };
-		for (sender, msg) in messages {
+		let mut last_processed_msg =
+			LastProcessedHrmpMessage::<T>::get().unwrap_or(InboundHrmpMessageId::Specific {
+				sent_at: 0,
+				sender: 0.into(),
+				reverse_idx: u32::MAX,
+			});
+
+		for (sender, msg) in processed_messages {
 			Self::check_hrmp_message_metadata(
 				ingress_channels,
 				&mut prev_msg_metadata,
@@ -1489,15 +1522,23 @@ impl<T: Config> Pallet<T> {
 			);
 			mqc_heads.entry(*sender).or_default().extend_hrmp(msg);
 
-			if msg.sent_at > last_processed_msg.sent_at && last_processed_msg.sent_at > 0 {
-				last_processed_block = last_processed_msg.sent_at;
+			if msg.sent_at > last_processed_msg.sent_at() {
+				last_processed_block = last_processed_block.max(last_processed_msg.sent_at());
 			}
-			last_processed_msg.sent_at = msg.sent_at;
+			last_processed_msg = InboundHrmpMessageId::Specific {
+				sent_at: msg.sent_at,
+				sender: *sender,
+				reverse_idx: 0,
+			};
 		}
 
 		LastHrmpMqcHeads::<T>::put(&mqc_heads);
 
-		for (sender, msg) in hashed_messages {
+		let unprocessed_messages = unprocessed_messages
+			.iter()
+			.map(|(sender, msg)| (*sender, HashedMessage::from(msg)))
+			.collect::<Vec<_>>();
+		for (sender, msg) in unprocessed_messages.iter().chain(hashed_messages) {
 			Self::check_hrmp_message_metadata(
 				ingress_channels,
 				&mut prev_msg_metadata,
@@ -1505,22 +1546,25 @@ impl<T: Config> Pallet<T> {
 			);
 			mqc_heads.entry(*sender).or_default().extend_with_hashed_msg(msg);
 
-			if msg.sent_at == last_processed_msg.sent_at {
-				last_processed_msg.reverse_idx += 1;
+			if last_processed_msg.sent_at() == msg.sent_at &&
+				(last_processed_msg.sender() == Some(*sender) ||
+					last_processed_msg.sender() == None)
+			{
+				last_processed_msg.inc_reverse_idx();
 			}
 		}
-		if last_processed_msg.sent_at > 0 && last_processed_msg.reverse_idx == 0 {
-			last_processed_block = last_processed_msg.sent_at;
+		match unprocessed_messages.iter().chain(hashed_messages).next() {
+			Some((_, first_unprocessed_msg)) => {
+				if first_unprocessed_msg.sent_at > last_processed_msg.sent_at() {
+					last_processed_block = last_processed_block.max(last_processed_msg.sent_at());
+				}
+			},
+			None => {
+				last_processed_block = last_processed_block.max(last_processed_msg.sent_at());
+			},
 		}
 		LastProcessedHrmpMessage::<T>::put(&last_processed_msg);
 		Self::check_hrmp_mcq_heads(ingress_channels, &mut mqc_heads);
-
-		let max_weight =
-			<ReservedXcmpWeightOverride<T>>::get().unwrap_or_else(T::ReservedXcmpWeight::get);
-		let weight_used = T::XcmpMessageHandler::handle_xcmp_messages(
-			horizontal_messages.flat_msgs_iter(),
-			max_weight,
-		);
 
 		// Update watermark
 		HrmpWatermark::<T>::put(last_processed_block);
@@ -1853,39 +1897,32 @@ impl<T: Config> Pallet<T> {
 		// may change so that the message is no longer valid.
 		//
 		// However, changing this setting is expected to be rare.
-		if let Some(cfg) = HostConfiguration::<T>::get() {
-			if message_len > cfg.max_upward_message_size as usize {
-				return Err(MessageSendError::TooBig);
-			}
-			let threshold =
-				cfg.max_upward_queue_size.saturating_div(ump_constants::THRESHOLD_FACTOR);
-			// We check the threshold against total size and not number of messages since messages
-			// could be big or small.
-			<PendingUpwardMessages<T>>::append(message.clone());
-			let pending_messages = PendingUpwardMessages::<T>::get();
-			let total_size: usize = pending_messages.iter().map(UpwardMessage::len).sum();
-			if total_size > threshold as usize {
-				// We increase the fee factor by a factor based on the new message's size in KB
-				Self::increase_fee_factor((), message_len as u128);
-			}
-		} else {
+
+		let Some(cfg) = HostConfiguration::<T>::get() else {
 			// This storage field should carry over from the previous block. So if it's None
 			// then it must be that this is an edge-case where a message is attempted to be
 			// sent at the first block.
-			//
-			// Let's pass this message through. I think it's not unreasonable to expect that
-			// the message is not huge and it comes through, but if it doesn't it can be
-			// returned back to the sender.
-			//
-			// Thus fall through here.
-			<PendingUpwardMessages<T>>::append(message.clone());
+			// Let's stay safe and reject this message.
+			return Err(MessageSendError::NoChannel);
 		};
+		if message_len > cfg.max_upward_message_size as usize {
+			return Err(MessageSendError::TooBig);
+		}
 
-		// The relay ump does not use using_encoded
-		// We apply the same this to use the same hash
-		let hash = sp_io::hashing::blake2_256(&message);
-		Self::deposit_event(Event::UpwardMessageSent { message_hash: Some(hash) });
-		Ok((0, hash))
+		let message_hash = sp_io::hashing::blake2_256(&message);
+		PendingUpwardMessages::<T>::append(message);
+		let total_size =
+			PendingUpwardMessagesSize::<T>::get().saturating_add(message_len.saturated_into());
+		PendingUpwardMessagesSize::<T>::set(total_size);
+
+		let threshold = cfg.max_upward_queue_size.saturating_div(ump_constants::THRESHOLD_FACTOR);
+		if total_size > threshold as u64 {
+			// We increase the fee factor by a factor based on the new message's size in KB
+			Self::increase_fee_factor((), message_len as u128);
+		}
+
+		Self::deposit_event(Event::UpwardMessageSent { message_hash: Some(message_hash) });
+		Ok((0, message_hash))
 	}
 
 	/// Get the relay chain block number which was used as an anchor for the last block in this
@@ -1940,6 +1977,7 @@ impl<T: Config> UpwardMessageSender for Pallet<T> {
 
 impl<T: Config> InspectMessageQueues for Pallet<T> {
 	fn clear_messages() {
+		PendingUpwardMessagesSize::<T>::set(0);
 		PendingUpwardMessages::<T>::kill();
 	}
 

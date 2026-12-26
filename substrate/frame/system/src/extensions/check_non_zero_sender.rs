@@ -50,26 +50,29 @@ impl<T: Config + Send + Sync> CheckNonZeroSender<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckNonZeroSender<T> {
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckNonZeroSender<T>
+where
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = T::RuntimeOrigin>,
+{
 	const IDENTIFIER: &'static str = "CheckNonZeroSender";
 	type Implicit = ();
 	type Val = ();
 	type Pre = ();
 
-	fn weight(&self, _: &T::RuntimeCall) -> sp_weights::Weight {
+	fn weight(&self, _: &Call) -> sp_weights::Weight {
 		<T::ExtensionsWeightInfo as super::WeightInfo>::check_non_zero_sender()
 	}
 
 	fn validate(
 		&self,
 		origin: <T as Config>::RuntimeOrigin,
-		_call: &T::RuntimeCall,
-		_info: &DispatchInfoOf<T::RuntimeCall>,
+		_call: &Call,
+		_info: &DispatchInfoOf<Call>,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Encode,
 		_source: TransactionSource,
-	) -> sp_runtime::traits::ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> sp_runtime::traits::ValidateResult<Self::Val, Call> {
 		if let Some(who) = origin.as_signer() {
 			if who.using_encoded(|d| d.iter().all(|x| *x == 0)) {
 				return Err(InvalidTransaction::BadSigner.into());
@@ -77,7 +80,7 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckNonZ
 		}
 		Ok((Default::default(), (), origin))
 	}
-	impl_tx_ext_default!(T::RuntimeCall; prepare);
+	impl_tx_ext_default!(Call; prepare);
 }
 
 #[cfg(test)]

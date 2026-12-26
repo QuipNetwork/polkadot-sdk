@@ -22,6 +22,7 @@
 use std::{
 	fs,
 	io::{self, Write},
+	num::NonZeroU32,
 	path::PathBuf,
 	sync::Arc,
 };
@@ -477,7 +478,7 @@ impl sc_cli::CliConfiguration for NormalizedRunCmd {
 		self.base.rpc_max_subscriptions_per_connection()
 	}
 
-	fn rpc_buffer_capacity_per_connection(&self) -> sc_cli::Result<u32> {
+	fn rpc_buffer_capacity_per_connection(&self) -> sc_cli::Result<NonZeroU32> {
 		Ok(self.base.rpc_params.rpc_message_buffer_capacity_per_connection)
 	}
 

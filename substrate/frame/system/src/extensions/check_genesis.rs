@@ -53,7 +53,10 @@ impl<T: Config + Send + Sync> CheckGenesis<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckGenesis<T> {
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for CheckGenesis<T>
+where
+	Call: sp_runtime::traits::Dispatchable<RuntimeOrigin = T::RuntimeOrigin>,
+{
 	const IDENTIFIER: &'static str = "CheckGenesis";
 	type Implicit = T::Hash;
 	fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
@@ -61,10 +64,10 @@ impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for CheckGene
 	}
 	type Val = ();
 	type Pre = ();
-	fn weight(&self, _: &T::RuntimeCall) -> sp_weights::Weight {
+	fn weight(&self, _: &Call) -> sp_weights::Weight {
 		// All transactions will always read the hash of the genesis block, so to avoid
 		// charging this multiple times in a block we manually set the proof size to 0.
 		<T::ExtensionsWeightInfo as super::WeightInfo>::check_genesis().set_proof_size(0)
 	}
-	impl_tx_ext_default!(T::RuntimeCall; validate prepare);
+	impl_tx_ext_default!(Call; validate prepare);
 }

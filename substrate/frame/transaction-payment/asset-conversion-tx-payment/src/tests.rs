@@ -35,6 +35,9 @@ use sp_runtime::{
 	BuildStorage,
 };
 
+/// The extension under test.
+type Charge = ChargeAssetTxPayment<Runtime>;
+
 const CALL: &<Runtime as frame_system::Config>::RuntimeCall =
 	&RuntimeCall::Balances(BalancesCall::transfer_allow_death { dest: 2, value: 69 });
 
@@ -173,7 +176,7 @@ fn transaction_payment_in_native_possible() {
 			let initial_balance = 10 * balance_factor;
 			assert_eq!(Balances::free_balance(1), initial_balance - 5 - 5 - 15 - 10);
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&default_post_info(),
@@ -197,7 +200,7 @@ fn transaction_payment_in_native_possible() {
 					.saturating_add(extension_weight),
 			);
 			// The extension weight refund should be taken into account in `post_dispatch`.
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -276,7 +279,7 @@ fn transaction_payment_in_asset_possible() {
 				amount: fee_in_asset,
 			}));
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(WEIGHT_5), // estimated tx weight
 				&default_post_info(),        // weight actually used == estimated
@@ -410,7 +413,7 @@ fn transaction_payment_without_fee() {
 			.unwrap();
 			assert_eq!(refund, 199);
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(WEIGHT_5),
 				&post_info_from_pays(Pays::No),
@@ -505,7 +508,7 @@ fn asset_transaction_payment_with_tip_and_refund() {
 			}));
 
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(ext_weight));
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -599,7 +602,7 @@ fn payment_from_account_with_only_assets() {
 			// check that fee was charged in the given asset
 			assert_eq!(Assets::balance(asset_id, caller), balance - fee_in_asset);
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(WEIGHT_5),
 				&default_post_info(),
@@ -668,7 +671,7 @@ fn converted_fee_is_never_zero_if_input_fee_is_not() {
 				// `Pays::No` implies there are no fees
 				assert_eq!(Assets::balance(asset_id, caller), balance);
 
-				assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+				assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 					pre,
 					&info_from_pays(Pays::No),
 					&post_info_from_pays(Pays::No),
@@ -699,7 +702,7 @@ fn converted_fee_is_never_zero_if_input_fee_is_not() {
 				.unwrap();
 			assert_eq!(Assets::balance(asset_id, caller), balance - fee_in_asset);
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(Weight::from_parts(weight, 0)),
 				&default_post_info(),
@@ -762,7 +765,7 @@ fn post_dispatch_fee_is_zero_if_pre_dispatch_fee_is_zero() {
 
 			// `Pays::Yes` on post-dispatch does not mean we pay (we never charge more than the
 			// initial fee)
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_pays(Pays::No),
 				&post_info_from_pays(Pays::Yes),
@@ -810,7 +813,7 @@ fn fee_with_native_asset_passed_with_id() {
 
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 			assert_eq!(
-				ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+				<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 					pre,
 					&info_from_weight(WEIGHT_100),
 					&post_info,
@@ -919,7 +922,7 @@ fn transfer_add_and_remove_account() {
 			// make sure the refund amount is enough to create the account.
 			assert!(token_refund >= min_balance);
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info_from_weight(WEIGHT_50),
@@ -969,7 +972,7 @@ fn no_fee_and_no_weight_for_other_origins() {
 			pays_fee: Default::default(),
 		};
 
-		<ChargeAssetTxPayment<Runtime> as TransactionExtension<RuntimeCall>>::post_dispatch(
+		<Charge as TransactionExtension<RuntimeCall>>::post_dispatch(
 			pre,
 			&info,
 			&mut post_info,
@@ -1148,7 +1151,7 @@ fn native_asset_refund_reports_corrected_fee_in_event() {
 			let expected_fee = initial_fee - final_weight;
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(WEIGHT_100),
 				&post_info,
@@ -1211,7 +1214,7 @@ fn post_dispatch_ok_when_native_account_killed_post_withdraw() {
 			// Actual weight is less than estimated — refund would normally be due.
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info_from_weight(WEIGHT_100),
 				&post_info,
@@ -1301,7 +1304,7 @@ fn asset_account_killed_post_withdraw_emits_full_fee_event() {
 
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -1405,7 +1408,7 @@ fn post_dispatch_ok_when_asset_account_blocked_post_withdraw() {
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 
 			// Security invariant: post_dispatch must NOT return `Err`.
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -1506,7 +1509,7 @@ fn post_dispatch_ok_when_native_account_has_no_free_balance() {
 
 			// (Use the full `info` so `compute_actual_fee` accounts for the declared
 			// extension_weight; otherwise the refund would exceed ED and hit B1.)
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,
@@ -1628,7 +1631,7 @@ fn post_dispatch_ok_when_pool_asset_dusted_post_withdraw() {
 
 			let post_info = post_info_from_weight(WEIGHT_50.saturating_add(extension_weight));
 
-			assert_ok!(ChargeAssetTxPayment::<Runtime>::post_dispatch_details(
+			assert_ok!(<Charge as TransactionExtension<RuntimeCall>>::post_dispatch_details(
 				pre,
 				&info,
 				&post_info,

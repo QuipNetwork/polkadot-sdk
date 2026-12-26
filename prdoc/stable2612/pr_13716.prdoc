@@ -1,0 +1,80 @@
+title: "pallet-xcm: hold trapped assets in a dedicated trap account"
+
+doc:
+  - audience: Runtime Dev
+    description: |
+      Trapped assets are now held by a trap account. Before, they were in no balance but still
+      counted in total issuance. Now the sum of balances equals total issuance.
+
+      What you must do:
+      - Add `type TrapAccountLocation` to your `pallet_xcm::Config`. Chains with 32-byte account
+        ids can use `pallet_xcm::AccountId32TrapLocation`.
+      - Give the trap account (`pallet_xcm::Pallet::trap_account()`) the existential deposit.
+        New chains: fund it at genesis. Existing chains: add
+        `pallet_xcm::migration::v2::MigrateToV2<Runtime>` (storage version 1 -> 2). It mints the
+        existential deposit into the trap account and changes nothing else.
+
+      What changes:
+      - New traps are stored per claimer and asset: fungible amounts in `HeldAssetTraps`,
+        non-fungible instances in `HeldNonFungibleAssetTraps`.
+      - A claim can take any part of the assets recorded for the claimer. It gets all the
+        requested assets or none.
+      - If the trap account cannot receive an asset, the asset is burned. It is still recorded
+        for the claimer, and the new `AssetsTrapFailed` event reports it. It can be claimed after
+        the issuer (or governance) mints the same amount into the trap account.
+      - The `hash` in `AssetsTrapped` and `AssetsClaimed` is only an event identifier. Claims do
+        not need it.
+      - Old traps stay in the `AssetTraps` storage map, named `LegacyAssetTraps` in code. Nothing
+        is added to it. Its traps are claimed as before.
+      - `LegacyAssetTraps` and `Pallet::legacy_asset_trap` are deprecated. They will be removed
+        by December 2027, with all assets still unclaimed in them.
+      - `Pallet::asset_trap` is replaced by `Pallet::held_asset_trap` and
+        `Pallet::held_non_fungible_asset_trap`.
+
+  - audience: Runtime User
+    description: |
+      - Assets trapped from now on can be claimed in parts. You do not need to name the exact
+        set of assets that was trapped.
+      - Assets trapped before this upgrade are claimed as before. Claim them before December
+        2027: after that they are removed and lost.
+      - Issuers of non-sufficient assets: call `assets.touch_other(asset_id, trap_account)` once.
+        Without it, the trap account may be unable to hold your asset, and the asset is burned
+        when trapped.
+      - If an `AssetsTrapFailed` event names your asset: call `touch_other` as above, then
+        `mint` the reported amount into the trap account. The owner can then claim it.
+
+crates:
+  - name: pallet-xcm
+    bump: major
+  - name: parachains-runtimes-test-utils
+    bump: minor
+  - name: westend-runtime
+    bump: none
+  - name: rococo-runtime
+    bump: none
+  - name: asset-hub-westend-runtime
+    bump: none
+  - name: asset-hub-rococo-runtime
+    bump: none
+  - name: bridge-hub-westend-runtime
+    bump: none
+  - name: bridge-hub-rococo-runtime
+    bump: none
+  - name: collectives-westend-runtime
+    bump: none
+  - name: coretime-westend-runtime
+    bump: none
+  - name: people-westend-runtime
+    bump: none
+  - name: penpal-runtime
+    bump: minor
+  - name: yet-another-parachain-runtime
+    bump: minor
+  - name: xcm-runtime-apis
+    bump: patch
+  - name: staging-xcm-builder
+    bump: patch
+  - name: pallet-xcm-precompiles
+    bump: patch
+  - name: xcm-simulator-example
+    bump: patch

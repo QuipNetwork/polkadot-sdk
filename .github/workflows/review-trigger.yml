@@ -28,15 +28,31 @@ jobs:
           echo "reviews=$(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews --jq '[.[].state]')" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Get author permission
+        # author_association in the event payload can be NONE for org members,
+        # so ask the API for the author's effective permission on the repository.
+        id: author
+        if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+        run: |
+          PERMISSION=$(gh api "repos/${{ github.repository }}/collaborators/${AUTHOR}/permission" --jq '.permission' || echo none)
+          echo "Permission of ${AUTHOR}: ${PERMISSION}"
+          echo "permission=${PERMISSION}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
       - name: Fail when author pushes new code
         # Require new reviews when the author is pushing and he is not a member
+        # and has no write access to the repository
         if: |
           contains(fromJson(steps.comments.outputs.reviews), 'APPROVED') &&
           github.event_name == 'pull_request_target' &&
-          github.event.action == 'synchronize' && 
-          github.event.sender.login == github.event.pull_request.user.login && 
-          github.event.pull_request.author_association != 'CONTRIBUTOR' && 
-          github.event.pull_request.author_association != 'MEMBER'
+          github.event.action == 'synchronize' &&
+          github.event.sender.login == github.event.pull_request.user.login &&
+          github.event.pull_request.author_association != 'CONTRIBUTOR' &&
+          github.event.pull_request.author_association != 'MEMBER' &&
+          steps.author.outputs.permission != 'admin' &&
+          steps.author.outputs.permission != 'maintain' &&
+          steps.author.outputs.permission != 'write'
         run: |
           # We get the list of reviewers who approved the PR
           REVIEWERS=$(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews \
@@ -79,7 +95,7 @@ jobs:
           echo "Saving PR number: $PR_NUMBER"
           mkdir -p ./pr
           echo $PR_NUMBER > ./pr/pr_number
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         name: Save PR number
         with:
           name: pr_number

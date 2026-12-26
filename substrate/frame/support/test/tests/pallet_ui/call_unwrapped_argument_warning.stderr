@@ -1,0 +1,27 @@
+error: use of deprecated constant `pallet::warnings::UnwrappedCallArgument_0::_w`:
+               It is deprecated to take a `RuntimeCall` as a call argument without wrapping it.
+               Please instead wrap it in `frame_support::dispatch::CachedCall`, as in `Box<CachedCall<<T as Config>::RuntimeCall>>`, so that it is weighed and encoded only once.
+  --> tests/pallet_ui/call_unwrapped_argument_warning.rs:35:11
+   |
+35 |             _call: Box<<T as frame_system::Config>::RuntimeCall>,
+   |                    ^^^
+   |
+   = note: `-D deprecated` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(deprecated)]`
+
+error: use of deprecated constant `pallet::warnings::UnwrappedCallArgument_1::_w`:
+               It is deprecated to take a `RuntimeCall` as a call argument without wrapping it.
+               Please instead wrap it in `frame_support::dispatch::CachedCall`, as in `Box<CachedCall<<T as Config>::RuntimeCall>>`, so that it is weighed and encoded only once.
+  --> tests/pallet_ui/call_unwrapped_argument_warning.rs:44:12
+   |
+44 |             _calls: Vec<(u32, Option<<T as frame_system::Config>::RuntimeCall>)>,
+   |                     ^^^
+
+error: associated function `error_metadata` is never used
+  --> tests/pallet_ui/call_unwrapped_argument_warning.rs:26:12
+   |
+26 |     #[pallet::pallet]
+   |               ^^^^^^ associated function in this implementation
+   |
+   = note: `-D dead-code` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(dead_code)]`

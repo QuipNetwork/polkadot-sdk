@@ -155,3 +155,32 @@ fn deal_with_fees_split_handles_empty_iterator() {
 		assert_eq!(get_other_handler_received(), 0);
 	});
 }
+
+#[test]
+fn deal_with_fees_split_on_unbalanced_splits_single_credit() {
+	new_test_ext(true).execute_with(|| {
+		use frame_support::traits::fungible::Balanced;
+
+		reset_other_handler();
+		let accumulation_account = AccumulateForwardPallet::accumulation_account();
+		let ed = <Balances as Inspect<_>>::minimum_balance();
+		let issuance_before = <Balances as Inspect<_>>::total_issuance();
+
+		// Given: accumulation account has ED
+		assert_eq!(BalancesPallet::<Test>::free_balance(accumulation_account), ed);
+
+		// When: a single credit of 100 is passed to `on_unbalanced` with 50% accumulated, as the
+		// XCM trader `UsingComponents` does
+		let fees = <BalancesPallet<Test> as Balanced<u64>>::issue(100);
+		<DealWithFeesSplit<Test, FiftyPercent, MockOtherHandler> as OnUnbalanced<_>>::on_unbalanced(
+			fees,
+		);
+
+		// Then: the credit is split instead of burned; accumulation account gets ED + 50 and the
+		// other handler gets 50
+		assert_eq!(BalancesPallet::<Test>::free_balance(accumulation_account), ed + 50);
+		assert_eq!(get_other_handler_received(), 50);
+		// The accumulated half is not burned (the mock other handler drops its half)
+		assert_eq!(<Balances as Inspect<_>>::total_issuance(), issuance_before + 50);
+	});
+}

@@ -74,6 +74,7 @@ async fn telemetry_works() {
 				.args(&["--dev", "--tmp", "--telemetry-url"])
 				.arg(format!("ws://{} 10", addr))
 				.arg("--no-hardware-benchmarks")
+				.arg("--disable-webrtc")
 				.stdout(process::Stdio::piped())
 				.stderr(process::Stdio::piped())
 				.stdin(process::Stdio::null())

@@ -1,0 +1,11 @@
+title: 'BABE: restore epoch changes when the inner import does not import the block'
+doc:
+- audience: Node Operator
+  description: |-
+    BABE now restores its in-memory epoch changes when the inner block import returns `Ok` without
+    importing the block (e.g. `MissingState`), not only when it returns an error. Before, the epoch
+    change of such a block stayed in the tree, made later epoch lookups fail with `UnknownBlock` and
+    was written to disk with the next epoch change.
+crates:
+- name: sc-consensus-babe
+  bump: patch

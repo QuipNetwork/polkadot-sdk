@@ -24,7 +24,7 @@ use alloc::{
 
 use bitvec::{field::BitField, prelude::*, slice::BitSlice};
 
-use codec::{Decode, DecodeWithMemTracking, Encode};
+use codec::{Decode, DecodeAll, DecodeWithMemTracking, Encode};
 use scale_info::TypeInfo;
 
 use core::{
@@ -74,6 +74,8 @@ pub use signed::{EncodeAs, Signed, UncheckedSigned};
 pub mod async_backing;
 pub mod executor_params;
 pub mod slashing;
+pub mod speculative;
+pub use speculative::{CommitmentError, RequiresSet, StreamsRoot, MAX_COMMITMENT_ENTRIES};
 
 pub use async_backing::AsyncBackingParams;
 pub use executor_params::{
@@ -2716,6 +2718,18 @@ pub enum UMPSignal {
 	SelectCore(CoreSelector, ClaimQueueOffset),
 	/// A message sent by a parachain to promote the reputation of a given peerid.
 	ApprovedPeer(ApprovedPeerId),
+	/// A message sent by a parachain carrying this candidate's outgoing stream commitment root
+	/// (`Provides(StreamsRoot)`). The relay chain records these into its provides window.
+	Provides(StreamsRoot),
+	/// A message sent by a parachain carrying this candidate's expected incoming per-source
+	/// stream commitment roots (`Requires(RequiresSet)`). The relay chain matches these against
+	/// the provides window of the corresponding source parachains.
+	Requires(RequiresSet),
+}
+
+impl UMPSignal {
+	/// Number of signal variants.
+	const COUNT: usize = 4;
 }
 
 /// The default claim queue offset to be used if it's not configured/accessible in the parachain
@@ -2732,6 +2746,8 @@ pub type ApprovedPeerId = BoundedVec<u8, ConstU32<64>>;
 pub struct CandidateUMPSignals {
 	pub(super) select_core: Option<(CoreSelector, ClaimQueueOffset)>,
 	pub(super) approved_peer: Option<ApprovedPeerId>,
+	pub(super) provides: Option<StreamsRoot>,
+	pub(super) requires: Option<RequiresSet>,
 }
 
 impl CandidateUMPSignals {
@@ -2745,16 +2761,30 @@ impl CandidateUMPSignals {
 		self.approved_peer.as_ref()
 	}
 
+	/// Get a reference to the speculative-messaging `provides` UMP signal.
+	pub fn provides(&self) -> Option<&StreamsRoot> {
+		self.provides.as_ref()
+	}
+
+	/// Get a reference to the speculative-messaging `requires` UMP signal.
+	pub fn requires(&self) -> Option<&RequiresSet> {
+		self.requires.as_ref()
+	}
+
 	/// Returns `true` if UMP signals are empty.
 	pub fn is_empty(&self) -> bool {
-		self.select_core.is_none() && self.approved_peer.is_none()
+		self.select_core.is_none() &&
+			self.approved_peer.is_none() &&
+			self.provides.is_none() &&
+			self.requires.is_none()
 	}
 
 	fn try_decode_signal(
 		&mut self,
-		buffer: &mut impl codec::Input,
+		buffer: &mut &[u8],
 	) -> Result<(), CommittedCandidateReceiptError> {
-		match UMPSignal::decode(buffer)
+		// Trailing data is not allowed.
+		match UMPSignal::decode_all(buffer)
 			.map_err(|_| CommittedCandidateReceiptError::UmpSignalDecode)?
 		{
 			UMPSignal::ApprovedPeer(approved_peer_id) if self.approved_peer.is_none() => {
@@ -2762,6 +2792,12 @@ impl CandidateUMPSignals {
 			},
 			UMPSignal::SelectCore(core_selector, cq_offset) if self.select_core.is_none() => {
 				self.select_core = Some((core_selector, cq_offset));
+			},
+			UMPSignal::Provides(provides) if self.provides.is_none() => {
+				self.provides = Some(provides);
+			},
+			UMPSignal::Requires(requires) if self.requires.is_none() => {
+				self.requires = Some(requires);
 			},
 			_ => {
 				// This means that we got duplicate UMP signals.
@@ -2778,12 +2814,16 @@ impl CandidateUMPSignals {
 		select_core: Option<(CoreSelector, ClaimQueueOffset)>,
 		approved_peer: Option<ApprovedPeerId>,
 	) -> Self {
-		Self { select_core, approved_peer }
+		Self { select_core, approved_peer, provides: None, requires: None }
 	}
 }
 
 /// Separator between `XCM` and `UMPSignal`.
 pub const UMP_SEPARATOR: Vec<u8> = vec![];
+
+/// The maximum number of `UMPSignal` messages a candidate may carry — one per
+/// [`UMPSignal`] variant.
+pub const MAX_UMP_SIGNALS: usize = UMPSignal::COUNT;
 
 /// Utility function for skipping the ump signals.
 pub fn skip_ump_signals<'a>(
@@ -2806,15 +2846,15 @@ impl CandidateCommitments {
 			return Ok(res);
 		}
 
-		// Process first signal
-		let Some(first_signal) = signals_iter.next() else { return Ok(res) };
-		res.try_decode_signal(&mut first_signal.as_slice())?;
+		// At most one signal of each `UMPSignal` variant is allowed; `try_decode_signal`
+		// rejects duplicates. Bound the loop by the number of variants so a malformed
+		// candidate cannot force unbounded work.
+		for _ in 0..MAX_UMP_SIGNALS {
+			let Some(signal) = signals_iter.next() else { return Ok(res) };
+			res.try_decode_signal(&mut signal.as_slice())?;
+		}
 
-		// Process second signal
-		let Some(second_signal) = signals_iter.next() else { return Ok(res) };
-		res.try_decode_signal(&mut second_signal.as_slice())?;
-
-		// At most two signals are allowed
+		// No more signals than there are distinct variants are allowed.
 		if signals_iter.next().is_some() {
 			return Err(CommittedCandidateReceiptError::TooManyUMPSignals);
 		}
@@ -3314,6 +3354,198 @@ pub mod tests {
 
 		assert_eq!(info.next_rotation_at(), 20);
 		assert_eq!(info.last_rotation_at(), 15);
+	}
+
+	#[test]
+	fn ump_signals_extracts_provides_and_requires_roots() {
+		let provides = StreamsRoot(Hash::repeat_byte(1));
+		let requires =
+			RequiresSet::try_from_iter([(Id::from(2u32), StreamsRoot(Hash::repeat_byte(2)))])
+				.unwrap();
+
+		let upward_messages = alloc::vec![
+			UMP_SEPARATOR,
+			UMPSignal::Provides(provides).encode(),
+			UMPSignal::Requires(requires.clone()).encode(),
+		];
+
+		let commitments = CandidateCommitments {
+			upward_messages: upward_messages.try_into().unwrap(),
+			..Default::default()
+		};
+
+		let signals = commitments.ump_signals().expect("valid signals");
+		assert_eq!(signals.provides(), Some(&provides));
+		assert_eq!(signals.requires(), Some(&requires));
+	}
+
+	#[test]
+	fn ump_signals_accept_any_order() {
+		let provides = StreamsRoot(Hash::repeat_byte(1));
+		let requires =
+			RequiresSet::try_from_iter([(Id::from(2u32), StreamsRoot(Hash::repeat_byte(2)))])
+				.unwrap();
+		let upward_messages = alloc::vec![
+			UMP_SEPARATOR,
+			UMPSignal::Requires(requires.clone()).encode(),
+			UMPSignal::SelectCore(CoreSelector(1), ClaimQueueOffset(0)).encode(),
+			UMPSignal::Provides(provides).encode(),
+			UMPSignal::ApprovedPeer(Default::default()).encode(),
+		];
+		let commitments = CandidateCommitments {
+			upward_messages: upward_messages.try_into().unwrap(),
+			..Default::default()
+		};
+
+		let signals = commitments.ump_signals().expect("one of each, in any order");
+		assert_eq!(signals.provides(), Some(&provides));
+		assert_eq!(signals.requires(), Some(&requires));
+		assert_eq!(signals.core_selector(), Some((CoreSelector(1), ClaimQueueOffset(0))));
+	}
+
+	#[test]
+	fn ump_signals_reject_a_repeated_spec_msg_signal() {
+		let requires =
+			RequiresSet::try_from_iter([(Id::from(2u32), StreamsRoot(Hash::repeat_byte(2)))])
+				.unwrap();
+		let provides = |b| UMPSignal::Provides(StreamsRoot(Hash::repeat_byte(b))).encode();
+		for repeated in [
+			alloc::vec![provides(1), provides(1)],
+			alloc::vec![provides(1), provides(2)],
+			alloc::vec![
+				UMPSignal::Requires(requires.clone()).encode(),
+				provides(1),
+				UMPSignal::Requires(requires.clone()).encode(),
+			],
+		] {
+			let mut upward_messages = alloc::vec![UMP_SEPARATOR];
+			upward_messages.extend(repeated);
+			let commitments = CandidateCommitments {
+				upward_messages: upward_messages.try_into().unwrap(),
+				..Default::default()
+			};
+			assert_eq!(
+				commitments.ump_signals(),
+				Err(CommittedCandidateReceiptError::DuplicateUMPSignal)
+			);
+		}
+	}
+
+	#[test]
+	fn ump_signal_count_and_indices_are_pinned() {
+		let requires = RequiresSet::try_from_iter([(Id::from(1u32), Default::default())]).unwrap();
+		let all = [
+			UMPSignal::SelectCore(CoreSelector(0), ClaimQueueOffset(0)),
+			UMPSignal::ApprovedPeer(Default::default()),
+			UMPSignal::Provides(Default::default()),
+			UMPSignal::Requires(requires),
+		];
+		for (index, signal) in all.iter().enumerate() {
+			// Exhaustive, so a new variant fails to compile until it is listed in `all`.
+			match signal {
+				UMPSignal::SelectCore(..) |
+				UMPSignal::ApprovedPeer(..) |
+				UMPSignal::Provides(..) |
+				UMPSignal::Requires(..) => {},
+			}
+			assert_eq!(signal.encode()[0] as usize, index);
+		}
+		assert_eq!(UMPSignal::COUNT, all.len());
+	}
+
+	#[test]
+	fn ump_signals_rejects_more_than_max_signals() {
+		// One of every variant (== `MAX_UMP_SIGNALS`) plus one extra is rejected.
+		let upward_messages = alloc::vec![
+			UMP_SEPARATOR,
+			UMPSignal::SelectCore(CoreSelector(0), ClaimQueueOffset(0)).encode(),
+			UMPSignal::ApprovedPeer(Default::default()).encode(),
+			UMPSignal::Provides(Default::default()).encode(),
+			UMPSignal::Requires(
+				RequiresSet::try_from_iter([(Id::from(3u32), StreamsRoot(Hash::repeat_byte(3)))])
+					.unwrap(),
+			)
+			.encode(),
+			UMPSignal::SelectCore(CoreSelector(1), ClaimQueueOffset(1)).encode(),
+		];
+
+		let commitments = CandidateCommitments {
+			upward_messages: upward_messages.try_into().unwrap(),
+			..Default::default()
+		};
+
+		assert_eq!(
+			commitments.ump_signals(),
+			Err(CommittedCandidateReceiptError::TooManyUMPSignals)
+		);
+	}
+
+	/// Enum variant maxxing.
+	fn max_size_ump_signals() -> [UMPSignal; MAX_UMP_SIGNALS] {
+		let requires = RequiresSet::try_from_iter(
+			(0..MAX_COMMITMENT_ENTRIES)
+				.map(|i| (Id::from(i), StreamsRoot(Hash::repeat_byte(i as u8)))),
+		)
+		.unwrap();
+		[
+			UMPSignal::SelectCore(CoreSelector(u8::MAX), ClaimQueueOffset(u8::MAX)),
+			UMPSignal::ApprovedPeer(alloc::vec![0xab; 64].try_into().unwrap()),
+			UMPSignal::Provides(StreamsRoot(Hash::repeat_byte(0xcd))),
+			UMPSignal::Requires(requires),
+		]
+	}
+
+	fn commitments_with(upward_messages: Vec<UpwardMessage>) -> CandidateCommitments {
+		CandidateCommitments {
+			upward_messages: upward_messages.try_into().unwrap(),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn ump_signals_reject_trailing_bytes() {
+		// Pad each variant in turn, the others are exact.
+		for padded in 0..MAX_UMP_SIGNALS {
+			let mut upward_messages = alloc::vec![UMP_SEPARATOR];
+			upward_messages.extend(max_size_ump_signals().iter().enumerate().map(|(i, signal)| {
+				let mut encoded = signal.encode();
+				if i == padded {
+					encoded.push(0);
+				}
+				encoded
+			}));
+			assert_eq!(
+				commitments_with(upward_messages).ump_signals().err(),
+				Some(CommittedCandidateReceiptError::UmpSignalDecode),
+				"signal {padded}",
+			);
+		}
+	}
+
+	#[test]
+	fn ump_signals_accept_exact_max_size_encodings() {
+		let signals = max_size_ump_signals();
+		let encoded = signals.iter().map(|signal| signal.encode()).collect::<Vec<_>>();
+		// Upper bound of the signal bytes of a candidate: 3 + 67 + 33 + 9219.
+		assert_eq!(encoded.iter().map(|signal| signal.len()).sum::<usize>(), 9_322);
+
+		let mut upward_messages = alloc::vec![UMP_SEPARATOR];
+		upward_messages.extend(encoded);
+		let parsed = commitments_with(upward_messages).ump_signals().expect("exact encodings");
+
+		for signal in signals {
+			match signal {
+				UMPSignal::SelectCore(selector, offset) => {
+					assert_eq!(parsed.core_selector(), Some((selector, offset)))
+				},
+				UMPSignal::ApprovedPeer(peer) => assert_eq!(parsed.approved_peer(), Some(&peer)),
+				UMPSignal::Provides(root) => assert_eq!(parsed.provides(), Some(&root)),
+				UMPSignal::Requires(requires) => {
+					assert_eq!(requires.len(), MAX_COMMITMENT_ENTRIES as usize);
+					assert_eq!(parsed.requires(), Some(&requires));
+				},
+			}
+		}
 	}
 
 	#[test]

@@ -1,0 +1,11 @@
+title: "sc-client-db: keep justifications of pinned displaced blocks"
+
+doc:
+  - audience: Node Dev
+    description: |
+      Pruning a displaced branch dropped the justifications of pinned blocks, while their bodies
+      stayed available. Both are now kept until the block is unpinned.
+
+crates:
+  - name: sc-client-db
+    bump: patch

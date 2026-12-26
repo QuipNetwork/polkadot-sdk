@@ -1,0 +1,46 @@
+title: 'Bulletin chain migration to Polkadot SDK'
+doc:
+- audience: Runtime Dev
+  description: |-
+    Moves the Bulletin chain pallets and the Bulletin Westend runtime from
+    `paritytech/polkadot-bulletin-chain` into `paritytech/polkadot-sdk`. The code is the same apart from the
+    adaptation to this workspace.
+
+    New crates under `substrate/frame/bulletin`:
+    - `pallet-bulletin-transaction-storage`, with `bulletin-transaction-storage-primitives` and
+      `pallet-bulletin-transaction-storage-runtime-api`
+    - `pallet-bulletin-data-renewal`
+    - `pallet-bulletin-hop-promotion`
+    - `bulletin-pallets-common`
+
+crates:
+- name: pallet-bulletin-transaction-storage
+  bump: major
+- name: bulletin-transaction-storage-primitives
+  bump: major
+- name: pallet-bulletin-transaction-storage-runtime-api
+  bump: major
+- name: pallet-bulletin-data-renewal
+  bump: major
+- name: pallet-bulletin-hop-promotion
+  bump: major
+- name: bulletin-pallets-common
+  bump: major
+- name: bulletin-westend-runtime
+  bump: none
+- name: bulletin-westend-integration-tests
+  bump: none
+- name: polkadot-sdk
+  bump: minor
+- name: sc-network
+  bump: none
+- name: sc-network-bitswap
+  bump: none
+- name: sc-rpc-spec-v2
+  bump: none
+- name: sc-storage-chain-sync
+  bump: none
+- name: cumulus-zombienet-sdk-tests
+  bump: none
+- name: asset-hub-westend-runtime
+  bump: none

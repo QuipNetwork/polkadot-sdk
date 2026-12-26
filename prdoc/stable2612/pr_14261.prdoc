@@ -1,0 +1,10 @@
+title: Remove `pallet-contracts`
+doc:
+- audience: Runtime Dev
+  description: |-
+    Removes `pallet-contracts`. Use `pallet-revive` instead.
+crates:
+- name: polkadot-sdk
+  bump: major
+- name: sp-virtualization
+  bump: none

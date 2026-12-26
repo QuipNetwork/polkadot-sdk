@@ -37,11 +37,13 @@ use substrate_test_runtime_client::{sc_executor::WasmExecutor, DefaultTestClient
 const STATEMENT_DATA_SIZE: usize = 256;
 
 #[derive(Clone)]
-struct TestNetwork;
+struct TestNetwork {
+	local_peer: PeerId,
+}
 
 impl TestNetwork {
 	fn new() -> Self {
-		Self
+		Self { local_peer: PeerId::random() }
 	}
 }
 
@@ -125,6 +127,20 @@ impl sc_network::NetworkEventStream for TestNetwork {
 	}
 }
 
+impl sc_network::NetworkStateInfo for TestNetwork {
+	fn external_addresses(&self) -> Vec<sc_network::Multiaddr> {
+		Vec::new()
+	}
+
+	fn listen_addresses(&self) -> Vec<sc_network::Multiaddr> {
+		Vec::new()
+	}
+
+	fn local_peer_id(&self) -> PeerId {
+		self.local_peer
+	}
+}
+
 #[derive(Debug, Clone)]
 struct TestNotificationService;
 
@@ -172,6 +188,7 @@ fn create_signed_statement(id: usize, keypair: &sp_core::ed25519::Pair) -> State
 	let mut data = vec![0u8; STATEMENT_DATA_SIZE];
 	data[0..8].copy_from_slice(&id.to_le_bytes());
 	statement.set_plain_data(data);
+	statement.set_topic(0, [0xff; 32].into());
 
 	statement.sign_ed25519_private(keypair);
 	statement

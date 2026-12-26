@@ -59,10 +59,18 @@ fn staking_async_parachain_genesis(params: GenesisParams, preset: String) -> ser
 		root,
 		id,
 	} = params;
-	// Fund DAP buffer account with ED so it can receive slashes.
 	let dap_buffer: AccountId = DapPalletId::get().into_account_truncating();
 	let mut balances: Vec<_> = endowed_accounts.iter().cloned().map(|k| (k, endowment)).collect();
-	balances.push((dap_buffer, STAKING_ASYNC_PARA_ED));
+	// The DAP buffer receives slashes and is the signed-phase reward pot. Payouts transfer with
+	// `Preservation::Preserve`, so it needs spendable balance above ED, sized in rounds of
+	// `RewardBase` rather than tracking whatever endowment a preset picked.
+	balances.push((dap_buffer, STAKING_ASYNC_PARA_ED + crate::staking::RewardBase::get() * 1_000));
+	balances.push((
+		PolkadotXcm::trap_account().expect("the trap location converts to an account; qed"),
+		STAKING_ASYNC_PARA_ED,
+	));
+	// Deposits below ED into a missing account fail, so staging starts with ED.
+	balances.push((Dap::staging_account(), STAKING_ASYNC_PARA_ED));
 
 	build_struct_json_patch!(RuntimeGenesisConfig {
 		balances: BalancesConfig { balances },

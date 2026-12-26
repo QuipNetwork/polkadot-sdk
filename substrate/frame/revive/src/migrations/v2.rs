@@ -23,7 +23,7 @@
 
 extern crate alloc;
 use super::PALLET_MIGRATIONS_ID;
-use crate::{Config, H256, LOG_TARGET, Pallet, vm::BytecodeType, weights::WeightInfo};
+use crate::{Config, H256, LOG_TARGET, Pallet, weights::WeightInfo};
 use frame_support::{
 	migrations::{MigrationId, SteppedMigration, SteppedMigrationError},
 	pallet_prelude::PhantomData,
@@ -64,10 +64,17 @@ mod old {
 }
 
 mod new {
-	use super::{BytecodeType, Config};
+	use super::Config;
 	use crate::{AccountIdOf, BalanceOf, H256, pallet::Pallet};
 	use codec::{Decode, Encode};
 	use frame_support::{DebugNoBound, Identity, storage_alias};
+
+	/// Whether code is PVM or EVM bytecode.
+	#[derive(PartialEq, Eq, Debug, Encode, Decode)]
+	pub enum BytecodeType {
+		Pvm,
+		Evm,
+	}
 
 	#[derive(PartialEq, Eq, DebugNoBound, Encode, Decode)]
 	pub struct CodeInfo<T: Config> {
@@ -147,7 +154,7 @@ impl<T: Config> SteppedMigration for Migration<T> {
 						deposit: value.deposit,
 						refcount: value.refcount,
 						code_len: value.code_len,
-						code_type: BytecodeType::Pvm,
+						code_type: new::BytecodeType::Pvm,
 						behaviour_version: value.behaviour_version,
 					},
 				);
@@ -179,7 +186,7 @@ impl<T: Config> SteppedMigration for Migration<T> {
 
 		// Check the len of prev and post are the same.
 		assert_eq!(
-			crate::CodeInfoOf::<T>::iter().count(),
+			new::CodeInfoOf::<T>::iter().count(),
 			prev_map.len(),
 			"Migration failed: the number of items in the storage after the migration is not the same as before"
 		);
@@ -250,50 +257,12 @@ impl<T: Config> Migration<T> {
 				refcount: old_code_info.refcount,
 				code_len: old_code_info.code_len,
 				behaviour_version: old_code_info.behaviour_version,
-				code_type: BytecodeType::Pvm,
+				code_type: new::BytecodeType::Pvm,
 			},
 			"Migration failed: CodeInfo mismatch for key {code_hash:?}",
 		);
 	}
 }
 
-#[test]
-fn migrate_to_v2() {
-	use crate::{
-		AccountIdOf,
-		tests::{ExtBuilder, Test},
-	};
-	use alloc::collections::BTreeMap;
-
-	ExtBuilder::default().genesis_config(None).build().execute_with(|| {
-		// Store the original values to verify against later
-		let mut original_values = BTreeMap::new();
-
-		for i in 0..10u8 {
-			let code_hash = H256::from([i; 32]);
-			let old_info = Migration::<Test>::create_old_code_info(
-				AccountIdOf::<Test>::from([i; 32]),
-				(1000u32 + i as u32).into(),
-				1 + i as u64,
-				100 + i as u32,
-				i as u32,
-			);
-
-			Migration::<Test>::insert_old_code_info(code_hash, old_info.clone());
-			original_values.insert(code_hash, old_info);
-		}
-
-		let mut cursor = None;
-		let mut weight_meter = WeightMeter::new();
-		while let Some(new_cursor) = Migration::<Test>::step(cursor, &mut weight_meter).unwrap() {
-			cursor = Some(new_cursor);
-		}
-
-		assert_eq!(crate::CodeInfoOf::<Test>::iter().count(), 10);
-
-		// Verify all values match between old and new with code_type set to PVM
-		for (code_hash, old_value) in original_values {
-			Migration::<Test>::assert_migrated_code_info(code_hash, &old_value);
-		}
-	})
-}
+#[cfg(test)]
+mod tests;

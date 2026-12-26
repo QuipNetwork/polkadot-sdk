@@ -518,8 +518,7 @@ where
 				justifications: None,
 				origin: None,
 				skip_execution: false,
-				state: None,
-				indexed_body: None,
+				state_synced: false,
 			});
 
 			if let Some(waiting) = self.waiting_for_parent.remove(&block_hash) {

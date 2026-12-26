@@ -37,6 +37,7 @@ pub(crate) fn new_statement_handler_proto<
 >(
 	client: &ParachainClient<Block, RuntimeApi>,
 	parachain_config: &Configuration,
+	statement_store_config: &sc_statement_store::Config,
 	metrics: &sc_network::NotificationMetrics,
 	net_config: &mut FullNetworkConfiguration<Block, Hash, Net>,
 ) -> sc_network_statement::StatementHandlerPrototype {
@@ -46,6 +47,8 @@ pub(crate) fn new_statement_handler_proto<
 			parachain_config.chain_spec.fork_id(),
 			metrics.clone(),
 			Arc::clone(&net_config.peer_store_handle()),
+			&net_config.network_config,
+			statement_store_config.dht.as_ref(),
 		);
 	net_config.add_notification_protocol(statement_config);
 	statement_handler_proto
@@ -65,6 +68,10 @@ pub(crate) fn build_statement_store<
 	statement_handler_proto: sc_network_statement::StatementHandlerPrototype,
 	config: sc_statement_store::Config,
 ) -> sc_service::error::Result<Arc<Store>> {
+	let network_workers = config.network_workers;
+	let rate_limit = config.rate_limit;
+	let dht_config = config.dht.clone();
+
 	let statement_store = sc_statement_store::Store::new_shared(
 		&parachain_config.data_path,
 		config,
@@ -77,7 +84,7 @@ pub(crate) fn build_statement_store<
 	let statement_protocol_executor = {
 		let spawn_handle = task_manager.spawn_handle();
 		Box::new(move |fut| {
-			spawn_handle.spawn("network-statement-validator", Some("networking"), fut);
+			spawn_handle.spawn_blocking("network-statement-validator", Some("networking"), fut);
 		})
 	};
 	let statement_handler = statement_handler_proto.build(
@@ -86,10 +93,16 @@ pub(crate) fn build_statement_store<
 		statement_store.clone(),
 		parachain_config.prometheus_registry(),
 		statement_protocol_executor,
-		config.network_workers,
-		config.rate_limit,
+		network_workers,
+		rate_limit,
+		dht_config,
 	)?;
-	task_manager.spawn_handle().spawn(
+	if sc_network_statement::dht_enabled() {
+		if let Some(resolver) = statement_handler.retention_resolver() {
+			statement_store.set_retention_resolver(resolver);
+		}
+	}
+	task_manager.spawn_handle().spawn_blocking(
 		"network-statement-handler",
 		Some("networking"),
 		statement_handler.run(),

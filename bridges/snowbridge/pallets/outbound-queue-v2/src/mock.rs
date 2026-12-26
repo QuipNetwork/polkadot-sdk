@@ -55,7 +55,7 @@ impl frame_system::Config for Test {
 parameter_types! {
 	pub const HeapSize: u32 = 32 * 1024;
 	pub const MaxStale: u32 = 32;
-	pub static ServiceWeight: Option<Weight> = Some(Weight::from_parts(100, 100));
+	pub static ServiceWeight: Option<Weight> = None;
 }
 
 impl pallet_message_queue::Config for Test {

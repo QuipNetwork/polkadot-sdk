@@ -1,6 +1,6 @@
 [package]
 name = "sc-rpc-spec-v2"
-version = "0.61.0"
+version = "0.64.0"
 authors.workspace = true
 edition.workspace = true
 license = "GPL-3.0-or-later WITH Classpath-exception-2.0"
@@ -21,7 +21,7 @@ jsonrpsee = { workspace = true, features = ["client-core", "macros", "server-cor
 sc-chain-spec = { workspace = true, default-features = true }
 # Pool for submitting extrinsics required by "transaction"
 array-bytes = { workspace = true, default-features = true }
-cid = { workspace = true }
+cid = { workspace = true, default-features = true }
 codec = { workspace = true, default-features = true }
 futures = { workspace = true }
 futures-util = { workspace = true }

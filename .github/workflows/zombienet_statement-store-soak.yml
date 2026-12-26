@@ -1,0 +1,144 @@
+name: Zombienet Statement Store Soak
+
+# On-demand statement-store soak on the zombienet k8s cluster, run by hand through a workflow
+# dispatch; not part of the default per-PR zombienet matrix. The node images and the test archive
+# come from a "Build and push images" run of the branch: the one given as input, or else the
+# latest fully successful one. The node images can come from another build, such as another pull
+# request's, to soak its node code with this branch's tests.
+on:
+  workflow_dispatch:
+    inputs:
+      test_pattern:
+        type: string
+        description: "Run tests which names match this pattern (also flaky)"
+        default: ""
+        required: false
+      soak_secs:
+        type: string
+        description: "Soak window in seconds; overrides the matrix entry"
+        default: ""
+        required: false
+      soak_nodes:
+        type: string
+        description: "Statement node count; overrides the matrix entry"
+        default: ""
+        required: false
+      soak_dht_off_nodes:
+        type: string
+        description: "Mixed soak: full nodes with the DHT path off; overrides the matrix entry"
+        default: ""
+        required: false
+      build_run_id:
+        type: string
+        description: "Build run to take the node images and the test archive from (default: the branch's latest fully successful one)"
+        default: ""
+        required: false
+      image_build_run_id:
+        type: string
+        description: "Build run to take only the node images from (default: the build run above)"
+        default: ""
+        required: false
+
+concurrency:
+  group: statement-store-soak-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+env:
+  GHA_CLUSTER_SERVER_ADDR: "https://kubernetes.default:443"
+  KUBECONFIG: "/data/config"
+  ZOMBIE_SPAWN_CONCURRENCY: "20"
+  ZOMBIE_CLEANER_DISABLED: 1
+
+jobs:
+  preflight:
+    uses: ./.github/workflows/zombienet-reusable-preflight.yml
+    with:
+      tests_yaml: .github/zombienet-tests/zombienet_statement_store_soak_tests.yml
+      test_pattern: ${{ inputs.test_pattern }}
+      build_run_id: ${{ inputs.build_run_id }}
+
+  zombienet-statement-store-soak:
+    name: ${{ matrix.test.job-name }}
+    runs-on: parity-zombienet
+    # Spawning the pods and then soaking them takes a while.
+    timeout-minutes: 355
+    needs: [preflight]
+    container:
+      image: docker.io/paritytech/zombienet:v1.3.140
+    env:
+      RUST_LOG: ${{ needs.preflight.outputs.RUST_LOG }}
+      ZOMBIE_PROVIDER: "k8s"
+      STATEMENT_DHT_SOAK_SECS: ${{ inputs.soak_secs || matrix.test.soak-secs }}
+      STATEMENT_DHT_SOAK_NODES: ${{ inputs.soak_nodes || matrix.test.soak-nodes }}
+      STATEMENT_DHT_SOAK_OFF_NODES: ${{ inputs.soak_dht_off_nodes || matrix.test.soak-dht-off-nodes }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ${{ fromJson(needs.preflight.outputs.TEST_MATRIX) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Reuse the namespace the runner was given
+        shell: bash
+        run: |
+          echo "ZOMBIE_K8S_CI_NAMESPACE=$(cat /data/namespace)" >> "$GITHUB_ENV"
+
+      - name: Spawn the nodes from the Docker Hub images of the build run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_RUN_ID: ${{ inputs.image_build_run_id || needs.preflight.outputs.BUILD_RUN_ID }}
+          CUMULUS_IMAGE_NAME: ${{ matrix.test.cumulus-image }}
+        run: |
+          # The build tags them <pr>-<short sha> off a pull request and master-<short sha> off master.
+          version=$(curl -sSf -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}" \
+            | jq -r '"\(if .event == "pull_request" then .pull_requests[0].number else "master" end)-\(.head_sha[:8])"')
+          echo "POLKADOT_IMAGE=docker.io/paritypr/polkadot-debug:${version}" >> "$GITHUB_ENV"
+          echo "CUMULUS_IMAGE=docker.io/paritypr/${CUMULUS_IMAGE_NAME}:${version}" >> "$GITHUB_ENV"
+
+      - name: zombienet_test
+        timeout-minutes: 345
+        uses: ./.github/actions/zombienet-sdk
+        with:
+          test-filter: ${{ matrix.test.test-filter }}
+          job-name: ${{ matrix.test.job-name }}
+          prefix: "cumulus"
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+          build-id: ${{ needs.preflight.outputs.BUILD_RUN_ID }}
+          ref-slug: ${{ needs.preflight.outputs.SOURCE_REF_SLUG }}
+          app-id: ${{ secrets.ARTIFACTS_DOWNLOADER_APP_ID }}
+          app-private-key: ${{ secrets.ARTIFACTS_DOWNLOADER_PRIVATE_KEY }}
+
+      - name: k8s_reauth_for_logs
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          . /home/nonroot/zombie-net/scripts/ci/run-test-local-env-manager.sh
+          k8s_auth
+
+      - name: process_logs
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          echo "Processing log files"
+          echo "::group::Logs"
+          if ! ./.github/scripts/process-logs-zombienet.sh ; then
+            echo "::endgroup::"
+            echo "::warning ::WARNING: Failed to process logs"
+          else
+            echo "::endgroup::"
+          fi
+
+      - name: upload_logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: zombienet-logs-${{ matrix.test.job-name }}-${{ github.sha }}
+          path: |
+            /tmp/zombie*/logs/*

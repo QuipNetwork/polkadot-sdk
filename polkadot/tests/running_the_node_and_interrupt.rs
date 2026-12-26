@@ -40,6 +40,7 @@ async fn running_the_node_works_and_can_be_interrupted() {
 			.args(["--dev", "-d"])
 			.arg(tmpdir.path())
 			.arg("--no-hardware-benchmarks")
+			.arg("--disable-webrtc")
 			.spawn()
 			.unwrap();
 

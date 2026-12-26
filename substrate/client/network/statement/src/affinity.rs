@@ -16,11 +16,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Topic affinity filters for the `statement/2` protocol.
+//! Topic affinity filters for the `statement/2` and later protocols.
 //!
 //! A peer can advertise the set of topics it is interested in as a space-efficient bloom filter
 //! ([`AffinityFilter`]). Once a peer has advertised one, only statements whose topics match the
-//! filter are propagated to it; statements with no topics always match, as they are broadcasts.
+//! filter are propagated to it.
 //!
 //! Filters received from the network are validated against `MAX_BLOOM_BITS` and `MAX_NUM_HASHES`
 //! to bound the memory and CPU a malicious peer can force. Hashing is platform-independent so that
@@ -42,6 +42,10 @@ const MAX_BLOOM_BITS: usize = MAX_STATEMENT_NOTIFICATION_SIZE as usize * 8;
 /// and 1 expected item this yields ≈ 44, so the limit must be at least that high. 64 covers all
 /// practical configurations while preventing CPU abuse from peers.
 const MAX_NUM_HASHES: u32 = 64;
+
+/// Floor for sizing a filter built from a local topic list. Sizing against a fixed floor instead
+/// of the exact count keeps the encoded length from revealing how many topics a node follows.
+const MIN_EXPECTED_ITEMS: usize = 128;
 
 /// A [`BuildHasher`] factory that produces [`PortableHasher`] instances with
 /// platform-independent hashing.  This ensures bloom-filter bits are identical
@@ -131,7 +135,11 @@ impl TryFrom<EncodedBloomFilter> for AffinityFilter {
 	}
 }
 
-#[derive(Debug)]
+/// A bloom filter over the statement topics a node is interested in.
+///
+/// It is only a sender-side hint: the node advertises additional topics of interest.
+/// Doesn't gate inbound statements — the node accepts and relays everything.
+#[derive(Clone, Debug)]
 pub struct AffinityFilter {
 	/// Bloom filter bytes representing the topics this peer is interested in.
 	bloom: BloomFilter<PortableBuildHasher>,
@@ -140,7 +148,7 @@ pub struct AffinityFilter {
 }
 
 impl AffinityFilter {
-	#[cfg(test)]
+	/// Create an empty filter sized for `expected_items` topics at the given false-positive rate.
 	pub(crate) fn new(seed: u128, false_pos: f64, expected_items: usize) -> Self {
 		let bloom = BloomFilter::with_false_pos(false_pos)
 			.hasher(PortableBuildHasher::seeded(seed))
@@ -149,9 +157,34 @@ impl AffinityFilter {
 	}
 
 	/// Insert a topic into the bloom filter.
-	#[cfg(test)]
 	pub(crate) fn insert(&mut self, topic: &[u8; 32]) {
 		self.bloom.insert(topic);
+	}
+
+	/// Build a filter advertising the given topics, sized against [`MIN_EXPECTED_ITEMS`].
+	///
+	/// An empty topic set yields a filter that matches nothing, not everything;
+	/// use [`Self::match_all`] for the latter.
+	pub(crate) fn from_topics<'a>(
+		topics: impl Iterator<Item = &'a [u8; 32]>,
+		seed: u128,
+		false_pos: f64,
+	) -> Self {
+		let topics: Vec<&[u8; 32]> = topics.collect();
+		let expected_items = topics.len().max(MIN_EXPECTED_ITEMS);
+		let mut filter = Self::new(seed, false_pos, expected_items);
+		for topic in topics {
+			filter.insert(topic);
+		}
+		filter
+	}
+
+	/// Build a filter that matches every topic, for a node that wants the full statement stream.
+	pub(crate) fn match_all(seed: u128) -> Self {
+		let bloom = BloomFilter::from_vec(vec![u64::MAX; 16])
+			.hasher(PortableBuildHasher::seeded(seed))
+			.hashes(1);
+		AffinityFilter { bloom, seed }
 	}
 
 	/// Check if a topic is likely present in the bloom filter.
@@ -162,15 +195,20 @@ impl AffinityFilter {
 	/// Check if a statement matches this affinity filter.
 	///
 	/// A statement matches if any of its topics is present in the bloom filter.
-	/// Statements with no topics always match (they are broadcast statements).
 	pub(crate) fn matches_statement(&self, statement: &Statement) -> bool {
-		let topics = statement.topics();
-		if topics.is_empty() {
-			return true;
-		}
-		topics.iter().any(|topic| self.contains(topic))
+		statement.topics().iter().any(|topic| self.contains(topic))
 	}
 }
+
+impl PartialEq for AffinityFilter {
+	fn eq(&self, other: &Self) -> bool {
+		self.seed == other.seed &&
+			self.bloom.num_hashes() == other.bloom.num_hashes() &&
+			self.bloom.as_slice() == other.bloom.as_slice()
+	}
+}
+
+impl Eq for AffinityFilter {}
 
 impl Encode for AffinityFilter {
 	fn encode_to<T: codec::Output + ?Sized>(&self, dest: &mut T) {
@@ -193,6 +231,7 @@ impl Decode for AffinityFilter {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::config::DEFAULT_BLOOM_FALSE_POS_RATE;
 
 	/// Default seed used for bloom filters in tests.
 	const BLOOM_SEED: u128 = 0x5EED_5EED_5EED_5EED;
@@ -289,15 +328,6 @@ mod tests {
 	}
 
 	#[test]
-	fn matches_statement_no_topics_always_matches() {
-		let filter = AffinityFilter::new(BLOOM_SEED, 0.01, 10);
-
-		let mut stmt = Statement::new();
-		stmt.set_plain_data(b"broadcast".to_vec());
-		assert!(filter.matches_statement(&stmt));
-	}
-
-	#[test]
 	fn matches_statement_single_matching_topic() {
 		let topic: [u8; 32] = [0xAA; 32];
 		let mut filter = AffinityFilter::new(BLOOM_SEED, 0.01, 10);
@@ -389,5 +419,104 @@ mod tests {
 		};
 		let bytes = encoded.encode();
 		assert!(AffinityFilter::decode(&mut bytes.as_slice()).is_ok());
+	}
+
+	/// Build `count` distinct topics derived from their index.
+	fn topics(count: usize) -> Vec<[u8; 32]> {
+		(0..count)
+			.map(|i| {
+				let mut key = [0u8; 32];
+				key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+				key
+			})
+			.collect()
+	}
+
+	#[test]
+	fn from_topics_applies_minimum_floor() {
+		let reference =
+			AffinityFilter::new(BLOOM_SEED, DEFAULT_BLOOM_FALSE_POS_RATE, MIN_EXPECTED_ITEMS)
+				.encode()
+				.len();
+
+		// Counts at or below the floor must encode identically, so the count is not observable.
+		for count in [0usize, 1, MIN_EXPECTED_ITEMS / 2, MIN_EXPECTED_ITEMS] {
+			let filter = AffinityFilter::from_topics(
+				topics(count).iter(),
+				BLOOM_SEED,
+				DEFAULT_BLOOM_FALSE_POS_RATE,
+			);
+			assert_eq!(
+				filter.encode().len(),
+				reference,
+				"encoded size for {count} topics must match the floor-sized filter"
+			);
+		}
+
+		let filter = AffinityFilter::from_topics(
+			topics(MIN_EXPECTED_ITEMS * 4).iter(),
+			BLOOM_SEED,
+			DEFAULT_BLOOM_FALSE_POS_RATE,
+		);
+		assert!(
+			filter.encode().len() > reference,
+			"a filter sized above the floor must encode larger"
+		);
+	}
+
+	#[test]
+	fn from_topics_empty_is_not_match_all() {
+		let filter = AffinityFilter::from_topics(
+			core::iter::empty::<&[u8; 32]>(),
+			BLOOM_SEED,
+			DEFAULT_BLOOM_FALSE_POS_RATE,
+		);
+
+		// Empty set ("nothing specific") must reject a concrete topic, not match everything.
+		let mut stmt = Statement::new();
+		stmt.set_plain_data(b"specific".to_vec());
+		stmt.set_topic(0, [0x01; 32].into());
+		assert!(!filter.matches_statement(&stmt));
+	}
+
+	#[test]
+	fn built_filters_satisfy_decode_bounds() {
+		// A built filter must always pass its own decode path. `num_hashes` is the bound at risk:
+		// the smallest `expected_items` and the lowest accepted false-positive rate (the default,
+		// per `Config::validate`) are the worst cases, yielding the most hash functions.
+		let cases = [
+			AffinityFilter::new(BLOOM_SEED, DEFAULT_BLOOM_FALSE_POS_RATE, 1),
+			AffinityFilter::from_topics(
+				topics(MIN_EXPECTED_ITEMS * 4).iter(),
+				BLOOM_SEED,
+				DEFAULT_BLOOM_FALSE_POS_RATE,
+			),
+			AffinityFilter::match_all(BLOOM_SEED),
+		];
+		for filter in cases {
+			let num_hashes = filter.bloom.num_hashes();
+			assert!(
+				(1..=MAX_NUM_HASHES).contains(&num_hashes),
+				"num_hashes {num_hashes} must stay within 1..={MAX_NUM_HASHES}"
+			);
+			assert!(
+				AffinityFilter::decode(&mut filter.encode().as_slice()).is_ok(),
+				"builder output must decode"
+			);
+		}
+	}
+
+	#[test]
+	fn match_all_matches_every_topic() {
+		let filter = AffinityFilter::match_all(BLOOM_SEED);
+
+		for topic in [[0x00; 32], [0xAA; 32], [0xFF; 32]] {
+			assert!(filter.contains(&topic), "match_all must contain every topic");
+		}
+
+		// Match-everything must survive a wire round-trip.
+		let decoded =
+			AffinityFilter::decode(&mut filter.encode().as_slice()).expect("match_all must decode");
+		assert!(decoded.contains(&[0x42; 32]));
 	}
 }

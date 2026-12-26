@@ -1,0 +1,14 @@
+title: 'RPC: Ensure that read proofs fit into the response'
+doc:
+- audience: Node Dev
+  description: |-
+    `state_getReadProof` and `state_getChildReadProof` now count the size of the proof while
+    generating it and abort with `ResponseTooBig` once it exceeds `--rpc-max-response-size`.
+
+    `StateBackend::read_proof` and `ChildStateBackend::read_child_proof` take the new
+    `max_response_size` parameter. The nodes of the returned proof are no longer sorted.
+crates:
+- name: sc-rpc-api
+  bump: major
+- name: sc-rpc
+  bump: major

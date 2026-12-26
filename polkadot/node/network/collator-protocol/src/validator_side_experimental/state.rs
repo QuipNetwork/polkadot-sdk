@@ -576,7 +576,7 @@ impl<B: Backend> State<B> {
 			"Collation seconded",
 		);
 
-		let (peer_id, unblocked_collations) = self
+		let (peer_id, unblocked_collation) = self
 			.collation_manager
 			.note_seconded(
 				sender,
@@ -631,17 +631,16 @@ impl<B: Backend> State<B> {
 			},
 		}
 
-		if !unblocked_collations.is_empty() {
+		if let Some(unblocked_collation) = unblocked_collation {
 			gum::debug!(
 				target: LOG_TARGET,
 				?scheduling_parent,
 				?candidate_hash,
 				?para_id,
-				"Seconded candidate unblocked {} collations",
-				unblocked_collations.len(),
+				"Seconded candidate unblocked a collation",
 			);
 
-			self.try_second_unblocked_collations(sender, unblocked_collations).await;
+			self.try_second_unblocked_collation(sender, unblocked_collation).await;
 		}
 	}
 
@@ -729,78 +728,76 @@ impl<B: Backend> State<B> {
 		maybe_delay
 	}
 
-	async fn try_second_unblocked_collations<Sender: CollatorProtocolSenderTrait>(
+	async fn try_second_unblocked_collation<Sender: CollatorProtocolSenderTrait>(
 		&mut self,
 		sender: &mut Sender,
-		unblocked_collations: Vec<CanSecond>,
+		can_second_unblocked: CanSecond,
 	) {
-		for can_second_unblocked in unblocked_collations {
-			match can_second_unblocked {
-				CanSecond::Yes(candidate_receipt, pov, pvd) => {
-					let candidate_hash = candidate_receipt.hash();
-					let para_id = candidate_receipt.descriptor.para_id();
-					let scheduling_parent = candidate_receipt.descriptor().scheduling_parent();
+		match can_second_unblocked {
+			CanSecond::Yes(candidate_receipt, pov, pvd) => {
+				let candidate_hash = candidate_receipt.hash();
+				let para_id = candidate_receipt.descriptor.para_id();
+				let scheduling_parent = candidate_receipt.descriptor().scheduling_parent();
 
-					sender
-						.send_message(CandidateBackingMessage::Second {
-							scheduling_parent,
-							candidate: candidate_receipt,
-							pvd,
-							pov,
-						})
+				sender
+					.send_message(CandidateBackingMessage::Second {
+						scheduling_parent,
+						candidate: candidate_receipt,
+						pvd,
+						pov,
+					})
+					.await;
+
+				self.metrics.on_collation_seconded(&para_id);
+
+				gum::debug!(
+					target: LOG_TARGET,
+					?scheduling_parent,
+					?candidate_hash,
+					?para_id,
+					"Started seconding unblocked collation"
+				);
+			},
+			CanSecond::No(maybe_slash, reject_info) => {
+				gum::debug!(
+					target: LOG_TARGET,
+					scheduling_parent = ?reject_info.scheduling_parent,
+					maybe_candidate_hash = ?reject_info.maybe_candidate_hash,
+					para_id = ?reject_info.para_id,
+					"Cannot second unblocked collation"
+				);
+
+				if let Some(slash) = maybe_slash {
+					self.metrics.on_slash_failed_fetch(&reject_info.para_id);
+					self.peer_manager
+						.slash_reputation(&reject_info.peer_id, &reject_info.para_id, slash)
 						.await;
+				}
 
-					self.metrics.on_collation_seconded(&para_id);
+				self.collation_manager.release_slot(
+					&reject_info.scheduling_parent,
+					reject_info.para_id,
+					reject_info.maybe_candidate_hash.as_ref(),
+					reject_info.maybe_output_head_hash,
+				);
+			},
+			CanSecond::BlockedOnParent(parent, reject_info) => {
+				gum::warn!(
+					target: LOG_TARGET,
+					scheduling_parent = ?reject_info.scheduling_parent,
+					maybe_candidate_hash = ?reject_info.maybe_candidate_hash,
+					?parent,
+					para_id = ?reject_info.para_id,
+					"Cannot second unblocked collation even though its parent was just seconded"
+				);
 
-					gum::debug!(
-						target: LOG_TARGET,
-						?scheduling_parent,
-						?candidate_hash,
-						?para_id,
-						"Started seconding unblocked collation"
-					);
-				},
-				CanSecond::No(maybe_slash, reject_info) => {
-					gum::debug!(
-						target: LOG_TARGET,
-						scheduling_parent = ?reject_info.scheduling_parent,
-						maybe_candidate_hash = ?reject_info.maybe_candidate_hash,
-						para_id = ?reject_info.para_id,
-						"Cannot second unblocked collation"
-					);
-
-					if let Some(slash) = maybe_slash {
-						self.metrics.on_slash_failed_fetch(&reject_info.para_id);
-						self.peer_manager
-							.slash_reputation(&reject_info.peer_id, &reject_info.para_id, slash)
-							.await;
-					}
-
-					self.collation_manager.release_slot(
-						&reject_info.scheduling_parent,
-						reject_info.para_id,
-						reject_info.maybe_candidate_hash.as_ref(),
-						reject_info.maybe_output_head_hash,
-					);
-				},
-				CanSecond::BlockedOnParent(parent, reject_info) => {
-					gum::warn!(
-						target: LOG_TARGET,
-						scheduling_parent = ?reject_info.scheduling_parent,
-						maybe_candidate_hash = ?reject_info.maybe_candidate_hash,
-						?parent,
-						para_id = ?reject_info.para_id,
-						"Cannot second unblocked collation even though its parent was just seconded"
-					);
-
-					self.collation_manager.release_slot(
-						&reject_info.scheduling_parent,
-						reject_info.para_id,
-						reject_info.maybe_candidate_hash.as_ref(),
-						reject_info.maybe_output_head_hash,
-					);
-				},
-			}
+				self.collation_manager.release_slot(
+					&reject_info.scheduling_parent,
+					reject_info.para_id,
+					reject_info.maybe_candidate_hash.as_ref(),
+					reject_info.maybe_output_head_hash,
+				);
+			},
 		}
 	}
 

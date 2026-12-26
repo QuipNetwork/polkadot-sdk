@@ -1,12 +1,15 @@
 [package]
 name = "generate-bags"
-version = "51.0.0"
+version = "53.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
 homepage.workspace = true
 repository.workspace = true
 description = "Bag threshold generation script for pallet-bag-list"
+
+[package.metadata.polkadot-sdk]
+exclude-from-umbrella = true # offline tool, used as a direct dependency
 
 [lints]
 workspace = true

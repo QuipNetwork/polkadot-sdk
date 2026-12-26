@@ -54,7 +54,9 @@ pub use controller::{
 };
 
 mod forwarder;
-pub use forwarder::TeleportForwarderForAccountId32;
+#[cfg(feature = "runtime-benchmarks")]
+pub use forwarder::TeleportForwarderBenchmarkHelper;
+pub use forwarder::{TeleportAndBurnForwarderForAccountId32, TeleportForwarderForAccountId32};
 
 mod fee_handling;
 pub use fee_handling::{
@@ -146,5 +148,6 @@ pub use universal_exports::{
 
 mod weight;
 pub use weight::{
-	FixedRateOfFungible, FixedWeightBounds, TakeRevenue, UsingComponents, WeightInfoBounds,
+	weight_refund, FixedRateOfFungible, FixedWeightBounds, TakeRevenue, UsingComponents,
+	WeightInfoBounds, WeightRefund,
 };

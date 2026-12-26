@@ -27,7 +27,8 @@ fn assethub_can_authorize_upgrade_for_itself() {
 		AssetHubRuntimeCall::Utility(pallet_utility::Call::<AssetHubRuntime>::force_batch {
 			calls: vec![AssetHubRuntimeCall::System(frame_system::Call::authorize_upgrade {
 				code_hash,
-			})],
+			})
+			.into()],
 		});
 
 	// bad origin
@@ -100,7 +101,8 @@ fn assethub_can_authorize_upgrade_for_relay_chain() {
 				AssetHubWestend::parent_location(),
 				&code_hash,
 				None,
-			)],
+			)
+			.into()],
 		});
 
 	// bad origin
@@ -164,6 +166,7 @@ fn assethub_can_authorize_upgrade_for_system_chains() {
 	type AssetHubRuntimeOrigin = <AssetHubWestend as Chain>::RuntimeOrigin;
 
 	let code_hash_bridge_hub = [2u8; 32].into();
+	let code_hash_bulletin = [6u8; 32].into();
 	let code_hash_collectives = [3u8; 32].into();
 	let code_hash_coretime = [4u8; 32].into();
 	let code_hash_people = [5u8; 32].into();
@@ -175,22 +178,32 @@ fn assethub_can_authorize_upgrade_for_system_chains() {
 					AssetHubWestend::sibling_location_of(BridgeHubWestend::para_id()),
 					&code_hash_bridge_hub,
 					None,
-				),
+				)
+				.into(),
+				build_xcm_send_authorize_upgrade_call::<AssetHubWestend, BulletinWestend>(
+					AssetHubWestend::sibling_location_of(BulletinWestend::para_id()),
+					&code_hash_bulletin,
+					None,
+				)
+				.into(),
 				build_xcm_send_authorize_upgrade_call::<AssetHubWestend, CollectivesWestend>(
 					AssetHubWestend::sibling_location_of(CollectivesWestend::para_id()),
 					&code_hash_collectives,
 					None,
-				),
+				)
+				.into(),
 				build_xcm_send_authorize_upgrade_call::<AssetHubWestend, CoretimeWestend>(
 					AssetHubWestend::sibling_location_of(CoretimeWestend::para_id()),
 					&code_hash_coretime,
 					None,
-				),
+				)
+				.into(),
 				build_xcm_send_authorize_upgrade_call::<AssetHubWestend, PeopleWestend>(
 					AssetHubWestend::sibling_location_of(PeopleWestend::para_id()),
 					&code_hash_people,
 					None,
-				),
+				)
+				.into(),
 			],
 		});
 
@@ -234,6 +247,9 @@ fn assethub_can_authorize_upgrade_for_system_chains() {
 	BridgeHubWestend::execute_with(|| {
 		assert!(<BridgeHubWestend as Chain>::System::authorized_upgrade().is_none())
 	});
+	BulletinWestend::execute_with(|| {
+		assert!(<BulletinWestend as Chain>::System::authorized_upgrade().is_none())
+	});
 	CollectivesWestend::execute_with(|| {
 		assert!(<CollectivesWestend as Chain>::System::authorized_upgrade().is_none())
 	});
@@ -255,6 +271,12 @@ fn assethub_can_authorize_upgrade_for_system_chains() {
 		assert_eq!(
 			<BridgeHubWestend as Chain>::System::authorized_upgrade().unwrap().code_hash(),
 			&code_hash_bridge_hub
+		)
+	});
+	BulletinWestend::execute_with(|| {
+		assert_eq!(
+			<BulletinWestend as Chain>::System::authorized_upgrade().unwrap().code_hash(),
+			&code_hash_bulletin
 		)
 	});
 	CollectivesWestend::execute_with(|| {

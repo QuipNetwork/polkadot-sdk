@@ -39,7 +39,7 @@ pub trait StateApi<Hash> {
 	fn call(&self, name: String, bytes: Bytes, hash: Option<Hash>) -> Result<Bytes, Error>;
 
 	/// Returns the keys with prefix, leave empty to get all the keys.
-	#[method(name = "state_getKeys", blocking)]
+	#[method(name = "state_getKeys", blocking, with_extensions)]
 	#[deprecated(since = "2.0.0", note = "Please use `getKeysPaged` with proper paging support")]
 	fn storage_keys(
 		&self,
@@ -106,7 +106,7 @@ pub trait StateApi<Hash> {
 	/// Query storage entries (by key) at a block hash given as the second parameter.
 	/// NOTE: Each StorageChangeSet in the result corresponds to exactly one element --
 	/// the storage value under an input key at the input block hash.
-	#[method(name = "state_queryStorageAt", blocking)]
+	#[method(name = "state_queryStorageAt", blocking, with_extensions)]
 	fn query_storage_at(
 		&self,
 		keys: Vec<StorageKey>,
@@ -114,7 +114,7 @@ pub trait StateApi<Hash> {
 	) -> Result<Vec<StorageChangeSet<Hash>>, Error>;
 
 	/// Returns proof of storage entries at a specific block's state.
-	#[method(name = "state_getReadProof", blocking)]
+	#[method(name = "state_getReadProof", blocking, with_extensions)]
 	fn read_proof(
 		&self,
 		keys: Vec<StorageKey>,

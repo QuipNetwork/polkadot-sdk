@@ -186,7 +186,7 @@ pub mod prelude {
 
 	/// Dispatch types from `frame-support`, other fundamental traits.
 	#[doc(no_inline)]
-	pub use frame_support::dispatch::{GetDispatchInfo, PostDispatchInfo};
+	pub use frame_support::dispatch::{CachedCall, GetDispatchInfo, PostDispatchInfo};
 	pub use frame_support::{
 		defensive, defensive_assert,
 		traits::{
@@ -577,7 +577,7 @@ pub mod derive {
 /// This is already part of the main [`prelude`].
 pub mod hashing {
 	pub use sp_core::{H160, H256, H512, U256, U512};
-	pub use sp_crypto_hashing::*;
+	pub use sp_io::hashing::*;
 	pub use sp_runtime::traits::{BlakeTwo256, Hash, Keccak256};
 }
 

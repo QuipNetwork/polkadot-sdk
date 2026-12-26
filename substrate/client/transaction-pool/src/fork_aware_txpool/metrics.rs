@@ -85,6 +85,8 @@ pub struct Metrics {
 	pub non_cloned_views: Counter<U64>,
 	/// Histograms to track the timing distribution of individual transaction pool events.
 	pub events_histograms: EventsHistograms,
+	/// Total number of transactions tracked for event timings.
+	pub events_tracked_txs: Gauge<U64>,
 }
 
 /// Represents a collection of histogram timings for different transaction statuses.
@@ -444,6 +446,13 @@ impl MetricsRegistrant for Metrics {
 				registry,
 			)?,
 			events_histograms: EventsHistograms::register(registry)?,
+			events_tracked_txs: register(
+				Gauge::new(
+					"substrate_sub_txpool_events_tracked_txs",
+					"Number of transactions tracked for event timings.",
+				)?,
+				registry,
+			)?,
 		}))
 	}
 }
@@ -456,6 +465,8 @@ enum EventMetricsMessage<Hash, BlockHash> {
 	/// Message indicating the new status of a transaction, including the timestamp and transaction
 	/// hash.
 	Status(Instant, Hash, TransactionStatus<Hash, BlockHash>),
+	/// Message indicating a transaction was rejected at submission and will get no status events.
+	Rejected(Hash),
 }
 
 /// Collects metrics related to transaction events.
@@ -510,6 +521,15 @@ impl<ChainApi: graph::ChainApi> EventsMetricsCollector<ChainApi> {
 					.expect("timestamp is set in fork-aware pool. qed"),
 				insertion_info.hash,
 			)) {
+				trace!(target: LOG_TARGET, %error, "tx status metrics message send failed")
+			}
+		});
+	}
+
+	/// Reports that a submitted transaction was rejected and removed from the mempool.
+	pub fn report_rejected(&self, tx_hash: ExtrinsicHash<ChainApi>) {
+		self.metrics_message_sink.as_ref().map(|sink| {
+			if let Err(error) = sink.unbounded_send(EventMetricsMessage::Rejected(tx_hash)) {
 				trace!(target: LOG_TARGET, %error, "tx status metrics message send failed")
 			}
 		});
@@ -652,10 +672,16 @@ where
 						&metrics,
 					);
 				},
+				Some(EventMetricsMessage::Rejected(hash)) => {
+					submitted_timestamp_map.remove(&hash);
+				},
 				None => {
 					return; // ?
 				},
 			};
+			metrics.report(|metrics| {
+				metrics.events_tracked_txs.set(submitted_timestamp_map.len() as u64)
+			});
 		}
 	}
 

@@ -20,10 +20,10 @@ frame = { features = [
 	"experimental",
 	"runtime",
 ], workspace = true, default-features = true }
-pallet-contracts = { workspace = true }
 pallet-default-config-example = { workspace = true, default-features = true }
 pallet-example-offchain-worker = { workspace = true, default-features = true }
 pallet-examples = { workspace = true }
+pallet-revive = { workspace = true }
 scale-info = { workspace = true }
 
 # How we build docs in rust-docs

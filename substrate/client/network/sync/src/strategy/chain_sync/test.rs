@@ -21,11 +21,15 @@
 use super::*;
 use crate::{
 	block_relay_protocol::BlockResponseError, mock::MockBlockDownloader,
-	service::network::NetworkServiceProvider,
+	service::network::NetworkServiceProvider, strategy::state_sync::begin_and_wait,
 };
 use futures::{channel::oneshot::Canceled, executor::block_on};
 use rstest::rstest;
 use sc_block_builder::BlockBuilderBuilder;
+use sc_client_api::partial_state::{PartialStateTarget, StateSyncChunkFor};
+use sc_consensus::{
+	BlockImport, BlockImportParams, ForkChoiceStrategy, StateAction, StorageChanges,
+};
 use sc_network::RequestFailure;
 use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockState, FromBlock};
 use sp_blockchain::HeaderBackend;
@@ -283,7 +287,6 @@ fn create_block_response(blocks: Vec<Block>) -> BlockResponse<Block> {
 				hash: b.hash(),
 				header: Some(b.header().clone()),
 				body: Some(b.deconstruct().1),
-				indexed_body: None,
 				receipt: None,
 				message_queue: None,
 				justification: None,
@@ -1628,7 +1631,6 @@ fn gap_sync_pauses_above_body_cutoff_while_major_syncing() {
 			hash: blocks[6].hash(),
 			header: Some(blocks[6].header().clone()),
 			body: None,
-			indexed_body: None,
 			receipt: None,
 			message_queue: None,
 			justification: None,
@@ -1697,10 +1699,13 @@ fn gap_sync_empty_body_response_drops_peer_and_frees_range() {
 	assert!(request.fields.contains(BlockAttributes::BODY));
 }
 
-/// Full sync with one download per range and two blocks per request.
-fn new_test_sync(client: Arc<TestClient>) -> ChainSync<Block, TestClient> {
+/// A sync in `mode` with one download per range and two blocks per request.
+fn new_test_sync_with_mode(
+	client: Arc<TestClient>,
+	mode: ChainSyncMode,
+) -> ChainSync<Block, TestClient> {
 	ChainSync::new(
-		ChainSyncMode::Full,
+		mode,
 		client,
 		1,
 		2,
@@ -1711,6 +1716,312 @@ fn new_test_sync(client: Arc<TestClient>) -> ChainSync<Block, TestClient> {
 		std::iter::empty(),
 	)
 	.unwrap()
+}
+
+/// Full sync with one download per range and two blocks per request.
+fn new_test_sync(client: Arc<TestClient>) -> ChainSync<Block, TestClient> {
+	new_test_sync_with_mode(client, ChainSyncMode::Full)
+}
+
+/// A client without genesis state that knows `header` but holds no state for it, as a node that
+/// fast-syncs does: the header is imported without execution.
+pub(crate) fn client_knowing_header_only(header: &Header) -> Arc<TestClient> {
+	let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+	let mut params = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header.clone());
+	params.state_action = StateAction::Skip;
+	params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	block_on((&*client).import_block(params)).expect("a header-only import needs no state");
+	client
+}
+
+/// Records on `client` a completed download of `header`'s state, taken from `remote`: what a
+/// restart finds after the final chunk and before the target import.
+fn record_complete_state(
+	remote: &TestClient,
+	client: &TestClient,
+	header: &Header,
+) -> sp_blockchain::Result<()> {
+	begin_and_wait(
+		client,
+		PartialStateTarget { header: header.clone(), body: None, justifications: None },
+	)?;
+	let (proof, _) = remote.read_proof_collection(header.hash(), &[], usize::MAX)?;
+	let (values, completed, nodes) = client.verify_range_proof(*header.state_root(), proof, &[])?;
+	if completed != 0 {
+		return Err(sp_blockchain::Error::Backend(format!(
+			"the state did not fit in one chunk, the range read stopped at depth {completed}"
+		)));
+	}
+	client.import_partial_state(&StateSyncChunkFor::<Block> {
+		block_hash: header.hash(),
+		state_root: *header.state_root(),
+		nodes,
+		start: vec![],
+		end: None,
+		child_trie_copies: values.child_trie_copies(),
+	})
+}
+
+/// A node whose database already holds a finalized state never begins a state sync: the attempt
+/// restarts the block sync, which switches to full sync.
+#[test]
+fn state_sync_is_not_attempted_over_an_existing_state() {
+	let remote = TestClientBuilder::new().build();
+	let block = build_block(&remote, None, true);
+	let header = block.header().clone();
+	let client = client_knowing_header_only(&header);
+	// Built before the state exists, so `ChainSync::new` keeps fast sync.
+	let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+	sync.add_peer(PeerId::random(), block.hash(), 1);
+	assert!(matches!(sync.mode, ChainSyncMode::LightState));
+
+	// The state lands as the import of a state sync target lands it.
+	record_complete_state(&remote, &client, &header).unwrap();
+	let mut params = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header);
+	params.state_action = StateAction::ApplyChanges(StorageChanges::Import);
+	params.import_existing = true;
+	params.finalized = true;
+	params.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+	block_on((&*client).import_block(params)).unwrap();
+	assert!(client.info().finalized_state.is_some());
+
+	sync.attempt_state_sync(block.hash(), 1);
+	assert!(sync.state_sync.is_none());
+	assert!(matches!(sync.mode, ChainSyncMode::Full));
+}
+
+/// A download completed before a restart: fast sync queues the import at once, requests nothing,
+/// and switches to full sync when the import lands.
+#[test]
+fn complete_recorded_state_sync_imports_the_target_and_restarts_in_full_mode() {
+	let remote = TestClientBuilder::new().build();
+	let block = build_block(&remote, None, true);
+	let header = block.header().clone();
+	let client = client_knowing_header_only(&header);
+	record_complete_state(&remote, &client, &header).unwrap();
+
+	let mut sync = new_test_sync_with_mode(client, ChainSyncMode::LightState);
+	for _ in 0..2 {
+		sync.add_peer(PeerId::random(), block.hash(), 1);
+	}
+	sync.attempt_state_sync(block.hash(), 1);
+
+	let actions = sync.take_actions().collect::<Vec<_>>();
+	assert!(matches!(
+		actions.as_slice(),
+		[SyncingAction::ImportBlocks { blocks, .. }]
+			if blocks.len() == 1 && blocks[0].hash == block.hash() && blocks[0].state_synced
+	));
+	assert!(sync.state_sync.is_some(), "the strategy waits for the import");
+	assert!(sync.state_request().is_none(), "nothing is left to download");
+	assert!(sync.block_requests().is_empty(), "block sync waits for the state");
+	sync.on_block_finalized(&block.hash(), 1);
+	assert_eq!(sync.take_actions().count(), 0, "no second attempt while the import is pending");
+
+	sync.on_blocks_processed(
+		1,
+		1,
+		vec![(Ok(BlockImportStatus::ImportedUnknown(1, Default::default(), None)), block.hash())],
+	);
+	assert!(sync.state_sync.is_none());
+	assert!(matches!(sync.mode, ChainSyncMode::Full));
+}
+
+/// Fast sync resumes a recorded target less than half of `STALE_TARGET_DISTANCE` blocks below
+/// the finalized block. Peers would prune an older one too soon, so the finalized block replaces
+/// it.
+#[test]
+fn recorded_state_sync_too_old_is_replaced_by_the_finalized_block() {
+	let header = |number| {
+		Header::new(
+			number,
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+		)
+	};
+	let finalized = header(1 + STALE_TARGET_DISTANCE as u64 / 2);
+	for (recorded, expected) in [(header(2), header(2)), (header(1), finalized.clone())] {
+		let client = client_knowing_header_only(&finalized);
+		let target = PartialStateTarget { header: recorded, body: None, justifications: None };
+		begin_and_wait(&*client, target).unwrap();
+		let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+		sync.add_peer(PeerId::random(), finalized.hash(), *finalized.number());
+
+		sync.attempt_state_sync(finalized.hash(), *finalized.number());
+		let state_sync = sync.state_sync.as_mut().expect("the state sync started");
+		state_sync.wait_for_begin();
+		assert_eq!(state_sync.target_hash(), expected.hash());
+		let recorded = client.resumable_partial_state().unwrap().expect("a target is recorded");
+		assert_eq!(recorded.target.header, expected);
+	}
+}
+
+/// A chunk the database refuses ends the state sync at once: the sync is dropped and nothing is
+/// imported. The refusal comes from another target recorded under the sync's feet, right before
+/// the response arrives. The mode stays, so the next finalized block starts a state sync again.
+#[test]
+fn refused_chunk_aborts_the_state_sync() {
+	let remote = TestClientBuilder::new().build();
+	let header = build_block(&remote, None, true).header().clone();
+	let client = client_knowing_header_only(&header);
+	let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+	for _ in 0..2 {
+		sync.add_peer(PeerId::random(), header.hash(), 1);
+	}
+	sync.attempt_state_sync(header.hash(), 1);
+	sync.state_sync.as_mut().expect("the state sync started").wait_for_begin();
+	let (peer, request) = sync.state_request().expect("the download starts");
+	assert!(request.start.is_empty());
+
+	let other = build_block(&remote, Some(header.hash()), false).header().clone();
+	let other = PartialStateTarget { header: other, body: None, justifications: None };
+	begin_and_wait(&*client, other).unwrap();
+	let (proof, _) = remote.read_proof_collection(header.hash(), &[], usize::MAX).unwrap();
+	let response = StateResponse { entries: vec![], proof: proof.encode() }.encode_to_vec();
+	assert!(sync.on_state_data(&peer, &response).is_ok());
+
+	assert!(sync.state_sync.is_none(), "the state sync is dropped");
+	assert!(
+		!sync
+			.take_actions()
+			.any(|action| matches!(action, SyncingAction::ImportBlocks { .. })),
+		"nothing is imported"
+	);
+	assert!(matches!(sync.mode, ChainSyncMode::LightState));
+	sync.on_block_finalized(&header.hash(), 1);
+	assert!(sync.state_sync.is_some(), "the next finalized block starts a state sync again");
+}
+
+/// The record of a download outlives a failed import of its target block, so the next attempt
+/// imports again without downloading. If the import of a download completed by an earlier run
+/// fails, the record is abandoned and the next finalized block starts a new state sync: fast sync
+/// does not import the same block at every start and every finalized block forever.
+#[test]
+fn failed_import_abandons_a_state_sync_completed_earlier() {
+	let remote = TestClientBuilder::new().build();
+	let header = build_block(&remote, None, true).header().clone();
+	let client = client_knowing_header_only(&header);
+	let fail_target_import = |sync: &mut ChainSync<Block, TestClient>| {
+		sync.on_blocks_processed(
+			0,
+			1,
+			vec![(
+				Err(BlockImportError::VerificationFailed(None, String::from("test-error"))),
+				header.hash(),
+			)],
+		)
+	};
+	let is_import = |action: &SyncingAction<Block>| {
+		matches!(
+			action,
+			SyncingAction::ImportBlocks { blocks, .. }
+				if blocks.len() == 1 && blocks[0].hash == header.hash() && blocks[0].state_synced
+		)
+	};
+
+	// This run downloads the whole state in one chunk, and the import of the target fails.
+	let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+	for _ in 0..2 {
+		sync.add_peer(PeerId::random(), header.hash(), 1);
+	}
+	sync.attempt_state_sync(header.hash(), 1);
+	sync.state_sync.as_mut().expect("the state sync started").wait_for_begin();
+	let (peer, _) = sync.state_request().expect("the download starts");
+	let (proof, _) = remote.read_proof_collection(header.hash(), &[], usize::MAX).unwrap();
+	let response = StateResponse { entries: vec![], proof: proof.encode() }.encode_to_vec();
+	assert!(sync.on_state_data(&peer, &response).is_ok());
+	assert!(sync.take_actions().any(|action| is_import(&action)), "the import is queued");
+	fail_target_import(&mut sync);
+	let recorded = client.resumable_partial_state().unwrap().expect("still recorded");
+	assert!(recorded.complete, "the next attempt only imports");
+
+	// The next run starts from the completed download. Its import fails too.
+	let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+	for _ in 0..2 {
+		sync.add_peer(PeerId::random(), header.hash(), 1);
+	}
+	sync.attempt_state_sync(header.hash(), 1);
+	let actions = sync.take_actions().collect::<Vec<_>>();
+	assert!(matches!(actions.as_slice(), [action] if is_import(action)));
+	assert!(sync.state_request().is_none(), "nothing is left to download");
+	fail_target_import(&mut sync);
+	assert!(sync.state_sync.is_none(), "the state sync is dropped");
+	assert!(client.resumable_partial_state().unwrap().is_none(), "abandoned");
+	assert!(matches!(sync.mode, ChainSyncMode::LightState));
+
+	// The next finalized block starts a new state sync, which downloads from the start.
+	sync.on_block_finalized(&header.hash(), 1);
+	let state_sync = sync.state_sync.as_mut().expect("a new state sync started");
+	assert!(matches!(state_sync.wait_for_begin(), Some(ImportResult::Continue)));
+	let recorded = client.resumable_partial_state().unwrap().expect("recorded again");
+	assert!(!recorded.complete && recorded.cursor.is_empty());
+}
+
+/// Peers may no longer serve a target resumed from an earlier run. Once
+/// `STALE_TARGET_FAILED_REQUESTS` state requests in a row fail, its download is abandoned. An
+/// accepted chunk starts the count over, and a target this run started is kept.
+#[test]
+fn resumed_state_sync_is_abandoned_after_failed_requests() {
+	let remote = TestClientBuilder::new().build();
+	let header = build_block(&remote, None, true).header().clone();
+	// A fast sync at `header`, whose state sync an earlier run recorded or not.
+	let syncing = |resumed: bool| {
+		let client = client_knowing_header_only(&header);
+		if resumed {
+			let target =
+				PartialStateTarget { header: header.clone(), body: None, justifications: None };
+			begin_and_wait(&*client, target).unwrap();
+		}
+		let mut sync = new_test_sync_with_mode(client.clone(), ChainSyncMode::LightState);
+		for _ in 0..2 * STALE_TARGET_FAILED_REQUESTS {
+			sync.add_peer(PeerId::random(), header.hash(), 1);
+		}
+		sync.attempt_state_sync(header.hash(), 1);
+		sync.state_sync.as_mut().expect("the state sync started").wait_for_begin();
+		(client, sync)
+	};
+	// The engine reports the failed request, then disconnects its peer.
+	let fail_requests = |sync: &mut ChainSync<Block, TestClient>, count| {
+		for _ in 0..count {
+			let (peer, _) = sync.state_request().expect("a peer is asked");
+			sync.on_request_failed(&peer, ChainSync::<Block, TestClient>::STRATEGY_KEY);
+			sync.remove_peer(&peer);
+		}
+	};
+
+	let (client, mut sync) = syncing(false);
+	fail_requests(&mut sync, STALE_TARGET_FAILED_REQUESTS);
+	assert!(sync.state_sync.is_some(), "a target of this run is kept");
+	assert!(client.resumable_partial_state().unwrap().is_some(), "still recorded");
+
+	let (client, mut sync) = syncing(true);
+	fail_requests(&mut sync, STALE_TARGET_FAILED_REQUESTS - 1);
+	let (peer, _) = sync.state_request().expect("a peer is asked");
+	let (proof, _) = remote.read_proof_collection(header.hash(), &[], 1).unwrap();
+	let chunk = StateResponse { entries: vec![], proof: proof.encode() }.encode_to_vec();
+	assert!(sync.on_state_data(&peer, &chunk).is_ok());
+	fail_requests(&mut sync, STALE_TARGET_FAILED_REQUESTS - 1);
+	assert!(sync.state_sync.is_some(), "the accepted chunk started the count over");
+
+	// A failed request of another kind is not counted, and its peer stays busy.
+	let other = *sync.peers.keys().next().expect("peers are left");
+	sync.peers.get_mut(&other).expect("just read").state =
+		PeerSyncState::DownloadingJustification(header.hash());
+	sync.on_request_failed(&other, ChainSync::<Block, TestClient>::STRATEGY_KEY);
+	assert!(!sync.peers[&other].state.is_available(), "its peer stays busy");
+	assert!(sync.state_sync.is_some(), "not counted");
+
+	fail_requests(&mut sync, 1);
+	assert!(sync.state_sync.is_none(), "the state sync is dropped");
+	assert!(client.resumable_partial_state().unwrap().is_none(), "abandoned");
+
+	// The next finalized block starts a new state sync, whose failed requests are not counted.
+	sync.on_block_finalized(&header.hash(), 1);
+	let state_sync = sync.state_sync.as_mut().expect("a new state sync started");
+	assert!(matches!(state_sync.wait_for_begin(), Some(ImportResult::Continue)));
+	assert!(sync.state_sync_failed_requests.is_none());
 }
 
 /// Replacing a block download must let another peer retry it before ancestry search finishes.
@@ -1804,14 +2115,18 @@ fn ancestry_search_requeues_justification_download() {
 
 #[test]
 fn ancestry_search_allows_state_request_to_move_to_another_peer() {
-	let client = Arc::new(TestClientBuilder::new().build());
-	let block = build_block(&client, None, false);
-	let mut sync = new_test_sync(client);
+	// A state sync only begins on a client that holds no state: the block comes from another
+	// client, and this one knows its header alone, as a fast-syncing node does.
+	let remote = TestClientBuilder::new().build();
+	let block = build_block(&remote, None, false);
+	let client = client_knowing_header_only(block.header());
+	let mut sync = new_test_sync_with_mode(client, ChainSyncMode::LightState);
 	let peers = [PeerId::random(), PeerId::random()];
 	for peer in peers {
 		sync.add_peer(peer, block.hash(), 1);
 	}
-	sync.attempt_state_sync(block.hash(), 1, false);
+	sync.attempt_state_sync(block.hash(), 1);
+	sync.state_sync.as_mut().expect("the state sync started").wait_for_begin();
 	let (busy, original) = sync.state_request().unwrap();
 	assert!(sync.allowed_requests.is_empty());
 
@@ -1876,6 +2191,160 @@ fn restart_drops_gap_sync_when_database_reports_no_gap() {
 	assert!(sync.gap_sync.is_none());
 	assert!(sync.status().warp_sync.is_none());
 	assert!(sync.peers[&peer].state.is_available());
+}
+
+#[test]
+fn empty_response_to_regular_block_request_gets_mild_penalty() {
+	sp_tracing::try_init_simple();
+
+	let client2 = TestClientBuilder::new().build();
+	let blocks = (0..4).map(|_| build_block(&client2, None, false)).collect::<Vec<_>>();
+	let empty_client = Arc::new(TestClientBuilder::new().build());
+
+	let mut sync = ChainSync::new(
+		ChainSyncMode::Full,
+		empty_client.clone(),
+		1,
+		64,
+		ProtocolName::Static(""),
+		Arc::new(MockBlockDownloader::new()),
+		GapSyncBodyPolicy::HeadersOnly,
+		None,
+		std::iter::empty(),
+	)
+	.unwrap();
+
+	let peer_id1 = PeerId::random();
+	let best_block = blocks[3].clone();
+	sync.add_peer(peer_id1, best_block.hash(), *best_block.header().number());
+	sync.peers.get_mut(&peer_id1).unwrap().state = PeerSyncState::Available;
+	sync.peers.get_mut(&peer_id1).unwrap().common_number = 0;
+
+	// The range is inferred from the peer's announced best number, not offered by it, so
+	// an empty answer means "I do not have those blocks", not misbehavior.
+	let request = get_block_request(&mut sync, FromBlock::Hash(best_block.hash()), 4, &peer_id1);
+	let empty_response = BlockResponse::<Block> { id: 0, blocks: Vec::new() };
+	assert_eq!(
+		sync.on_block_data(&peer_id1, Some(request.clone()), empty_response),
+		Err(BadPeer(peer_id1, rep::NO_BLOCKS_IN_RANGE)),
+	);
+
+	// The syncing engine drops bad peers; peer removal frees the in-flight range, so the
+	// identical request goes out to the next peer.
+	sync.remove_peer(&peer_id1);
+	let peer_id2 = PeerId::random();
+	sync.add_peer(peer_id2, best_block.hash(), *best_block.header().number());
+	sync.peers.get_mut(&peer_id2).unwrap().state = PeerSyncState::Available;
+	sync.peers.get_mut(&peer_id2).unwrap().common_number = 0;
+	assert_eq!(
+		request,
+		get_block_request(&mut sync, FromBlock::Hash(best_block.hash()), 4, &peer_id2),
+	);
+}
+
+#[test]
+fn non_empty_wrong_block_response_still_gets_the_harsh_penalty() {
+	sp_tracing::try_init_simple();
+
+	let client2 = TestClientBuilder::new().build();
+	let blocks = (0..4).map(|_| build_block(&client2, None, false)).collect::<Vec<_>>();
+	let empty_client = Arc::new(TestClientBuilder::new().build());
+
+	let mut sync = ChainSync::new(
+		ChainSyncMode::Full,
+		empty_client.clone(),
+		1,
+		64,
+		ProtocolName::Static(""),
+		Arc::new(MockBlockDownloader::new()),
+		GapSyncBodyPolicy::HeadersOnly,
+		None,
+		std::iter::empty(),
+	)
+	.unwrap();
+
+	let peer_id1 = PeerId::random();
+	let best_block = blocks[3].clone();
+	sync.add_peer(peer_id1, best_block.hash(), *best_block.header().number());
+	sync.peers.get_mut(&peer_id1).unwrap().state = PeerSyncState::Available;
+	sync.peers.get_mut(&peer_id1).unwrap().common_number = 0;
+
+	// A non-empty response whose first block is not the one requested is a genuine
+	// protocol violation and keeps the ban-grade verdict from `validate_blocks`.
+	let request = get_block_request(&mut sync, FromBlock::Hash(best_block.hash()), 4, &peer_id1);
+	let response = create_block_response(vec![blocks[1].clone()]);
+	assert_eq!(
+		sync.on_block_data(&peer_id1, Some(request), response),
+		Err(BadPeer(peer_id1, rep::NOT_REQUESTED)),
+	);
+}
+
+#[test]
+fn empty_response_to_header_only_gap_request_gets_mild_penalty() {
+	sp_tracing::try_init_simple();
+
+	let client = Arc::new(TestClientBuilder::new().build());
+	let blocks = (0..10).map(|_| build_block(&client, None, false)).collect::<Vec<_>>();
+	client.finalize_block(blocks[9].hash(), None).unwrap();
+
+	// `HeadersOnly` strips the BODY bit, so #12917's body-only guard does not apply and
+	// the empty response would otherwise fall through to `NOT_REQUESTED`.
+	let mut sync = ChainSync::new(
+		ChainSyncMode::Full,
+		client.clone(),
+		5,
+		2,
+		ProtocolName::Static(""),
+		Arc::new(MockBlockDownloader::new()),
+		GapSyncBodyPolicy::HeadersOnly,
+		None,
+		std::iter::empty(),
+	)
+	.unwrap();
+
+	sync.gap_sync = Some(GapSync {
+		best_queued_number: 6,
+		target: 9,
+		blocks: BlockCollection::new(),
+		stats: GapSyncStats::new(),
+	});
+
+	let peer_id1 = PeerId::random();
+	sync.add_peer(peer_id1, blocks[9].hash(), 10);
+	let request = get_block_request(&mut sync, FromBlock::Number(8), 2, &peer_id1);
+	assert!(!request.fields.contains(BlockAttributes::BODY));
+
+	let empty_response = BlockResponse::<Block> { id: 0, blocks: Vec::new() };
+	assert_eq!(
+		sync.on_block_data(&peer_id1, Some(request.clone()), empty_response),
+		Err(BadPeer(peer_id1, rep::NO_BLOCKS_IN_RANGE)),
+	);
+
+	// Peer removal frees the in-flight gap range, so the identical header-only request goes
+	// out to the next peer.
+	sync.remove_peer(&peer_id1);
+	let peer_id2 = PeerId::random();
+	sync.add_peer(peer_id2, blocks[9].hash(), 10);
+	assert_eq!(request, get_block_request(&mut sync, FromBlock::Number(8), 2, &peer_id2));
+}
+
+#[test]
+fn empty_response_penalty_does_not_ban_an_honest_peer() {
+	// Intent pin: nothing in-tree connects these constants to the peer store's ban
+	// threshold, so a later "cleanup" could silently re-merge them. An honest peer that
+	// repeatedly lacks the requested range must not be banned; a peer sending
+	// unrequested data still must be.
+	let threshold = sc_network::peer_store::BANNED_THRESHOLD as i64;
+	let mild = rep::NO_BLOCKS_IN_RANGE.value as i64;
+	let harsh = rep::NOT_REQUESTED.value as i64;
+
+	assert!(mild > harsh, "the empty-response penalty must be milder than NOT_REQUESTED");
+	assert!(
+		3 * harsh < threshold,
+		"NOT_REQUESTED is expected to ban within three responses; if this changed, revisit \
+		 the reasoning in the doc comment on NO_BLOCKS_IN_RANGE",
+	);
+	assert!(10 * mild > threshold, "ten empty responses must not ban an honest peer",);
 }
 
 #[test]

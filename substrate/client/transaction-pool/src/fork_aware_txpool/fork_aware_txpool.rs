@@ -66,7 +66,9 @@ use sp_core::traits::SpawnEssentialNamed;
 use sp_runtime::{
 	generic::BlockId,
 	traits::{Block as BlockT, NumberFor},
-	transaction_validity::{TransactionTag as Tag, TransactionValidityError, ValidTransaction},
+	transaction_validity::{
+		TransactionPriority, TransactionTag as Tag, TransactionValidityError, ValidTransaction,
+	},
 	Saturating,
 };
 use std::{
@@ -380,6 +382,15 @@ where
 							"dropped_monitor_task: transaction became viewless, marking for unban"
 						);
 						tx.set_needs_unban();
+					} else {
+						debug!(
+							target: LOG_TARGET,
+							?tx_hash,
+							"dropped_monitor_task: viewless transaction not in mempool, removing from dropped watcher"
+						);
+						view_store
+							.dropped_stream_controller
+							.remove_viewless_transactions([tx_hash]);
 					}
 					continue;
 				},
@@ -772,6 +783,7 @@ where
 		match self.view_store.submit_and_watch(at, insertion.source, xt).await {
 			Err(e) => {
 				self.mempool.remove_transactions(&[insertion.hash]).await;
+				self.events_metrics_collector.report_rejected(insertion.hash);
 				Err(e.into())
 			},
 			Ok(mut outcome) => {
@@ -880,6 +892,7 @@ where
 					},
 					Err(e) => {
 						mempool.remove_transactions(&[hash]).await;
+						self.events_metrics_collector.report_rejected(hash);
 						final_results.push(Err(e));
 					},
 				},
@@ -1063,6 +1076,9 @@ where
 		let removed_hashes = removed.iter().map(|tx| tx.hash).collect::<Vec<_>>();
 		self.mempool.remove_transactions(&removed_hashes).await;
 		self.import_notification_sink.clean_notified_items(&removed_hashes);
+		self.view_store
+			.dropped_stream_controller
+			.remove_transactions(removed_hashes.clone());
 
 		self.metrics
 			.report(|metrics| metrics.removed_invalid_txs.inc_by(removed_hashes.len() as _));
@@ -1248,12 +1264,24 @@ where
 			},
 		};
 
-		if self.has_view(&hash_and_number.hash) {
+		if let Some((view, _)) = self.view_store.get_view_at(hash_and_number.hash, false) {
 			debug!(
 				target: LOG_TARGET,
 				?hash_and_number,
 				"view already exists for block"
 			);
+			// The existing view was not built along this tree route, so it is missing the
+			// transactions from the retracted blocks.
+			if !tree_route.retracted().is_empty() {
+				let enacted_txs = future::join_all(
+					tree_route.enacted().iter().map(|block| self.fetch_block_transactions(block)),
+				)
+				.await
+				.into_iter()
+				.flatten()
+				.collect();
+				self.resubmit_retracted_transactions(&view, tree_route, &enacted_txs).await;
+			}
 			return;
 		}
 
@@ -1443,7 +1471,7 @@ where
 		// 2. Handle transactions from the tree route. Pruning transactions from the view first
 		// will make some space for mempool transactions in case we are at the view's limits.
 		let start = Instant::now();
-		self.update_view_with_fork(&view, tree_route, at.clone()).await;
+		self.update_view_with_fork(&view, tree_route).await;
 		debug!(
 			target: LOG_TARGET,
 			?at,
@@ -1696,12 +1724,7 @@ where
 	///
 	/// Transactions from the retracted blocks are resubmitted to the given view. Tags for
 	/// transactions included in blocks on enacted fork are pruned from the provided view.
-	async fn update_view_with_fork(
-		&self,
-		view: &View<ChainApi>,
-		tree_route: &TreeRoute<Block>,
-		hash_and_number: HashAndNumber<Block>,
-	) {
+	async fn update_view_with_fork(&self, view: &View<ChainApi>, tree_route: &TreeRoute<Block>) {
 		debug!(
 			target: LOG_TARGET,
 			?tree_route,
@@ -1757,77 +1780,129 @@ where
 		self.metrics
 			.report(|metrics| metrics.unknown_from_block_import_txs.inc_by(unknown_count as _));
 
-		// resubmit
-		{
-			let mut resubmit_transactions = Vec::new();
+		self.resubmit_retracted_transactions(view, tree_route, &pruned_log).await;
+	}
 
-			for retracted in tree_route.retracted().iter().rev() {
-				let hash = retracted.hash;
+	/// Resubmits transactions from the retracted blocks of the given tree route to the given view.
+	///
+	/// Transactions in `enacted_txs` were included on the enacted path and are skipped.
+	async fn resubmit_retracted_transactions(
+		&self,
+		view: &View<ChainApi>,
+		tree_route: &TreeRoute<Block>,
+		enacted_txs: &HashSet<ExtrinsicHash<ChainApi>>,
+	) {
+		let mut resubmit_transactions = Vec::new();
+		let mut unknown_transactions = HashMap::new();
 
-				let block_transactions = api
-					.block_body(hash)
-					.await
-					.unwrap_or_else(|error| {
-						warn!(
-							target: LOG_TARGET,
-							%error,
-							"Failed to fetch block body"
-						);
-						None
-					})
-					.unwrap_or_default()
-					.into_iter();
+		for retracted in tree_route.retracted().iter().rev() {
+			let hash = retracted.hash;
 
-				let mut resubmitted_to_report = 0;
-
-				let txs = block_transactions.into_iter().map(|tx| (self.hash_of(&tx), tx)).filter(
-					|(tx_hash, _)| {
-						let contains = pruned_log.contains(&tx_hash);
-
-						// need to count all transactions, not just filtered, here
-						resubmitted_to_report += 1;
-
-						if !contains {
-							trace!(
-								target: LOG_TARGET,
-								?tx_hash,
-								?hash,
-								"Resubmitting from retracted block"
-							);
-						}
-						!contains
-					},
-				);
-				let mut result = vec![];
-				for (tx_hash, tx) in txs {
-					result.push(
-						// find arc if tx is known
-						self.mempool
-							.get_by_hash(tx_hash)
-							.await
-							.map(|tx| (tx.source(), tx.tx()))
-							.unwrap_or_else(|| {
-								// These transactions are coming from retracted blocks, we
-								// should simply consider them external.
-								(TimedTransactionSource::new_external(true), Arc::from(tx))
-							}),
+			let block_transactions = self
+				.api
+				.block_body(hash)
+				.await
+				.unwrap_or_else(|error| {
+					warn!(
+						target: LOG_TARGET,
+						%error,
+						"Failed to fetch block body"
 					);
-				}
-				resubmit_transactions.extend(result);
+					None
+				})
+				.unwrap_or_default()
+				.into_iter();
 
-				self.metrics.report(|metrics| {
-					metrics.resubmitted_retracted_txs.inc_by(resubmitted_to_report)
-				});
+			let mut resubmitted_to_report = 0;
+
+			let txs = block_transactions.into_iter().map(|tx| (self.hash_of(&tx), tx)).filter(
+				|(tx_hash, _)| {
+					let contains = enacted_txs.contains(&tx_hash);
+
+					// need to count all transactions, not just filtered, here
+					resubmitted_to_report += 1;
+
+					if !contains {
+						trace!(
+							target: LOG_TARGET,
+							?tx_hash,
+							?hash,
+							"Resubmitting from retracted block"
+						);
+					}
+					!contains
+				},
+			);
+			for (tx_hash, tx) in txs {
+				let resubmitted = match self.mempool.get_by_hash(tx_hash).await {
+					Some(tx) => (tx.source(), tx.tx()),
+					None => {
+						// These transactions are coming from retracted blocks, we
+						// should simply consider them external.
+						let tx: ExtrinsicFor<ChainApi> = Arc::from(tx);
+						unknown_transactions.insert(tx_hash, tx.clone());
+						(TimedTransactionSource::new_external(true), tx)
+					},
+				};
+				resubmit_transactions.push(resubmitted);
 			}
 
-			let _ = view
-				.pool
-				.resubmit_at(
-					&hash_and_number,
-					resubmit_transactions,
-					ValidateTransactionPriority::Maintained,
-				)
-				.await;
+			self.metrics
+				.report(|metrics| metrics.resubmitted_retracted_txs.inc_by(resubmitted_to_report));
+		}
+
+		let not_in_mempool = view
+			.pool
+			.resubmit_at(&view.at, resubmit_transactions, ValidateTransactionPriority::Maintained)
+			.await
+			.into_iter()
+			.filter_map(Result::ok)
+			.filter_map(|outcome| {
+				let tx = unknown_transactions.remove(&outcome.hash())?;
+				Some((outcome.hash(), tx, outcome.priority()?))
+			})
+			.collect();
+
+		self.insert_retracted_into_mempool(view, not_in_mempool).await;
+	}
+
+	/// Adds transactions from retracted blocks that were unknown to the mempool, so they compete
+	/// on priority with the other mempool transactions instead of living only in the view.
+	///
+	/// When the mempool is full and holds nothing of lower priority, the transaction is dropped
+	/// from the given view as well.
+	async fn insert_retracted_into_mempool(
+		&self,
+		view: &View<ChainApi>,
+		txs: Vec<(ExtrinsicHash<ChainApi>, ExtrinsicFor<ChainApi>, TransactionPriority)>,
+	) {
+		let source = TransactionSource::External;
+		let at_number = view.at.number.into().as_u64();
+		let xts = txs.iter().map(|(_, xt, _)| xt.clone()).collect::<Vec<_>>();
+		let results = self.mempool.extend_unwatched(source, at_number, &xts).await;
+
+		for (result, (tx_hash, xt, priority)) in results.into_iter().zip(txs) {
+			match result {
+				Ok(_) => self.mempool.update_transaction_priority(tx_hash, Some(priority)).await,
+				Err(TxPoolApiError::ImmediatelyDropped) => {
+					let replacement = self
+						.attempt_transaction_replacement_inner(
+							xt, priority, source, at_number, false,
+						)
+						.await;
+					if matches!(replacement, Err(TxPoolApiError::ImmediatelyDropped)) {
+						trace!(
+							target: LOG_TARGET,
+							?tx_hash,
+							"Retracted transaction dropped, mempool is full"
+						);
+						view.remove_subtree(&[tx_hash], false, |listener, tx_hash| {
+							listener.limits_enforced(&tx_hash)
+						});
+					}
+				},
+				Err(_) => {},
+			}
 		}
 	}
 
@@ -1914,7 +1989,7 @@ where
 			.ok_or(TxPoolApiError::ImmediatelyDropped)?
 			.clone();
 
-		let (xt_hash, validated_tx) = best_view
+		let (_, validated_tx) = best_view
 			.pool
 			.verify_one(
 				best_view.at.hash,
@@ -1930,11 +2005,25 @@ where
 			return Err(TxPoolApiError::ImmediatelyDropped);
 		};
 
+		self.attempt_transaction_replacement_inner(xt, priority, source, at_number, watched)
+			.await
+	}
+
+	/// Inserts an already validated transaction into the mempool, replacing lower priority
+	/// transactions if the mempool is at its limits.
+	async fn attempt_transaction_replacement_inner(
+		&self,
+		xt: ExtrinsicFor<ChainApi>,
+		priority: TransactionPriority,
+		source: TransactionSource,
+		at_number: u64,
+		watched: bool,
+	) -> Result<InsertionInfo<ExtrinsicHash<ChainApi>>, TxPoolApiError> {
 		let insertion_info = self
 			.mempool
 			.try_insert_with_replacement(xt, priority, source, at_number, watched)
 			.await?;
-		self.post_attempt_transaction_replacement(xt_hash, insertion_info)
+		self.post_attempt_transaction_replacement(insertion_info.hash, insertion_info)
 	}
 
 	/// Sync version of [`Self::attempt_transaction_replacement`].
@@ -2103,17 +2192,9 @@ where
 impl<Block, Client> ForkAwareTxPool<FullChainApi<Client, Block>, Block>
 where
 	Block: BlockT,
-	Client: sp_api::ProvideRuntimeApi<Block>
-		+ sc_client_api::BlockBackend<Block>
-		+ sc_client_api::blockchain::HeaderBackend<Block>
-		+ sp_runtime::traits::BlockIdTo<Block>
+	Client: crate::ClientForTransactionPool<Block>
 		+ sc_client_api::ExecutorProvider<Block>
-		+ sc_client_api::UsageProvider<Block>
-		+ sp_blockchain::HeaderMetadata<Block, Error = sp_blockchain::Error>
-		+ Send
-		+ Sync
-		+ 'static,
-	Client::Api: sp_transaction_pool::runtime_api::TaggedTransactionQueue<Block>,
+		+ sc_client_api::UsageProvider<Block>,
 	<Block as BlockT>::Hash: std::marker::Unpin,
 {
 	/// Create new fork aware transaction pool for a full node with the provided api.
@@ -2284,6 +2365,234 @@ mod reduce_multiview_result_tests {
 				Ok(H256::repeat_byte(0x32)),
 				Err(Error::Custom(33))
 			]
+		);
+	}
+}
+
+#[cfg(test)]
+mod dropped_monitor_task_tests {
+	use super::*;
+	use crate::common::tests::TestApi;
+	use futures::{channel::mpsc, executor::LocalPool, stream::pending, task::LocalSpawnExt};
+	use sc_transaction_pool_api::TransactionStatus;
+	use sp_core::H256;
+	use substrate_test_runtime::Block;
+
+	type DroppedWatcher = MultiViewDroppedWatcherController<TestApi>;
+	type Dropped = DroppedTransaction<H256>;
+	type ViewStatus = TransactionStatus<H256, H256>;
+
+	const VIEW: H256 = H256::repeat_byte(0x01);
+	const TRANSACTION: H256 = H256::repeat_byte(0x0a);
+
+	/// Builds the real `dropped_monitor_task` with an empty mempool, reporting every event it
+	/// receives from the dropped watcher.
+	fn new_dropped_monitor_task(
+	) -> (DroppedWatcher, mpsc::UnboundedReceiver<Dropped>, impl Future<Output = ()>) {
+		let api = Arc::from(TestApi::default());
+		let listener = Arc::new(MultiViewListener::new_with_worker(Default::default()).0);
+		let import_notification_sink = MultiViewImportNotificationSink::new_with_worker().0;
+		let mempool = Arc::new(
+			TxMemPool::new(
+				api.clone(),
+				listener.clone(),
+				Default::default(),
+				usize::MAX,
+				usize::MAX,
+			)
+			.0,
+		);
+		let (dropped_watcher, dropped_stream) = DroppedWatcher::new();
+		let view_store = Arc::new(ViewStore::new(
+			api,
+			listener,
+			dropped_watcher.clone(),
+			import_notification_sink.clone(),
+		));
+
+		let (received_sender, received) = mpsc::unbounded();
+		let dropped_stream = dropped_stream
+			.inspect(move |dropped| {
+				let _ = received_sender.unbounded_send(dropped.clone());
+			})
+			.boxed();
+		let monitor = ForkAwareTxPool::<TestApi, Block>::dropped_monitor_task(
+			dropped_stream,
+			mempool,
+			view_store,
+			import_notification_sink,
+		);
+
+		(dropped_watcher, received, monitor)
+	}
+
+	/// Runs the real `dropped_monitor_task` with an empty mempool and reports every event it
+	/// receives from the dropped watcher.
+	fn spawn_dropped_monitor_task() -> (DroppedWatcher, mpsc::UnboundedReceiver<Dropped>) {
+		let (dropped_watcher, received, monitor) = new_dropped_monitor_task();
+		tokio::spawn(monitor);
+		(dropped_watcher, received)
+	}
+
+	/// Like [`spawn_dropped_monitor_task`], but on a single-threaded executor that only makes
+	/// progress when the test runs it, so the order of events and commands is deterministic.
+	fn spawn_local_dropped_monitor_task(
+	) -> (DroppedWatcher, mpsc::UnboundedReceiver<Dropped>, LocalPool) {
+		let (dropped_watcher, received, monitor) = new_dropped_monitor_task();
+		let executor = LocalPool::new();
+		executor
+			.spawner()
+			.spawn_local(monitor)
+			.expect("the local executor is alive; qed");
+		(dropped_watcher, received, executor)
+	}
+
+	fn add_view(dropped_watcher: &DroppedWatcher, view: H256, statuses: Vec<(H256, ViewStatus)>) {
+		dropped_watcher.add_view(view, futures::stream::iter(statuses).chain(pending()).boxed());
+	}
+
+	/// The dropped watcher reports a tracked transaction without views on every view removal, so
+	/// removing an unrelated view reveals every entry it still keeps.
+	async fn transactions_still_tracked(
+		dropped_watcher: &DroppedWatcher,
+		received: &mut mpsc::UnboundedReceiver<Dropped>,
+	) -> Vec<Dropped> {
+		let marker_view = H256::repeat_byte(0xfe);
+		let marker = Dropped::new_viewless(H256::repeat_byte(0xff));
+
+		dropped_watcher.remove_view(H256::repeat_byte(0xfd));
+		add_view(dropped_watcher, marker_view, vec![(marker.tx_hash, TransactionStatus::Ready)]);
+		dropped_watcher.remove_view(marker_view);
+
+		let mut still_tracked = vec![];
+		loop {
+			let dropped = received.next().await.expect("dropped monitor task is running");
+			if dropped == marker {
+				return still_tracked;
+			}
+			still_tracked.push(dropped);
+		}
+	}
+
+	async fn assert_forgotten_once_dropped(final_status: ViewStatus, expected: Dropped) {
+		sp_tracing::try_init_simple();
+		let (dropped_watcher, mut received) = spawn_dropped_monitor_task();
+
+		add_view(
+			&dropped_watcher,
+			VIEW,
+			vec![(TRANSACTION, TransactionStatus::Ready), (TRANSACTION, final_status)],
+		);
+		assert_eq!(received.next().await, Some(expected));
+		dropped_watcher.remove_view(VIEW);
+
+		assert_eq!(transactions_still_tracked(&dropped_watcher, &mut received).await, vec![]);
+	}
+
+	#[tokio::test]
+	async fn usurped_transaction_is_forgotten_by_dropped_watcher() {
+		let usurper = H256::repeat_byte(0x0b);
+		assert_forgotten_once_dropped(
+			TransactionStatus::Usurped(usurper),
+			Dropped::new_usurped(TRANSACTION, usurper),
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn limits_enforced_transaction_is_forgotten_by_dropped_watcher() {
+		assert_forgotten_once_dropped(
+			TransactionStatus::Dropped,
+			Dropped::new_enforced_by_limts(TRANSACTION),
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn invalid_transaction_is_forgotten_by_dropped_watcher() {
+		assert_forgotten_once_dropped(
+			TransactionStatus::Invalid,
+			Dropped::new_invalid(TRANSACTION),
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn viewless_transaction_missing_from_mempool_is_forgotten_by_dropped_watcher() {
+		sp_tracing::try_init_simple();
+		let (dropped_watcher, mut received) = spawn_dropped_monitor_task();
+
+		add_view(&dropped_watcher, VIEW, vec![(TRANSACTION, TransactionStatus::Ready)]);
+		dropped_watcher.remove_view(VIEW);
+		assert_eq!(received.next().await, Some(Dropped::new_viewless(TRANSACTION)));
+
+		assert_eq!(transactions_still_tracked(&dropped_watcher, &mut received).await, vec![]);
+	}
+
+	#[test]
+	fn viewless_cleanup_preserves_views_that_became_ready_meanwhile() {
+		let (dropped_watcher, mut received, mut executor) = spawn_local_dropped_monitor_task();
+		let view_a = H256::repeat_byte(0x02);
+		let view_b = H256::repeat_byte(0x03);
+		let ready = (TRANSACTION, TransactionStatus::Ready);
+		let viewless = Dropped::new_viewless(TRANSACTION);
+		let (view_a_sender, view_a_events) = mpsc::unbounded();
+
+		// The empty mempool makes the first Viewless queue cleanup behind both AddView commands.
+		// The watcher reads each new view's Ready event before processing the next command.
+		add_view(&dropped_watcher, VIEW, vec![ready.clone()]);
+		dropped_watcher.remove_view(VIEW);
+		let view_a_events = futures::stream::iter([ready.clone()]).chain(view_a_events);
+		dropped_watcher.add_view(view_a, view_a_events.boxed());
+		add_view(&dropped_watcher, view_b, vec![ready]);
+		executor.run_until_stalled();
+		assert_eq!(received.next().now_or_never().flatten(), Some(viewless.clone()));
+
+		view_a_sender
+			.unbounded_send((TRANSACTION, TransactionStatus::Dropped))
+			.expect("view A is active; qed");
+		executor.run_until_stalled();
+		assert_eq!(
+			received.next().now_or_never(),
+			None,
+			"view B still reports Ready after view A drops the transaction",
+		);
+
+		dropped_watcher.remove_view(view_b);
+		executor.run_until_stalled();
+		assert_eq!(
+			received.next().now_or_never().flatten(),
+			Some(viewless),
+			"removing B must emit Viewless because A has already dropped the transaction",
+		);
+	}
+
+	#[test]
+	fn dropped_cleanup_preserves_transaction_reimported_meanwhile() {
+		let (dropped_watcher, mut received, mut executor) = spawn_local_dropped_monitor_task();
+		let view_a = H256::repeat_byte(0x02);
+
+		add_view(
+			&dropped_watcher,
+			VIEW,
+			vec![
+				(TRANSACTION, TransactionStatus::Ready),
+				(TRANSACTION, TransactionStatus::Dropped),
+			],
+		);
+		add_view(&dropped_watcher, view_a, vec![(TRANSACTION, TransactionStatus::Ready)]);
+		executor.run_until_stalled();
+		assert_eq!(
+			received.next().now_or_never().flatten(),
+			Some(Dropped::new_enforced_by_limts(TRANSACTION))
+		);
+
+		dropped_watcher.remove_view(view_a);
+		executor.run_until_stalled();
+		assert_eq!(
+			received.next().now_or_never().flatten(),
+			Some(Dropped::new_viewless(TRANSACTION)),
+			"the transaction was ready in view A, so losing view A must be reported",
 		);
 	}
 }

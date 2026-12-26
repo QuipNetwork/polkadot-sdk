@@ -101,11 +101,33 @@ mod benchmarks {
 			frame_system::Call::<T>::remark { remark: vec![] }.into();
 
 		#[extrinsic_call]
-		_(RawOrigin::Signed(caller), real_lookup, Some(T::ProxyType::default()), Box::new(call));
+		_(
+			RawOrigin::Signed(caller),
+			real_lookup,
+			Some(T::ProxyType::default()),
+			Box::new(CachedCall::new(call)),
+		);
 
 		assert_last_event::<T>(Event::ProxyExecuted { result: Ok(()) }.into());
 
 		Ok(())
+	}
+
+	/// `z`: Length of the call.
+	#[benchmark]
+	fn hash_call(z: Linear<0, 100_000>) {
+		// A call of about `z` bytes in which every byte is a separate empty key: the worst case
+		// per byte for encoding a call.
+		let call: <T as Config>::RuntimeCall =
+			frame_system::Call::<T>::kill_storage { keys: vec![vec![]; z as usize] }.into();
+		let hashed;
+
+		#[block]
+		{
+			hashed = Proxy::<T>::hash_call(&call);
+		}
+
+		assert!(hashed.0 >= z);
 	}
 
 	#[benchmark]
@@ -137,7 +159,7 @@ mod benchmarks {
 			delegate_lookup,
 			real_lookup,
 			Some(T::ProxyType::default()),
-			Box::new(call),
+			Box::new(CachedCall::new(call)),
 		);
 
 		assert_last_event::<T>(Event::ProxyExecuted { result: Ok(()) }.into());

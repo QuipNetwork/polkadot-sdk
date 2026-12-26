@@ -110,6 +110,7 @@ extern crate alloc;
 use codec::{Codec, Encode};
 use core::marker::PhantomData;
 use frame_support::{
+	decode_depth::decode_with_depth_limit,
 	defensive_assert,
 	dispatch::{DispatchClass, DispatchInfo, GetDispatchInfo, PostDispatchInfo},
 	migrations::MultiStepMigrator,
@@ -1021,13 +1022,15 @@ where
 	/// Decode `encoded` as an extrinsic the way the executive does before validating or applying
 	/// it -- nesting limited to `MAX_EXTRINSIC_DEPTH`, the whole input consumed -- and return it
 	/// with the bytes its decode allocated, as codec counts them.
+	///
+	/// The depth limit is [`decode_with_depth_limit`]'s, which shares the remaining depth with
+	/// decodes nested inside this one (a `WrapperOpaque`, say), as upstream's
+	/// `decode_all_with_depth_limit` does here. The allocations of those nested decodes reach the
+	/// count too, through the same input.
 	fn decode_counted(encoded: &[u8]) -> Result<(Block::Extrinsic, usize), codec::Error> {
 		let mut input = encoded;
 		let mut counted = codec::MemTrackingInput::new(&mut input, usize::MAX);
-		let uxt = <Block::Extrinsic as codec::DecodeLimit>::decode_with_depth_limit(
-			MAX_EXTRINSIC_DEPTH,
-			&mut counted,
-		)?;
+		let uxt = decode_with_depth_limit::<Block::Extrinsic, _>(MAX_EXTRINSIC_DEPTH, &mut counted)?;
 		let decoded_mem = counted.used_mem();
 		if !input.is_empty() {
 			return Err("Input buffer has still data left after decoding!".into());

@@ -314,6 +314,165 @@ fn subsequent_reports_pay_out_reward_based_on_net_slash() {
 }
 
 #[test]
+fn late_report_gets_decayed_reward() {
+	ExtBuilder::default()
+		.nominate(false)
+		.bonding_duration(10)
+		.slash_reward_decay::<LinearDecay<ConstU32<4>>>()
+		.build_and_execute(|| {
+			// Given: an offence of era 1 that is only reported in era 3, 2 eras late.
+			assert_eq!(SlashRewardFraction::<T>::get(), Perbill::from_percent(10));
+			assert_eq!(Staking::eras_stakers(1, &11).total, 1000);
+			Session::roll_until_active_era(3);
+			let _ = staking_events_since_last_call();
+			let initial_balance_1 = asset::total_balance::<T>(&1);
+
+			// When
+			add_slash_in_era_with_reporters(11, 1, Perbill::from_percent(50), vec![1]);
+			Session::roll_next();
+
+			// Then: the slash is applied in full.
+			assert_eq!(
+				staking_events_since_last_call(),
+				vec![
+					Event::OffenceReported {
+						offence_era: 1,
+						validator: 11,
+						fraction: Perbill::from_percent(50)
+					},
+					Event::SlashComputed { offence_era: 1, slash_era: 1, offender: 11, page: 0 },
+					Event::Slashed { staker: 11, amount: 500 },
+				]
+			);
+
+			// but the reporter only gets half of the 10% reward: (4 - 2) / 4 * 10% * 500.
+			assert_eq!(asset::total_balance::<T>(&1), initial_balance_1 + 25);
+		});
+}
+
+#[test]
+fn late_report_decays_reward_of_nominator_slash() {
+	ExtBuilder::default()
+		.bonding_duration(10)
+		.slash_reward_decay::<LinearDecay<ConstU32<4>>>()
+		.build_and_execute(|| {
+			// Given: an offence of era 1, with 101 exposed to 11, reported in era 3.
+			assert_eq!(
+				Staking::eras_stakers(1, &11),
+				Exposure {
+					total: 1250,
+					own: 1000,
+					others: vec![IndividualExposure { who: 101, value: 250 }]
+				}
+			);
+			Session::roll_until_active_era(3);
+			let _ = staking_events_since_last_call();
+			let initial_balance_1 = asset::total_balance::<T>(&1);
+
+			// When
+			add_slash_in_era_with_reporters(11, 1, Perbill::from_percent(40), vec![1]);
+			Session::roll_next();
+
+			// Then: both the validator and the nominator are slashed in full.
+			assert_eq!(
+				staking_events_since_last_call(),
+				vec![
+					Event::OffenceReported {
+						offence_era: 1,
+						validator: 11,
+						fraction: Perbill::from_percent(40)
+					},
+					Event::SlashComputed { offence_era: 1, slash_era: 1, offender: 11, page: 0 },
+					Event::Slashed { staker: 11, amount: 400 },
+					Event::Slashed { staker: 101, amount: 100 },
+				]
+			);
+
+			// and the reporter gets 5% instead of 10% of both slashes.
+			assert_eq!(asset::total_balance::<T>(&1), initial_balance_1 + 20 + 5);
+		});
+}
+
+#[test]
+fn late_report_decays_reward_of_validator_only_slash() {
+	ExtBuilder::default()
+		.bonding_duration(10)
+		.set_nominators_slashable(false)
+		.slash_reward_decay::<HalvingDecay<ConstU32<1>>>()
+		.build_and_execute(|| {
+			// Given: an offence of era 1, in which nominators are not slashable, reported in era 3.
+			assert!(!Eras::<T>::are_nominators_slashable(1));
+			assert_eq!(
+				Staking::eras_stakers(1, &11),
+				Exposure {
+					total: 1250,
+					own: 1000,
+					others: vec![IndividualExposure { who: 101, value: 250 }]
+				}
+			);
+			Session::roll_until_active_era(3);
+			let _ = staking_events_since_last_call();
+			let initial_balance_1 = asset::total_balance::<T>(&1);
+
+			// When
+			add_slash_in_era_with_reporters(11, 1, Perbill::from_percent(40), vec![1]);
+			Session::roll_next();
+
+			// Then: only the validator is slashed.
+			assert_eq!(
+				staking_events_since_last_call(),
+				vec![
+					Event::OffenceReported {
+						offence_era: 1,
+						validator: 11,
+						fraction: Perbill::from_percent(40)
+					},
+					Event::SlashComputed { offence_era: 1, slash_era: 1, offender: 11, page: 0 },
+					Event::Slashed { staker: 11, amount: 400 },
+				]
+			);
+
+			// and the 10% reward is halved for each of the 2 eras of delay: 2.5% of 400.
+			assert_eq!(asset::total_balance::<T>(&1), initial_balance_1 + 10);
+		});
+}
+
+#[test]
+fn report_after_decay_window_gets_no_reward() {
+	ExtBuilder::default()
+		.nominate(false)
+		.bonding_duration(10)
+		.slash_reward_decay::<LinearDecay<ConstU32<2>>>()
+		.build_and_execute(|| {
+			// Given: an offence of era 1 that is only reported in era 3, as late as the window.
+			Session::roll_until_active_era(3);
+			let _ = staking_events_since_last_call();
+			let initial_balance_1 = asset::total_balance::<T>(&1);
+
+			// When
+			add_slash_in_era_with_reporters(11, 1, Perbill::from_percent(50), vec![1]);
+			Session::roll_next();
+
+			// Then: the offence is still slashed in full.
+			assert_eq!(
+				staking_events_since_last_call(),
+				vec![
+					Event::OffenceReported {
+						offence_era: 1,
+						validator: 11,
+						fraction: Perbill::from_percent(50)
+					},
+					Event::SlashComputed { offence_era: 1, slash_era: 1, offender: 11, page: 0 },
+					Event::Slashed { staker: 11, amount: 500 },
+				]
+			);
+
+			// but the reporter gets nothing.
+			assert_eq!(asset::total_balance::<T>(&1), initial_balance_1);
+		});
+}
+
+#[test]
 fn deferred_slashes_are_deferred() {
 	ExtBuilder::default().slash_defer_duration(2).build_and_execute(|| {
 		assert_eq!(asset::stakeable_balance::<T>(&11), 1000);
@@ -887,6 +1046,65 @@ fn garbage_collection_on_window_pruning() {
 	})
 }
 
+/// Withdrawals wait until the slashes of the active era are applied.
+#[test]
+fn withdraw_waits_for_slashes_of_active_era() {
+	ExtBuilder::default().slash_defer_duration(2).build_and_execute(|| {
+		// GIVEN 21 unbonds 100 in era 1, unlocking in era 1 + BondingDuration 3.
+		assert_eq!(active_era(), 1);
+		assert_ok!(Staking::unbond(RuntimeOrigin::signed(21), 100));
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![Event::Unbonded { stash: 21, amount: 100, era: 4 }]
+		);
+
+		// GIVEN a slash of 11 in era 2 is due in era 2 + SlashDeferDuration 2.
+		Session::roll_until_active_era(2);
+		let _ = staking_events_since_last_call();
+		add_slash(11);
+		Session::roll_next();
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![
+				Event::OffenceReported {
+					offence_era: 2,
+					validator: 11,
+					fraction: Perbill::from_percent(10)
+				},
+				Event::SlashComputed { offence_era: 2, slash_era: 4, offender: 11, page: 0 },
+			]
+		);
+
+		// WHEN era 4 starts and 21 withdraws while the slash of 11 is not applied yet.
+		Session::roll_until_active_era(4);
+		let _ = staking_events_since_last_call();
+		assert_eq!(era_unapplied_slash_count(4), 1);
+
+		// THEN the withdrawal is rejected.
+		assert_noop!(
+			Staking::withdraw_unbonded(RuntimeOrigin::signed(21), 0),
+			Error::<T>::UnappliedSlashesInActiveEra
+		);
+
+		// WHEN the slash is applied in the next block.
+		Session::roll_next();
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![
+				Event::Slashed { staker: 11, amount: 100 },
+				Event::Slashed { staker: 101, amount: 20 },
+			]
+		);
+
+		// THEN 21 withdraws.
+		assert_ok!(Staking::withdraw_unbonded(RuntimeOrigin::signed(21), 0));
+		assert_eq!(
+			staking_events_since_last_call(),
+			vec![Event::Withdrawn { stash: 21, amount: 100 }]
+		);
+	});
+}
+
 #[test]
 fn staker_cannot_bail_deferred_slash() {
 	// as long as SlashDeferDuration is less than BondingDuration, this should not be possible.
@@ -945,12 +1163,11 @@ fn staker_cannot_bail_deferred_slash() {
 			assert_eq!(CurrentEra::<T>::get().unwrap(), 3);
 			assert_eq!(active_era(), 3);
 
-			// and cannot yet unbond:
-			assert_storage_noop!(assert!(Staking::withdraw_unbonded(
-				RuntimeOrigin::signed(101),
-				0
-			)
-			.is_ok()));
+			// and cannot yet withdraw, the slashes of era 3 are not applied yet:
+			assert_noop!(
+				Staking::withdraw_unbonded(RuntimeOrigin::signed(101), 0),
+				Error::<T>::UnappliedSlashesInActiveEra
+			);
 
 			// first block of era 3, slashes are applied.
 			Session::roll_next();

@@ -604,13 +604,12 @@ fn claim_vrf_check() {
 	assert_eq!(pre_digest.vrf_signature.pre_output, sign.pre_output);
 }
 
-// Propose and import a new BABE block on top of the given parent.
-async fn propose_and_import_block(
+// Propose a new BABE block on top of the given parent, returning its import params and post hash.
+async fn propose_block(
 	parent: &TestHeader,
 	slot: Option<Slot>,
 	proposer_factory: &mut DummyFactory,
-	block_import: &mut BoxBlockImport<TestBlock>,
-) -> Hash {
+) -> (BlockImportParams<TestBlock>, Hash) {
 	let mut proposer = proposer_factory.init(parent).await.unwrap();
 
 	let slot = slot.unwrap_or_else(|| {
@@ -664,6 +663,18 @@ async fn propose_and_import_block(
 	import
 		.insert_intermediate(INTERMEDIATE_KEY, BabeIntermediate::<TestBlock> { epoch_descriptor });
 	import.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+
+	(import, post_hash)
+}
+
+// Propose and import a new BABE block on top of the given parent.
+async fn propose_and_import_block(
+	parent: &TestHeader,
+	slot: Option<Slot>,
+	proposer_factory: &mut DummyFactory,
+	block_import: &mut BoxBlockImport<TestBlock>,
+) -> Hash {
+	let (import, post_hash) = propose_block(parent, slot, proposer_factory).await;
 	let import_result = block_import.import_block(import).await.unwrap();
 
 	match import_result {
@@ -998,6 +1009,51 @@ async fn verify_slots_are_strictly_increasing() {
 }
 
 #[tokio::test]
+async fn equivocation_detection_keeps_the_sealed_header() {
+	use sp_runtime::traits::Header as _;
+
+	let mut net = BabeTestNet::new(1);
+
+	let peer = net.peer(0);
+	let data = peer.data.as_ref().expect("babe link set up during initialization");
+	let client = peer.client().as_client();
+	let mut block_import = data.block_import.lock().take().expect("import set up during init");
+
+	let mut proposer_factory = DummyFactory {
+		client: client.clone(),
+		epoch_changes: data.link.epoch_changes.clone(),
+		mutator: Arc::new(|_, _| ()),
+	};
+
+	let genesis_header = client.header(client.chain_info().genesis_hash).unwrap().unwrap();
+	// Import only keeps headers of recent slots, measured against the clock.
+	let slot = Slot::from_timestamp(
+		sp_timestamp::Timestamp::current(),
+		SlotDuration::from_millis(SLOT_DURATION_MS),
+	);
+	let hash = propose_and_import_block(
+		&genesis_header,
+		Some(slot),
+		&mut proposer_factory,
+		&mut block_import,
+	)
+	.await;
+	let imported = client.header(hash).unwrap().unwrap();
+	assert!(imported.digest().logs().last().and_then(|item| item.as_babe_seal()).is_some());
+
+	// Another header by the same authority in the same slot gets back the one import kept.
+	let mut other = imported.clone();
+	other.set_state_root(Hash::repeat_byte(7));
+	let authority: AuthorityId = Sr25519Keyring::Alice.public().into();
+	let proof = sc_consensus_slots::check_equivocation(&*client, slot, slot, &other, &authority)
+		.unwrap()
+		.expect("an equivocation");
+
+	// An equivocation proof is only verifiable if its headers carry the seal.
+	assert_eq!(proof.first_header, imported);
+}
+
+#[tokio::test]
 async fn obsolete_blocks_aux_data_cleanup() {
 	let mut net = BabeTestNet::new(1);
 
@@ -1085,6 +1141,92 @@ async fn obsolete_blocks_aux_data_cleanup() {
 	assert!(aux_data_check(&fork1_hashes[3..], true));
 	// Wiped C4, C5
 	assert!(aux_data_check(&fork3_hashes, false));
+}
+
+// https://github.com/paritytech/polkadot-sdk/issues/14301
+#[tokio::test]
+async fn importing_block_works_when_best_block_weight_is_pruned_during_import() {
+	sp_tracing::try_init_simple();
+	let mut net = BabeTestNet::new(1);
+	let client = net.peer(0).client().as_client();
+
+	// Block to finalize while the next import is in flight, after it read the best block.
+	let finalize_during_import = Arc::new(Mutex::new(None::<Hash>));
+	let (_, longest_chain) = TestClientBuilder::new().build_with_longest_chain();
+	let cidp_client = client.clone();
+	let cidp_finalize = finalize_during_import.clone();
+	let (block_import, link) = crate::block_import(
+		crate::configuration(&*client).expect("config available"),
+		client.clone(),
+		client.clone(),
+		Arc::new(move |_, _| {
+			if let Some(hash) = cidp_finalize.lock().take() {
+				cidp_client.finalize_block(hash, None, true).unwrap();
+			}
+			async {
+				let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
+				let slot = InherentDataProvider::from_timestamp_and_slot_duration(
+					*timestamp,
+					SlotDuration::from_millis(SLOT_DURATION_MS),
+				);
+				Ok((slot, timestamp))
+			}
+		}) as BabeCreateInherentDataProviders<TestBlock>,
+		longest_chain,
+		OffchainTransactionPoolFactory::new(RejectAllTxPool::default()),
+	)
+	.expect("can initialize block-import");
+	let mut block_import: BoxBlockImport<TestBlock> = Box::new(block_import);
+
+	let mut proposer_factory = DummyFactory {
+		client: client.clone(),
+		epoch_changes: link.epoch_changes.clone(),
+		mutator: Arc::new(|_, _| ()),
+	};
+
+	// The block tree, with the slot of each block in brackets:
+	//
+	//                           *--- losing #6 [7]                    < epoch change
+	//                          /
+	// genesis --- #1 .. #5 ---*
+	//                          \
+	//                           *--- fork #6 [6] --- winning #7 [8]   < epoch change
+	//
+	// Epoch 1 starts at slot 7, so `losing` and `winning` carry the epoch change on their fork.
+	// `losing` is imported first and becomes the best block. `fork` gets finalized while
+	// `winning` is imported.
+	let canon = propose_and_import_blocks(
+		&client,
+		&mut proposer_factory,
+		&mut block_import,
+		client.chain_info().genesis_hash,
+		5,
+	)
+	.await;
+	let parent = client.expect_header(canon[4]).unwrap();
+	let losing =
+		propose_and_import_block(&parent, Some(7.into()), &mut proposer_factory, &mut block_import)
+			.await;
+	let fork =
+		propose_and_import_block(&parent, Some(6.into()), &mut proposer_factory, &mut block_import)
+			.await;
+	assert_eq!(client.chain_info().best_hash, losing);
+
+	// Import `winning` while `fork` gets finalized, which removes the weight of `losing`.
+	let fork_header = client.expect_header(fork).unwrap();
+	*finalize_during_import.lock() = Some(fork);
+	let winning = propose_and_import_block(
+		&fork_header,
+		Some(8.into()),
+		&mut proposer_factory,
+		&mut block_import,
+	)
+	.await;
+
+	assert_eq!(client.chain_info().finalized_hash, fork);
+	assert!(aux_schema::load_block_weight(&*client, losing).unwrap().is_none());
+	assert!(link.epoch_changes.shared_data().tree().iter().any(|(h, _, _)| *h == winning));
+	assert_eq!(client.chain_info().best_hash, winning);
 }
 
 #[tokio::test]
@@ -1343,4 +1485,120 @@ async fn allows_skipping_epochs_on_some_forks() {
 		.clone();
 
 	assert_eq!(epoch_data, epoch3);
+}
+
+/// Returns `MissingState` for one chosen block instead of importing it, as the client does when the
+/// parent's state was pruned between the block check and the import.
+struct NotImportingBlockImport<I> {
+	inner: I,
+	reject: Arc<Mutex<Option<Hash>>>,
+}
+
+#[async_trait::async_trait]
+impl<I> BlockImport<TestBlock> for NotImportingBlockImport<I>
+where
+	I: BlockImport<TestBlock, Error = ConsensusError> + Send + Sync,
+{
+	type Error = ConsensusError;
+
+	async fn import_block(
+		&self,
+		block: BlockImportParams<TestBlock>,
+	) -> Result<ImportResult, Self::Error> {
+		if *self.reject.lock() == Some(block.post_hash()) {
+			return Ok(ImportResult::MissingState);
+		}
+		self.inner.import_block(block).await
+	}
+
+	async fn check_block(
+		&self,
+		block: BlockCheckParams<TestBlock>,
+	) -> Result<ImportResult, Self::Error> {
+		self.inner.check_block(block).await
+	}
+}
+
+#[tokio::test]
+async fn epoch_changes_are_restored_when_the_inner_import_does_not_import_the_block() {
+	let mut net = BabeTestNet::new(1);
+	let client = net.peer(0).client().as_client();
+
+	let reject = Arc::new(Mutex::new(None));
+	let (_, longest_chain) = TestClientBuilder::new().build_with_longest_chain();
+	let (babe_block_import, link) = crate::block_import(
+		crate::configuration(&*client).expect("config available"),
+		NotImportingBlockImport { inner: client.clone(), reject: reject.clone() },
+		client.clone(),
+		Arc::new(move |_, _| async {
+			let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
+			let slot = InherentDataProvider::from_timestamp_and_slot_duration(
+				*timestamp,
+				SlotDuration::from_millis(SLOT_DURATION_MS),
+			);
+			Ok((slot, timestamp))
+		}) as BabeCreateInherentDataProviders<TestBlock>,
+		longest_chain,
+		OffchainTransactionPoolFactory::new(RejectAllTxPool::default()),
+	)
+	.expect("can initialize block-import");
+	let mut block_import: BoxBlockImport<TestBlock> = Box::new(babe_block_import);
+	let epoch_changes = link.epoch_changes.clone();
+
+	let mut proposer_factory = DummyFactory {
+		client: client.clone(),
+		epoch_changes: epoch_changes.clone(),
+		mutator: Arc::new(|_, _| ()),
+	};
+
+	// Blocks #1 to #6 fill the first epoch (6 slots); #7 announces the next one.
+	let canon = propose_and_import_blocks(
+		&client,
+		&mut proposer_factory,
+		&mut block_import,
+		client.chain_info().genesis_hash,
+		6,
+	)
+	.await;
+	let parent = client.header(canon[5]).unwrap().unwrap();
+	let tree = || {
+		epoch_changes
+			.shared_data()
+			.tree()
+			.iter()
+			.map(|(h, _, _)| *h)
+			.collect::<Vec<_>>()
+	};
+	let tree_before = tree();
+
+	let (import, rejected) = propose_block(&parent, None, &mut proposer_factory).await;
+	*reject.lock() = Some(rejected);
+	assert_eq!(block_import.import_block(import).await.unwrap(), ImportResult::MissingState);
+	assert_eq!(tree(), tree_before);
+
+	// An entry left for the rejected block makes epoch lookups that reach it fail with
+	// `UnknownBlock`.
+	*reject.lock() = None;
+	let sibling = propose_and_import_block(
+		&parent,
+		Some(parent_slot(&parent) + 2),
+		&mut proposer_factory,
+		&mut block_import,
+	)
+	.await;
+	let sibling_header = client.header(sibling).unwrap().unwrap();
+	assert!(epoch_changes
+		.shared_data()
+		.epoch_descriptor_for_child_of(
+			descendent_query(&*client),
+			&sibling,
+			*sibling_header.number(),
+			parent_slot(&sibling_header) + 1,
+		)
+		.unwrap()
+		.is_some());
+}
+
+fn parent_slot(header: &TestHeader) -> Slot {
+	find_pre_digest::<TestBlock>(header).unwrap().slot()
 }

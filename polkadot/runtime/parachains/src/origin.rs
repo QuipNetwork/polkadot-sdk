@@ -16,7 +16,8 @@
 
 //! Declaration of the parachain specific origin and a pallet that hosts it.
 
-use core::result;
+use core::{marker::PhantomData, result};
+use frame_support::traits::EnsureOrigin;
 use polkadot_primitives::Id as ParaId;
 use sp_runtime::traits::BadOrigin;
 
@@ -31,6 +32,27 @@ where
 	match o.into() {
 		Ok(Origin::Parachain(id)) => Ok(id),
 		_ => Err(BadOrigin),
+	}
+}
+
+/// Accepts any parachain origin, yielding its para id.
+pub struct EnsureParachain<O>(PhantomData<O>);
+
+impl<O> EnsureOrigin<O> for EnsureParachain<O>
+where
+	O: Into<result::Result<Origin, O>> + From<Origin>,
+{
+	type Success = ParaId;
+
+	fn try_origin(o: O) -> result::Result<ParaId, O> {
+		o.into().map(|origin| match origin {
+			Origin::Parachain(id) => id,
+		})
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn try_successful_origin() -> result::Result<O, ()> {
+		Ok(Origin::Parachain(2000.into()).into())
 	}
 }
 

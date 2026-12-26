@@ -30,7 +30,16 @@ pub fn genesis() -> Storage {
 	let genesis_config = people_westend_runtime::RuntimeGenesisConfig {
 		system: people_westend_runtime::SystemConfig::default(),
 		balances: people_westend_runtime::BalancesConfig {
-			balances: accounts::init_balances().iter().cloned().map(|k| (k, ED * 4096)).collect(),
+			balances: accounts::init_balances()
+				.iter()
+				.cloned()
+				.map(|k| (k, ED * 4096))
+				.chain(std::iter::once((
+					people_westend_runtime::PolkadotXcm::trap_account()
+						.expect("the trap location converts to an account; qed"),
+					ED,
+				)))
+				.collect(),
 			..Default::default()
 		},
 		parachain_info: people_westend_runtime::ParachainInfoConfig {
@@ -38,18 +47,22 @@ pub fn genesis() -> Storage {
 			..Default::default()
 		},
 		collator_selection: people_westend_runtime::CollatorSelectionConfig {
-			invulnerables: collators::invulnerables().iter().cloned().map(|(acc, _)| acc).collect(),
+			invulnerables: collators::invulnerables()
+				.iter()
+				.cloned()
+				.map(|(acc, _, _)| acc)
+				.collect(),
 			candidacy_bond: ED * 16,
 			..Default::default()
 		},
 		session: people_westend_runtime::SessionConfig {
 			keys: collators::invulnerables()
 				.into_iter()
-				.map(|(acc, aura)| {
+				.map(|(acc, aura, authority_discovery)| {
 					(
-						acc.clone(),                                  // account id
-						acc,                                          // validator id
-						people_westend_runtime::SessionKeys { aura }, // session keys
+						acc.clone(), // account id
+						acc,         // validator id
+						people_westend_runtime::SessionKeys { aura, authority_discovery },
 					)
 				})
 				.collect(),

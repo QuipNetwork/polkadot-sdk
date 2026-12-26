@@ -47,17 +47,57 @@ jobs:
             runtime_wasm_path: parachain-template-runtime/parachain_template_runtime.compact.compressed.wasm
             relay_chain: 'westend-local'
     steps:
-        - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
           with:
             ref: "${{ github.event.inputs.stable_release_branch }}"
 
         - name: Setup build environment
           run: |
             sudo apt-get update
-            sudo apt-get install -y protobuf-compiler
+            sudo apt-get install -y protobuf-compiler curl
             cargo install --git https://github.com/chevdor/srtool-cli --locked
-            cargo install --path substrate/bin/utils/chain-spec-builder --locked
             srtool pull
+
+        - name: Download or build chain-spec-builder
+          run: |
+            set -euo pipefail
+
+            # Construct version string from inputs
+            patch_input="${{ github.event.inputs.patch }}"
+            base_version="polkadot-${{ github.event.inputs.stable_release_branch }}"
+            if [[ -n "$patch_input" ]]; then
+              full_version="${base_version}-${patch_input}"
+            else
+              full_version="${base_version}"
+            fi
+
+            echo "Attempting to download chain-spec-builder from release ${full_version}"
+
+            # Try to download from the full version (with patch if provided)
+            # Note: Downloading by exact name to avoid .asc and .sha256 files
+            if gh release download "${full_version}" \
+              --repo paritytech/polkadot-sdk \
+              --pattern 'chain-spec-builder' \
+              --dir . && [[ -f "chain-spec-builder" ]]; then
+              echo "✓ Downloaded chain-spec-builder from ${full_version}"
+            # If that fails and we have a patch, try the base version
+            elif [[ -n "$patch_input" ]] && gh release download "${base_version}" \
+              --repo paritytech/polkadot-sdk \
+              --pattern 'chain-spec-builder' \
+              --dir . && [[ -f "chain-spec-builder" ]]; then
+              echo "✓ Downloaded chain-spec-builder from ${base_version} (patch release has no changes)"
+            else
+              echo "⚠ Could not download chain-spec-builder from releases (see gh errors above), building from source..."
+              cargo install --path substrate/bin/utils/chain-spec-builder --locked
+              exit 0
+            fi
+
+            # Make downloaded binary executable and move to PATH
+            chmod +x chain-spec-builder
+            sudo mv chain-spec-builder /usr/local/bin/
+            echo "✓ chain-spec-builder installed successfully"
+          env:
+            GH_TOKEN: ${{ github.token }}
             
         - name: Build runtime and generate chain spec
           run: |
@@ -80,7 +120,7 @@ jobs:
             cp dev_chain_spec.json artifacts-${{ matrix.template }}/dev_chain_spec.json
 
         - name: Upload template directory
-          uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
           with:
             name: artifacts-${{ matrix.template }}
             path: artifacts-${{ matrix.template }}/dev_chain_spec.json
@@ -103,25 +143,25 @@ jobs:
         run: |
           git config --global user.name "Template Bot"
           git config --global user.email "163342540+paritytech-polkadotsdk-templatebot[bot]@users.noreply.github.com"
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: polkadot-sdk
           ref: "${{ github.event.inputs.stable_release_branch }}"
       - name: Download template artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: artifacts-${{ matrix.template }}
           path: templates/${{ matrix.template }}/
         if: matrix.template != 'solochain'
       - name: Generate a token for the template repository
         id: app_token
-        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           owner: "paritytech"
           repositories: "polkadot-sdk-${{ matrix.template }}-template"
           app-id: ${{ secrets.TEMPLATE_APP_ID }}
           private-key: ${{ secrets.TEMPLATE_APP_KEY }}
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "paritytech/polkadot-sdk-${{ matrix.template }}-template"
           path: "${{ env.template-path }}"
@@ -135,13 +175,11 @@ jobs:
           sudo apt update
           sudo apt install -y \
             protobuf-compiler \
-            clang
+            clang \
+            llvm-dev \
+            libclang-dev
           rustup target add wasm32-unknown-unknown
           rustup component add rustfmt clippy rust-src
-
-      - name: List /usr/lib/libclang
-        if: ${{ github.event.inputs.debug }}
-        run: ls -alh /usr/lib/libclang*
 
       # 2. Yanking the template out of the monorepo workspace.
 
@@ -200,7 +238,7 @@ jobs:
         working-directory: polkadot-sdk
 
       - name: Print the result Cargo.tomls for debugging
-        if: ${{ github.event.inputs.debug }}
+        if: fromJSON(github.event.inputs.debug)
         run: find . -type f -name 'Cargo.toml' -exec cat {} \;
         working-directory: polkadot-sdk/templates/${{ matrix.template }}/
 
@@ -261,7 +299,7 @@ jobs:
         working-directory: "${{ env.template-path }}"
 
       - name: Print the result Cargo.tomls for debugging after copying required workspace dependencies
-        if: ${{ github.event.inputs.debug }}
+        if: fromJSON(github.event.inputs.debug)
         run: find . -type f -name 'Cargo.toml' -exec cat {} \;
         working-directory: polkadot-sdk/templates/${{ matrix.template }}/
 
@@ -270,7 +308,7 @@ jobs:
 
       # We've run into out-of-disk error when compiling in the next step, so we free up some space this way.
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # 1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # 2.0.0
         with:
           android: true # This alone is a 12 GB save.
           # We disable the rest because it caused some problems. (they're enabled by default)
@@ -282,13 +320,15 @@ jobs:
 
       - name: Check if it compiles
         id: check-compilation
-        run: cargo check && cargo test
+        run: SKIP_PALLET_REVIVE_FIXTURES=1 cargo check && SKIP_PALLET_REVIVE_FIXTURES=1 cargo test
         working-directory: "${{ env.template-path }}"
         timeout-minutes: 90
       - name: Create PR on failure
         if: failure() && steps.check-compilation.outcome == 'failure'
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v5
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
+          # The template repositories accept only signed commits.
+          sign-commits: true
           path: "${{ env.template-path }}"
           token: ${{ steps.app_token.outputs.token }}
           add-paths: |
@@ -297,8 +337,10 @@ jobs:
           body: "The template has NOT been successfully built and needs to be inspected."
           branch: "update-template/${{ github.event.inputs.stable_release_branch }}"
       - name: Create PR on success
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v5
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
+          # The template repositories accept only signed commits.
+          sign-commits: true
           path: "${{ env.template-path }}"
           token: ${{ steps.app_token.outputs.token }}
           add-paths: |

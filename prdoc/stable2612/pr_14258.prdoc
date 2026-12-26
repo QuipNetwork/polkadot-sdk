@@ -1,0 +1,7 @@
+title: 'UMP: Store the size of the Pending queue'
+doc:
+- audience: Runtime Dev
+  description: Store the size of the PendingUpwardMessages queue for efficiency
+crates:
+- name: cumulus-pallet-parachain-system
+  bump: minor

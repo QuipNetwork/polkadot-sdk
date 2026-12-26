@@ -1,6 +1,6 @@
 [package]
 name = "frame-election-provider-support"
-version = "49.0.0"
+version = "51.0.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -24,7 +24,6 @@ sp-arithmetic = { workspace = true }
 sp-core = { workspace = true }
 sp-npos-elections = { workspace = true }
 sp-runtime = { workspace = true }
-sp-std = { workspace = true }
 
 
 [dev-dependencies]
@@ -45,7 +44,6 @@ std = [
 	"sp-io/std",
 	"sp-npos-elections/std",
 	"sp-runtime/std",
-	"sp-std/std",
 ]
 runtime-benchmarks = [
 	"frame-support/runtime-benchmarks",

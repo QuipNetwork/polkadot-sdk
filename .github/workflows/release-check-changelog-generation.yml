@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prepare tooling
         run: |
@@ -57,41 +57,67 @@ jobs:
           fi
           echo "Latest quarterly: $latest; latest patch: ${patches[-1]:-none}"
 
+      # Generator logs are tee'd into changelog-preview/*.log (and the artifact) so the
+      # summary step below can list the unknown explicit `topic:` values they mention.
       - name: Render changelog for the latest stable release (strict)
         run: |
+          set -o pipefail; mkdir -p changelog-preview
           python3 scripts/release/changelog/generate.py \
             --prdoc-dir "${{ steps.folders.outputs.latest }}" \
             --topics prdoc/topics.yaml \
             --output-dir changelog-preview/latest-stable \
             --tag "polkadot-$(basename "${{ steps.folders.outputs.latest }}")" \
-            --check
+            --check 2>&1 | tee changelog-preview/latest-stable.log
 
       - name: Render changelog for the latest patch release (tolerant)
         if: steps.folders.outputs.latest_patch != ''
         run: |
+          set -o pipefail; mkdir -p changelog-preview
           python3 scripts/release/changelog/generate.py \
             --prdoc-dir "${{ steps.folders.outputs.latest_patch }}" \
             --topics prdoc/topics.yaml \
             --output-dir changelog-preview/latest-patch \
-            --tag "polkadot-$(basename "${{ steps.folders.outputs.latest_patch }}")"
+            --tag "polkadot-$(basename "${{ steps.folders.outputs.latest_patch }}")" \
+            2>&1 | tee changelog-preview/latest-patch.log
 
       - name: Render changelog for the pending prdocs (tolerant)
         run: |
+          set -o pipefail; mkdir -p changelog-preview
           if ls prdoc/pr_*.prdoc >/dev/null 2>&1; then
             python3 scripts/release/changelog/generate.py \
               --prdoc-dir prdoc \
               --topics prdoc/topics.yaml \
-              --output-dir changelog-preview/pending
+              --output-dir changelog-preview/pending \
+              2>&1 | tee changelog-preview/pending.log
           else
             echo "No pending prdocs in prdoc/ - skipping"
           fi
 
       - name: Render changelog for a legacy release (old prdoc format, tolerant)
         run: |
+          set -o pipefail; mkdir -p changelog-preview
           python3 scripts/release/changelog/generate.py \
             --prdoc-dir prdoc/1.6.0 \
             --topics prdoc/topics.yaml \
-            --output-dir changelog-preview/legacy
+            --output-dir changelog-preview/legacy \
+            2>&1 | tee changelog-preview/legacy.log
+
+      # An unknown explicit `topic:` is deliberately not fatal (the PR check only warns), so
+      # make it visible here instead of leaving it as a stderr line in a collapsed log.
+      - name: Surface unknown explicit topics in the job summary
+        if: always()
+        run: |
+          if grep -qs '^notice: .*unknown topic' changelog-preview/*.log; then
+            {
+              echo "### Unknown explicit \`topic:\` values (fell back to crate derivation)"
+              echo
+              echo '```'
+              grep -H '^notice: .*unknown topic' changelog-preview/*.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No unknown explicit topics in the rendered folders."
+          fi
 
       - name: Build the full release draft end-to-end (tera included)
         run: |
@@ -106,6 +132,7 @@ jobs:
           FIXTURES="$PWD/scripts/release/test-fixtures/digests"
           export ASSET_HUB_WESTEND_DIGEST="$FIXTURES/asset-hub-westend-srtool-digest.json"
           export BRIDGE_HUB_WESTEND_DIGEST="$FIXTURES/bridge-hub-westend-srtool-digest.json"
+          export BULLETIN_WESTEND_DIGEST="$FIXTURES/bulletin-westend-srtool-digest.json"
           export COLLECTIVES_WESTEND_DIGEST="$FIXTURES/collectives-westend-srtool-digest.json"
           export CORETIME_WESTEND_DIGEST="$FIXTURES/coretime-westend-srtool-digest.json"
           export GLUTTON_WESTEND_DIGEST="$FIXTURES/glutton-westend-srtool-digest.json"
@@ -153,7 +180,7 @@ jobs:
 
       - name: Upload rendered changelogs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: changelog-preview
           path: changelog-preview/

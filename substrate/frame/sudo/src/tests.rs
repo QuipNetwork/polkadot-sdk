@@ -44,7 +44,7 @@ fn sudo_basics() {
 			i: 42,
 			weight: Weight::from_parts(1_000, 0),
 		}));
-		assert_ok!(Sudo::sudo(RuntimeOrigin::signed(1), call));
+		assert_ok!(Sudo::sudo(RuntimeOrigin::signed(1), Box::new((*call).into())));
 		assert_eq!(Logger::i32_log(), vec![42i32]);
 
 		// A privileged function should not work when `sudo` is passed a non-root `key` as `origin`.
@@ -52,7 +52,10 @@ fn sudo_basics() {
 			i: 42,
 			weight: Weight::from_parts(1_000, 0),
 		}));
-		assert_noop!(Sudo::sudo(RuntimeOrigin::signed(2), call), Error::<Test>::RequireSudo);
+		assert_noop!(
+			Sudo::sudo(RuntimeOrigin::signed(2), Box::new((*call).into())),
+			Error::<Test>::RequireSudo
+		);
 	});
 }
 
@@ -64,7 +67,7 @@ fn sudo_emits_events_correctly() {
 			i: 42,
 			weight: Weight::from_parts(1, 0),
 		}));
-		assert_ok!(Sudo::sudo(RuntimeOrigin::signed(1), call));
+		assert_ok!(Sudo::sudo(RuntimeOrigin::signed(1), Box::new((*call).into())));
 		System::assert_has_event(TestEvent::Sudo(Event::Sudid { sudo_result: Ok(()) }));
 	})
 }
@@ -79,7 +82,7 @@ fn sudo_unchecked_weight_basics() {
 		}));
 		assert_ok!(Sudo::sudo_unchecked_weight(
 			RuntimeOrigin::signed(1),
-			call,
+			Box::new((*call).into()),
 			Weight::from_parts(1_000, 0)
 		));
 		assert_eq!(Logger::i32_log(), vec![42i32]);
@@ -92,7 +95,7 @@ fn sudo_unchecked_weight_basics() {
 		assert_noop!(
 			Sudo::sudo_unchecked_weight(
 				RuntimeOrigin::signed(2),
-				call,
+				Box::new((*call).into()),
 				Weight::from_parts(1_000, 0)
 			),
 			Error::<Test>::RequireSudo,
@@ -105,8 +108,10 @@ fn sudo_unchecked_weight_basics() {
 			i: 42,
 			weight: Weight::from_parts(1, 0),
 		}));
-		let sudo_unchecked_weight_call =
-			SudoCall::sudo_unchecked_weight { call, weight: Weight::from_parts(1_000, 0) };
+		let sudo_unchecked_weight_call = SudoCall::sudo_unchecked_weight {
+			call: Box::new((*call).into()),
+			weight: Weight::from_parts(1_000, 0),
+		};
 		let info = sudo_unchecked_weight_call.get_dispatch_info();
 		assert_eq!(info.call_weight, Weight::from_parts(1_000, 0));
 	});
@@ -122,7 +127,7 @@ fn sudo_unchecked_weight_emits_events_correctly() {
 		}));
 		assert_ok!(Sudo::sudo_unchecked_weight(
 			RuntimeOrigin::signed(1),
-			call,
+			Box::new((*call).into()),
 			Weight::from_parts(1_000, 0)
 		));
 		System::assert_has_event(TestEvent::Sudo(Event::Sudid { sudo_result: Ok(()) }));
@@ -189,7 +194,7 @@ fn sudo_as_basics() {
 			i: 42,
 			weight: Weight::from_parts(1_000, 0),
 		}));
-		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, call));
+		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, Box::new((*call).into())));
 		assert!(Logger::i32_log().is_empty());
 		assert!(Logger::account_log().is_empty());
 
@@ -198,14 +203,17 @@ fn sudo_as_basics() {
 			i: 42,
 			weight: Weight::from_parts(1, 0),
 		}));
-		assert_noop!(Sudo::sudo_as(RuntimeOrigin::signed(3), 2, call), Error::<Test>::RequireSudo);
+		assert_noop!(
+			Sudo::sudo_as(RuntimeOrigin::signed(3), 2, Box::new((*call).into())),
+			Error::<Test>::RequireSudo
+		);
 
 		// A non-privileged function will work when passed to `sudo_as` with the root `key`.
 		let call = Box::new(RuntimeCall::Logger(LoggerCall::non_privileged_log {
 			i: 42,
 			weight: Weight::from_parts(1, 0),
 		}));
-		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, call));
+		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, Box::new((*call).into())));
 		assert_eq!(Logger::i32_log(), vec![42i32]);
 		// The correct user makes the call within `sudo_as`.
 		assert_eq!(Logger::account_log(), vec![2]);
@@ -221,7 +229,7 @@ fn sudo_as_emits_events_correctly() {
 			i: 42,
 			weight: Weight::from_parts(1, 0),
 		}));
-		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, call));
+		assert_ok!(Sudo::sudo_as(RuntimeOrigin::signed(1), 2, Box::new((*call).into())));
 		System::assert_has_event(TestEvent::Sudo(Event::SudoAsDone { sudo_result: Ok(()) }));
 	});
 }

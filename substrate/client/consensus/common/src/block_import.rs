@@ -123,23 +123,8 @@ pub struct BlockCheckParams<Block: BlockT> {
 pub enum StorageChanges<Block: BlockT> {
 	/// Changes coming from block execution.
 	Changes(sp_state_machine::StorageChanges<HashingFor<Block>>),
-	/// Whole new state.
-	Import(ImportedState<Block>),
-}
-
-/// Imported state data. A vector of key-value pairs that should form a trie.
-#[derive(PartialEq, Eq, Clone)]
-pub struct ImportedState<B: BlockT> {
-	/// Target block hash.
-	pub block: B::Hash,
-	/// State keys and values.
-	pub state: sp_state_machine::KeyValueStates,
-}
-
-impl<B: BlockT> std::fmt::Debug for ImportedState<B> {
-	fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
-		fmt.debug_struct("ImportedState").field("block", &self.block).finish()
-	}
+	/// State sync already wrote the state to the database, chunk by chunk, before the block.
+	Import,
 }
 
 /// Defines how a new state is computed for a given imported block.
@@ -225,8 +210,6 @@ pub struct BlockImportParams<Block: BlockT> {
 	pub post_digests: Vec<DigestItem>,
 	/// The body of the block.
 	pub body: Option<Vec<Block::Extrinsic>>,
-	/// Indexed transaction body of the block.
-	pub indexed_body: Option<Vec<Vec<u8>>>,
 	/// Specify how the new state is computed.
 	pub state_action: StateAction<Block>,
 	/// Is this block finalized already?
@@ -268,7 +251,6 @@ impl<Block: BlockT> BlockImportParams<Block> {
 			justifications: None,
 			post_digests: Vec::new(),
 			body: None,
-			indexed_body: None,
 			// Warp sync blocks are already verified, skip execution.
 			state_action: if origin == BlockOrigin::WarpSync {
 				StateAction::Skip
@@ -350,7 +332,7 @@ impl<Block: BlockT> BlockImportParams<Block> {
 
 	/// Check if this block contains state import action
 	pub fn with_state(&self) -> bool {
-		matches!(self.state_action, StateAction::ApplyChanges(StorageChanges::Import(_)))
+		matches!(self.state_action, StateAction::ApplyChanges(StorageChanges::Import))
 	}
 }
 

@@ -1,0 +1,55 @@
+[package]
+name = "pallet-bulletin-hop-promotion"
+version = "0.16.0"
+authors.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+homepage.workspace = true
+repository.workspace = true
+description = "Pallet for promoting HOP pool data to permanent chain storage"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[dependencies]
+bulletin-transaction-storage-primitives = { workspace = true }
+codec = { workspace = true }
+frame = { workspace = true, default-features = false, features = [
+	"runtime",
+] }
+pallet-bulletin-transaction-storage = { workspace = true }
+pallet-timestamp = { workspace = true }
+scale-info = { features = ["derive"], workspace = true }
+
+[dev-dependencies]
+bulletin-pallets-common = { workspace = true, features = ["std"] }
+sp-keystore = { workspace = true, features = ["std"] }
+
+[features]
+default = ["std"]
+std = [
+	"bulletin-pallets-common/std",
+	"bulletin-transaction-storage-primitives/std",
+	"codec/std",
+	"frame/std",
+	"pallet-bulletin-transaction-storage/std",
+	"pallet-timestamp/std",
+	"scale-info/std",
+	"sp-keystore/std",
+]
+runtime-benchmarks = [
+	"bulletin-pallets-common/runtime-benchmarks",
+	"frame/runtime-benchmarks",
+	"pallet-bulletin-transaction-storage/runtime-benchmarks",
+	"pallet-timestamp/runtime-benchmarks",
+]
+try-runtime = [
+	"bulletin-pallets-common/try-runtime",
+	"frame/try-runtime",
+	"pallet-bulletin-transaction-storage/try-runtime",
+	"pallet-timestamp/try-runtime",
+]

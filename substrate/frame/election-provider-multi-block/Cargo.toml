@@ -1,6 +1,6 @@
 [package]
 name = "pallet-election-provider-multi-block"
-version = "0.12.0"
+version = "0.16.0"
 authors.workspace = true
 edition.workspace = true
 license = "Apache-2.0"
@@ -32,7 +32,6 @@ sp-core = { workspace = true }
 sp-io = { workspace = true }
 sp-npos-elections = { workspace = true }
 sp-runtime = { workspace = true }
-sp-std = { workspace = true }
 
 # Optional imports for benchmarking
 frame-benchmarking = { optional = true, workspace = true }
@@ -62,7 +61,6 @@ std = [
 	"sp-io/std",
 	"sp-npos-elections/std",
 	"sp-runtime/std",
-	"sp-std/std",
 	"sp-tracing/std",
 ]
 runtime-benchmarks = [

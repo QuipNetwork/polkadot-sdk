@@ -18,7 +18,7 @@
 use super::mock::*;
 use crate::{
 	AssetCeilingWeight, CircuitBreakerLevel, Error, Event, ExternalAssets, MintingFee, PsmDebt,
-	RedemptionFee,
+	PsmManagerLevel, RedemptionFee,
 };
 use codec::{Decode, Encode};
 use frame_support::{assert_noop, assert_ok, hypothetically};
@@ -35,8 +35,88 @@ fn psm_max_asset_debt(asset_id: u32) -> u128 {
 	crate::Pallet::<Test>::max_asset_debt(&INTERNAL_ASSET_ID, &asset_id, &info)
 }
 
+/// Point the test PSM's fees at an account that cannot receive them: a fresh account with no
+/// existential deposit, and a non-sufficient internal asset.
+fn set_unreachable_fee_destination() -> AccountId {
+	let fee_destination = AccountId::new([42; 32]);
+	assert_ok!(Assets::force_asset_status(
+		RuntimeOrigin::root(),
+		INTERNAL_ASSET_ID,
+		ALICE,
+		ALICE,
+		ALICE,
+		ALICE,
+		1,
+		false,
+		false,
+	));
+	crate::Psm::<Test>::mutate(INTERNAL_ASSET_ID, |maybe| {
+		if let Some(info) = maybe.as_mut() {
+			info.fee_destination = fee_destination.clone();
+		}
+	});
+	fee_destination
+}
+
 mod mint {
 	use super::*;
+
+	#[test]
+	fn fee_waived_when_fee_destination_cannot_receive_it() {
+		new_test_ext().execute_with(|| {
+			let fee_destination = set_unreachable_fee_destination();
+			let mint_amount = 1000 * INTERNAL_UNIT;
+
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				mint_amount,
+				Permill::from_percent(1)
+			));
+
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, ALICE), mint_amount);
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, fee_destination), 0);
+			assert_eq!(PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID), mint_amount);
+			System::assert_has_event(
+				Event::<Test>::Minted {
+					who: ALICE,
+					internal_asset: INTERNAL_ASSET_ID,
+					external_asset: USDC_ASSET_ID,
+					external_consumed: mint_amount,
+					internal_received: mint_amount,
+					internal_fee: 0,
+				}
+				.into(),
+			);
+		});
+	}
+
+	#[test]
+	fn keeps_nonce_when_spending_whole_external_balance() {
+		new_test_ext().execute_with(|| {
+			let who = AccountId::new([7; 32]);
+			let mint_amount = 1000 * INTERNAL_UNIT;
+			// The external asset balance is the only reference that keeps `who` alive.
+			fund_external_asset(USDC_ASSET_ID, who.clone(), mint_amount);
+			assert_eq!(System::reference_count(&who), 1);
+			System::inc_account_nonce(&who);
+
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(who.clone()),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				mint_amount,
+				Permill::from_percent(1)
+			));
+
+			// The whole external balance is spent, so only the minted internal asset keeps
+			// `who` alive now.
+			assert_eq!(get_asset_balance(USDC_ASSET_ID, who.clone()), 0);
+			assert_eq!(System::reference_count(&who), 1);
+			assert_eq!(System::account_nonce(&who), 1);
+		});
+	}
 
 	#[test]
 	fn success_basic() {
@@ -384,6 +464,75 @@ mod mint {
 
 mod redeem {
 	use super::*;
+
+	#[test]
+	fn fee_waived_when_fee_destination_cannot_receive_it() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1000 * INTERNAL_UNIT,
+				Permill::from_percent(1)
+			));
+			let fee_destination = set_unreachable_fee_destination();
+			let redeem_amount = 500 * INTERNAL_UNIT;
+			let alice_internal_before = get_asset_balance(INTERNAL_ASSET_ID, ALICE);
+			let alice_usdc_before = get_asset_balance(USDC_ASSET_ID, ALICE);
+
+			assert_ok!(Psm::redeem(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				redeem_amount,
+				Permill::from_percent(1)
+			));
+
+			assert_eq!(
+				get_asset_balance(INTERNAL_ASSET_ID, ALICE),
+				alice_internal_before - redeem_amount
+			);
+			assert_eq!(get_asset_balance(USDC_ASSET_ID, ALICE), alice_usdc_before + redeem_amount);
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, fee_destination), 0);
+			System::assert_has_event(
+				Event::<Test>::Redeemed {
+					who: ALICE,
+					internal_asset: INTERNAL_ASSET_ID,
+					external_asset: USDC_ASSET_ID,
+					internal_consumed: redeem_amount,
+					external_received: redeem_amount,
+					internal_fee: 0,
+				}
+				.into(),
+			);
+		});
+	}
+
+	#[test]
+	fn keeps_nonce_when_spending_whole_internal_balance() {
+		ExtBuilder::default().mints(ALICE, 5000 * INTERNAL_UNIT).build_and_execute(|| {
+			let who = AccountId::new([7; 32]);
+			let redeem_amount = 1000 * INTERNAL_UNIT;
+			// The internal asset balance is the only reference that keeps `who` alive.
+			fund_internal(who.clone(), redeem_amount);
+			assert_eq!(System::reference_count(&who), 1);
+			System::inc_account_nonce(&who);
+
+			assert_ok!(Psm::redeem(
+				RuntimeOrigin::signed(who.clone()),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				redeem_amount,
+				Permill::from_percent(1)
+			));
+
+			// The whole internal balance is spent, so only the received external asset keeps
+			// `who` alive now.
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, who.clone()), 0);
+			assert_eq!(System::reference_count(&who), 1);
+			assert_eq!(System::account_nonce(&who), 1);
+		});
+	}
 
 	#[test]
 	fn success_basic() {
@@ -829,6 +978,57 @@ mod redeem {
 		});
 	}
 
+	/// If the fee destination cannot receive the dust, it is burned and the debt drops by it too.
+	#[test]
+	fn redeem_burns_dust_when_fee_destination_cannot_receive_it() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				Permill::from_percent(1),
+			));
+			let fee_destination = set_unreachable_fee_destination();
+			let min_balance = 10_000;
+			pallet_assets::Asset::<Test>::mutate(INTERNAL_ASSET_ID, |details| {
+				details.as_mut().expect("internal asset exists in the mock; qed").min_balance =
+					min_balance
+			});
+			let dust = min_balance / 2;
+			let redeem = get_asset_balance(INTERNAL_ASSET_ID, ALICE) - dust;
+
+			assert_ok!(Psm::redeem(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				redeem,
+				Permill::from_percent(1),
+			));
+
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, ALICE), 0);
+			assert_eq!(get_asset_balance(INTERNAL_ASSET_ID, fee_destination), 0);
+			assert_eq!(
+				<Assets as frame_support::traits::fungibles::Inspect<AccountId>>::total_issuance(
+					INTERNAL_ASSET_ID
+				),
+				crate::Pallet::<Test>::total_psm_debt(&INTERNAL_ASSET_ID)
+			);
+			System::assert_has_event(
+				Event::<Test>::Redeemed {
+					who: ALICE,
+					internal_asset: INTERNAL_ASSET_ID,
+					external_asset: USDC_ASSET_ID,
+					internal_consumed: redeem + dust,
+					external_received: redeem,
+					internal_fee: 0,
+				}
+				.into(),
+			);
+			assert_ok!(crate::Pallet::<Test>::do_try_state());
+		});
+	}
+
 	/// Dust minted against another external asset is sent to the fee destination instead of being
 	/// burned, since the redeemed pair's debt cannot absorb it.
 	#[test]
@@ -1266,7 +1466,7 @@ mod governance {
 		new_test_ext().execute_with(|| {
 			let new_asset = 99u32;
 			// Asset with 8 decimals vs internal's 6 — within MAX_DECIMALS_DIFF.
-			assert_ok!(Assets::create(RuntimeOrigin::signed(ALICE), new_asset, ALICE, 1));
+			assert_ok!(Assets::force_create(RuntimeOrigin::root(), new_asset, ALICE, true, 1));
 			assert_ok!(Assets::set_metadata(
 				RuntimeOrigin::signed(ALICE),
 				new_asset,
@@ -1329,6 +1529,36 @@ mod governance {
 				Psm::add_external_asset(RuntimeOrigin::root(), INTERNAL_ASSET_ID, new_asset),
 				Error::<Test>::DecimalsRangeExceeded
 			);
+		});
+	}
+
+	#[test]
+	fn add_external_asset_requires_reserve_to_receive_asset() {
+		new_test_ext().execute_with(|| {
+			// A non-sufficient asset.
+			let new_asset = 99u32;
+			assert_ok!(Assets::create(RuntimeOrigin::signed(ALICE), new_asset, ALICE, 1));
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				new_asset,
+				b"Test Asset".to_vec(),
+				b"TST".to_vec(),
+				6
+			));
+
+			assert_noop!(
+				Psm::add_external_asset(RuntimeOrigin::root(), INTERNAL_ASSET_ID, new_asset),
+				Error::<Test>::ReserveCannotReceive
+			);
+
+			let reserve = Psm::reserve_account(INTERNAL_ASSET_ID);
+			assert_eq!(reserve, psm_account());
+			assert_ok!(Assets::touch_other(RuntimeOrigin::signed(ALICE), new_asset, reserve));
+			assert_ok!(Psm::add_external_asset(
+				RuntimeOrigin::root(),
+				INTERNAL_ASSET_ID,
+				new_asset
+			));
 		});
 	}
 
@@ -1844,6 +2074,18 @@ mod helpers {
 			assert_ne!(account, INSURANCE_FUND);
 		});
 	}
+
+	#[test]
+	fn can_set_circuit_breaker_covers_full_and_emergency() {
+		// A match, not two asserts: a new PsmManagerLevel variant then fails to
+		// compile here, which forces a decision about its circuit-breaker rights.
+		for level in [PsmManagerLevel::Full, PsmManagerLevel::Emergency] {
+			let expected = match level {
+				PsmManagerLevel::Full | PsmManagerLevel::Emergency => true,
+			};
+			assert_eq!(level.can_set_circuit_breaker(), expected);
+		}
+	}
 }
 
 mod circuit_breaker {
@@ -2224,6 +2466,115 @@ mod ceiling_redistribution {
 				),
 				Error::<Test>::ExceedsMaxPsmDebt
 			);
+		});
+	}
+
+	const OVER: u128 = 100 * INTERNAL_UNIT;
+
+	/// Companion to `mint::fails_mint_exceeds_aggregate_psm_ceiling`: that test hits
+	/// the instance ceiling while the per-asset one allows; this one is the reverse.
+	#[test]
+	fn minting_past_per_asset_ceiling_blocked_regardless_of_global_headroom() {
+		new_test_ext().execute_with(|| {
+			use frame_support::traits::fungibles::Mutate;
+
+			set_max_debt(5_000_000 * INTERNAL_UNIT);
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::from_percent(60));
+			set_asset_ceiling_weight(USDT_ASSET_ID, Permill::from_percent(40));
+			let usdc_ceiling = psm_max_asset_debt(USDC_ASSET_ID);
+			let _ = Assets::mint_into(USDC_ASSET_ID, &ALICE, usdc_ceiling + OVER);
+
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				usdc_ceiling,
+				Permill::from_percent(1)
+			));
+
+			// The instance ceiling still has room, so only the per-asset gate can reject.
+			assert!(
+				Psm::total_psm_debt(&INTERNAL_ASSET_ID).saturating_add(OVER) <= psm_max_debt(),
+				"instance headroom must exist for this test to be meaningful",
+			);
+			assert_noop!(
+				Psm::mint(
+					RuntimeOrigin::signed(ALICE),
+					INTERNAL_ASSET_ID,
+					USDC_ASSET_ID,
+					OVER,
+					Permill::from_percent(1)
+				),
+				Error::<Test>::ExceedsMaxPsmDebt
+			);
+		});
+	}
+
+	#[test]
+	fn usdc_at_ceiling_does_not_consume_usdt_ceiling() {
+		new_test_ext().execute_with(|| {
+			use frame_support::traits::fungibles::Mutate;
+
+			set_max_debt(10_000_000 * INTERNAL_UNIT);
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::from_percent(60));
+			set_asset_ceiling_weight(USDT_ASSET_ID, Permill::from_percent(40));
+			let usdc_ceiling = psm_max_asset_debt(USDC_ASSET_ID);
+			let usdt_ceiling = psm_max_asset_debt(USDT_ASSET_ID);
+			let _ = Assets::mint_into(USDC_ASSET_ID, &ALICE, usdc_ceiling);
+			let _ = Assets::mint_into(USDT_ASSET_ID, &ALICE, usdt_ceiling);
+
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				usdc_ceiling,
+				Permill::from_percent(1)
+			));
+			assert_eq!(psm_max_asset_debt(USDT_ASSET_ID), usdt_ceiling);
+
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDT_ASSET_ID,
+				usdt_ceiling,
+				Permill::from_percent(1)
+			));
+			assert_eq!(PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDT_ASSET_ID), usdt_ceiling);
+		});
+	}
+
+	#[test]
+	fn boundary_both_assets_min_swap_below_ceiling() {
+		new_test_ext().execute_with(|| {
+			use frame_support::traits::fungibles::Mutate;
+
+			set_max_debt(10_000_000 * INTERNAL_UNIT);
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::from_percent(60));
+			set_asset_ceiling_weight(USDT_ASSET_ID, Permill::from_percent(40));
+			let usdc_ceiling = psm_max_asset_debt(USDC_ASSET_ID);
+			let usdt_ceiling = psm_max_asset_debt(USDT_ASSET_ID);
+			let _ = Assets::mint_into(USDC_ASSET_ID, &ALICE, usdc_ceiling + OVER);
+			let _ = Assets::mint_into(USDT_ASSET_ID, &ALICE, usdt_ceiling + OVER);
+
+			for (asset, ceiling) in [(USDC_ASSET_ID, usdc_ceiling), (USDT_ASSET_ID, usdt_ceiling)] {
+				assert_ok!(Psm::mint(
+					RuntimeOrigin::signed(ALICE),
+					INTERNAL_ASSET_ID,
+					asset,
+					ceiling - OVER,
+					Permill::from_percent(1)
+				));
+				assert_ok!(Psm::mint(
+					RuntimeOrigin::signed(ALICE),
+					INTERNAL_ASSET_ID,
+					asset,
+					OVER,
+					Permill::from_percent(1)
+				));
+			}
+
+			// The per-asset ceilings sum to exactly the instance ceiling.
+			assert_eq!(Psm::total_psm_debt(&INTERNAL_ASSET_ID), psm_max_debt());
 		});
 	}
 }
@@ -3523,6 +3874,8 @@ mod admin {
 
 	/// A fresh internal asset id with no PSM installed by the mock.
 	const NEW_INTERNAL: u32 = 50;
+	/// A non-sufficient asset, used to try to attach asset accounts to PSM accounts.
+	const JUNK_ASSET: u32 = 51;
 	/// Minimum swap amount used when creating PSMs in these tests.
 	const DEFAULT_MIN_SWAP: u128 = 100 * INTERNAL_UNIT;
 
@@ -3532,6 +3885,10 @@ mod admin {
 
 	fn signed_origin(who: AccountId) -> OriginCaller {
 		frame_system::RawOrigin::<AccountId>::Signed(who).into()
+	}
+
+	fn none_origin() -> OriginCaller {
+		frame_system::RawOrigin::<AccountId>::None.into()
 	}
 
 	#[test]
@@ -3771,34 +4128,33 @@ mod admin {
 	}
 
 	#[test]
-	fn create_psm_then_remove_releases_provider_refs() {
+	fn create_psm_does_not_provide_for_fee_destination() {
 		new_test_ext().execute_with(|| {
 			assert_ok!(Assets::create(RuntimeOrigin::signed(ALICE), NEW_INTERNAL, ALICE, 1));
-			let psm = crate::Pallet::<Test>::psm_account(&NEW_INTERNAL);
-			let psm_before = frame_system::Account::<Test>::get(&psm).providers;
-			let fee_before = frame_system::Account::<Test>::get(&INSURANCE_FUND).providers;
+			assert_ok!(Assets::create(RuntimeOrigin::signed(ALICE), JUNK_ASSET, ALICE, 1));
+			assert_ok!(Assets::mint(RuntimeOrigin::signed(ALICE), JUNK_ASSET, ALICE, 10));
+			let fee_destination = AccountId::new([42; 32]);
 
 			assert_ok!(Psm::create_psm(
 				RuntimeOrigin::signed(ALICE),
 				NEW_INTERNAL,
 				Box::new(signed_origin(ALICE)),
 				Box::new(signed_origin(ALICE)),
-				INSURANCE_FUND,
+				fee_destination.clone(),
 				DEFAULT_MAX_DEBT,
 				DEFAULT_MIN_SWAP,
 			));
-			// create_psm acquired one provider reference on each of the reserve account and the
-			// fee destination.
-			assert_eq!(frame_system::Account::<Test>::get(&psm).providers, psm_before + 1);
-			assert_eq!(
-				frame_system::Account::<Test>::get(&INSURANCE_FUND).providers,
-				fee_before + 1
-			);
 
-			assert_ok!(Psm::remove_psm(RuntimeOrigin::signed(ALICE), NEW_INTERNAL));
-			// remove_psm released both — net zero, no provider leak across the lifecycle.
-			assert_eq!(frame_system::Account::<Test>::get(&psm).providers, psm_before);
-			assert_eq!(frame_system::Account::<Test>::get(&INSURANCE_FUND).providers, fee_before);
+			// No provider is created, so nobody can attach non-sufficient assets to the fee
+			// destination or the reserve account without paying for the account.
+			let psm = crate::Pallet::<Test>::psm_account(&NEW_INTERNAL);
+			for who in [fee_destination, psm] {
+				assert!(!frame_system::Account::<Test>::contains_key(&who));
+				assert_noop!(
+					Assets::transfer(RuntimeOrigin::signed(ALICE), JUNK_ASSET, who, 1),
+					TokenError::CannotCreate
+				);
+			}
 		});
 	}
 
@@ -4014,6 +4370,573 @@ mod admin {
 			assert_eq!(
 				crate::PsmAdmin::<Test>::get(INTERNAL_ASSET_ID).unwrap().emergency_admin,
 				signed_origin(EMERGENCY_ACCOUNT)
+			);
+		});
+	}
+	#[test]
+	fn create_psm_rejects_none_admin() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Assets::create(RuntimeOrigin::signed(ALICE), NEW_INTERNAL, ALICE, 1));
+			// The `None` origin carries no authority, so it must never become an admin.
+			assert_noop!(
+				Psm::create_psm(
+					RuntimeOrigin::signed(ALICE),
+					NEW_INTERNAL,
+					Box::new(none_origin()),
+					Box::new(signed_origin(ALICE)),
+					INSURANCE_FUND,
+					DEFAULT_MAX_DEBT,
+					DEFAULT_MIN_SWAP,
+				),
+				Error::<Test>::InvalidAdminOrigin
+			);
+			assert_noop!(
+				Psm::create_psm(
+					RuntimeOrigin::signed(ALICE),
+					NEW_INTERNAL,
+					Box::new(signed_origin(ALICE)),
+					Box::new(none_origin()),
+					INSURANCE_FUND,
+					DEFAULT_MAX_DEBT,
+					DEFAULT_MIN_SWAP,
+				),
+				Error::<Test>::InvalidAdminOrigin
+			);
+			assert!(crate::PsmAdmin::<Test>::get(NEW_INTERNAL).is_none());
+		});
+	}
+
+	#[test]
+	fn set_admin_rejects_none_origin() {
+		new_test_ext().execute_with(|| {
+			// The pre-installed test PSM's full_admin is Root.
+			assert_noop!(
+				Psm::set_full_admin(
+					RuntimeOrigin::root(),
+					INTERNAL_ASSET_ID,
+					Box::new(none_origin()),
+				),
+				Error::<Test>::InvalidAdminOrigin
+			);
+			assert_noop!(
+				Psm::set_emergency_admin(
+					RuntimeOrigin::root(),
+					INTERNAL_ASSET_ID,
+					Box::new(none_origin()),
+				),
+				Error::<Test>::InvalidAdminOrigin
+			);
+			let admin = crate::PsmAdmin::<Test>::get(INTERNAL_ASSET_ID).unwrap();
+			assert_eq!(admin.full_admin, root_origin());
+			assert_eq!(admin.emergency_admin, signed_origin(EMERGENCY_ACCOUNT));
+		});
+	}
+
+	#[test]
+	fn none_origin_never_authorises_even_against_a_none_admin() {
+		new_test_ext().execute_with(|| {
+			// Bypass the setters to model a `None` admin stored before they rejected it.
+			crate::PsmAdmin::<Test>::mutate(INTERNAL_ASSET_ID, |maybe| {
+				let admin = maybe.as_mut().expect("PSM installed by the mock");
+				admin.full_admin = none_origin();
+				admin.emergency_admin = none_origin();
+			});
+			let fee_before = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+
+			assert_noop!(
+				Psm::set_minting_fee(
+					RuntimeOrigin::none(),
+					INTERNAL_ASSET_ID,
+					USDC_ASSET_ID,
+					Permill::from_percent(5),
+				),
+				DispatchError::BadOrigin
+			);
+			assert_noop!(
+				Psm::remove_psm(RuntimeOrigin::none(), INTERNAL_ASSET_ID),
+				DispatchError::BadOrigin
+			);
+			assert_eq!(MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID), fee_before);
+		});
+	}
+}
+
+/// One test per `do_try_state` check, numbered to match the check numbers in
+/// `do_try_state` itself. Each test corrupts exactly one piece of storage.
+///
+/// Advisory checks (10, 11, 16, 17) log instead of failing, so their tests
+/// assert the warning state still returns `Ok`.
+mod try_state {
+	use super::*;
+	use frame_support::traits::{
+		fungibles::Mutate,
+		tokens::{Fortitude, Precision, Preservation},
+	};
+
+	fn dts() -> Result<(), sp_runtime::TryRuntimeError> {
+		crate::Pallet::<Test>::do_try_state()
+	}
+
+	fn approve_raw(external: u32, decimals: u8) {
+		ExternalAssets::<Test>::insert(
+			INTERNAL_ASSET_ID,
+			external,
+			crate::ExternalAssetInfo { status: CircuitBreakerLevel::AllEnabled, decimals },
+		);
+	}
+
+	#[test]
+	fn passes_on_valid_state() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 1
+	#[test]
+	fn detects_missing_admin_record() {
+		new_test_ext().execute_with(|| {
+			crate::PsmAdmin::<Test>::remove(INTERNAL_ASSET_ID);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("PSM instance without a paired PsmAdmin record")
+			);
+		});
+	}
+
+	// Check 2
+	#[test]
+	fn warns_on_internal_decimal_mismatch() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				b"INTERNAL".to_vec(),
+				b"INTERNAL".to_vec(),
+				8
+			));
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 3
+	#[test]
+	fn detects_zero_min_swap_amount() {
+		new_test_ext().execute_with(|| {
+			crate::Psm::<Test>::mutate(INTERNAL_ASSET_ID, |maybe| {
+				if let Some(info) = maybe.as_mut() {
+					info.min_swap_amount = 0;
+				}
+			});
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("PSM instance has a zero min_swap_amount")
+			);
+		});
+	}
+
+	// Check 4
+	#[test]
+	fn warns_on_issuance_below_psm_debt() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			assert_ok!(dts());
+
+			assert_eq!(
+				Assets::burn_from(
+					INTERNAL_ASSET_ID,
+					&ALICE,
+					1,
+					Preservation::Expendable,
+					Precision::BestEffort,
+					Fortitude::Force,
+				),
+				Ok(1),
+				"the burn must happen for the issuance to fall below the debt"
+			);
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 5
+	#[test]
+	fn warns_on_external_decimal_mismatch() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				USDC_ASSET_ID,
+				b"USD Coin".to_vec(),
+				b"USDC".to_vec(),
+				9
+			));
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 6
+	#[test]
+	fn detects_reserve_deficit() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			assert_ok!(dts());
+
+			let psm = psm_account();
+			let reserve = get_asset_balance(USDC_ASSET_ID, psm.clone());
+			assert_eq!(
+				Assets::burn_from(
+					USDC_ASSET_ID,
+					&psm,
+					reserve,
+					Preservation::Expendable,
+					Precision::BestEffort,
+					Fortitude::Force,
+				),
+				Ok(reserve),
+				"the burn must happen for the reserve to fall below the debt"
+			);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("PSM reserve is less than tracked debt for an asset")
+			);
+		});
+	}
+
+	// Check 8 (advisory). The warning fires with minting enabled or disabled;
+	// the retire-an-asset procedure (disable minting, zero the weight) must
+	// not turn the warning into an error.
+	#[test]
+	fn debt_above_ceiling_warns_even_with_minting_disabled() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			set_asset_status(USDC_ASSET_ID, CircuitBreakerLevel::MintingDisabled);
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::zero());
+			assert!(
+				PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID) >
+					psm_max_asset_debt(USDC_ASSET_ID),
+				"debt must exceed the ceiling for this test to exercise check 8",
+			);
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 8 (advisory)
+	#[test]
+	fn warns_on_debt_exceeds_asset_ceiling() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::from_parts(1));
+			assert!(
+				PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID) >
+					psm_max_asset_debt(USDC_ASSET_ID),
+				"debt must exceed the ceiling for this test to exercise check 8",
+			);
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 9 (advisory)
+	#[test]
+	fn warns_on_zero_ceiling_zero_debt_nonzero_reserve() {
+		new_test_ext().execute_with(|| {
+			set_asset_ceiling_weight(USDC_ASSET_ID, Permill::zero());
+			fund_external_asset(USDC_ASSET_ID, psm_account(), 1_000 * INTERNAL_UNIT);
+			assert_eq!(PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID), 0);
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 10
+	#[test]
+	fn detects_external_count_mismatch() {
+		new_test_ext().execute_with(|| {
+			create_asset_with_metadata(UNSUPPORTED_ASSET_ID);
+			approve_raw(UNSUPPORTED_ASSET_ID, 6);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other(
+					"PsmInfo.external_count does not match the approved externals"
+				)
+			);
+		});
+	}
+
+	// Check 11
+	#[test]
+	fn detects_asset_count_exceeds_bound() {
+		new_test_ext().execute_with(|| {
+			for id in 20u32..32 {
+				create_asset_with_metadata(id);
+				approve_raw(id, 6);
+			}
+			// Keep external_count consistent so check 10 does not fire first.
+			crate::Psm::<Test>::mutate(INTERNAL_ASSET_ID, |maybe| {
+				if let Some(info) = maybe.as_mut() {
+					info.external_count =
+						ExternalAssets::<Test>::iter_prefix(INTERNAL_ASSET_ID).count() as u32;
+				}
+			});
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("ExternalAssets count exceeds MaxExternals for a PSM")
+			);
+		});
+	}
+
+	// Check 12
+	#[test]
+	fn detects_orphan_debt_for_non_approved_pair() {
+		new_test_ext().execute_with(|| {
+			let debt = 1_000 * INTERNAL_UNIT;
+			// Fund internal issuance so check 4 passes and check 12 is what fires.
+			let _ = Assets::mint_into(INTERNAL_ASSET_ID, &ALICE, debt);
+			PsmDebt::<Test>::insert(INTERNAL_ASSET_ID, UNSUPPORTED_ASSET_ID, debt);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("PsmDebt entry exists for non-approved pair")
+			);
+		});
+	}
+
+	// Check 12: a zero-valued row is not a violation.
+	#[test]
+	fn zero_orphan_debt_does_not_error() {
+		new_test_ext().execute_with(|| {
+			PsmDebt::<Test>::insert(INTERNAL_ASSET_ID, UNSUPPORTED_ASSET_ID, 0u128);
+			assert_ok!(dts());
+		});
+	}
+
+	// Check 13
+	#[test]
+	fn detects_orphan_external_assets_row() {
+		new_test_ext().execute_with(|| {
+			ExternalAssets::<Test>::insert(
+				9999,
+				USDC_ASSET_ID,
+				crate::ExternalAssetInfo { status: CircuitBreakerLevel::AllEnabled, decimals: 6 },
+			);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("Orphaned ExternalAssets row without parent PSM")
+			);
+		});
+	}
+
+	// Check 14
+	#[test]
+	fn detects_orphan_minting_fee() {
+		new_test_ext().execute_with(|| {
+			MintingFee::<Test>::insert(
+				INTERNAL_ASSET_ID,
+				UNSUPPORTED_ASSET_ID,
+				Permill::from_percent(1),
+			);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("MintingFee entry exists for non-approved pair")
+			);
+		});
+	}
+
+	// Check 14
+	#[test]
+	fn detects_orphan_redemption_fee() {
+		new_test_ext().execute_with(|| {
+			RedemptionFee::<Test>::insert(
+				INTERNAL_ASSET_ID,
+				UNSUPPORTED_ASSET_ID,
+				Permill::from_percent(1),
+			);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("RedemptionFee entry exists for non-approved pair")
+			);
+		});
+	}
+
+	// Check 14. A stray weight row is the worst of the three: the ceiling
+	// formula divides by the sum of the weights, so it shrinks the ceilings
+	// of the approved assets.
+	#[test]
+	fn detects_orphan_ceiling_weight() {
+		new_test_ext().execute_with(|| {
+			AssetCeilingWeight::<Test>::insert(
+				INTERNAL_ASSET_ID,
+				UNSUPPORTED_ASSET_ID,
+				Permill::from_percent(50),
+			);
+			assert_eq!(
+				dts().unwrap_err(),
+				DispatchError::Other("AssetCeilingWeight entry exists for non-approved pair")
+			);
+		});
+	}
+
+	// Check 15 (advisory)
+	#[test]
+	fn warns_on_total_debt_exceeds_ceiling() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			set_max_debt(1);
+			assert!(
+				Psm::total_psm_debt(&INTERNAL_ASSET_ID) > psm_max_debt(),
+				"debt must exceed the ceiling for this test to exercise check 15",
+			);
+			assert_ok!(dts());
+		});
+	}
+}
+
+mod generated_tests {
+	use super::*;
+
+	#[test]
+	fn test_psm_metadata_decimals_drift_after_registration() {
+		new_test_ext().execute_with(|| {
+			let snapshot = crate::Psm::<Test>::get(INTERNAL_ASSET_ID)
+				.expect("PSM installed at genesis")
+				.internal_decimals;
+			assert_eq!(snapshot, 6);
+
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				b"Internal".to_vec(),
+				b"INT".to_vec(),
+				3,
+			));
+
+			assert_eq!(
+				crate::Psm::<Test>::get(INTERNAL_ASSET_ID).unwrap().internal_decimals,
+				snapshot
+			);
+			assert_ok!(crate::Pallet::<Test>::do_try_state());
+		});
+	}
+
+	#[test]
+	fn test_psm_clear_metadata_zeroes_decimals_after_registration() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Assets::clear_metadata(RuntimeOrigin::signed(ALICE), USDC_ASSET_ID));
+
+			assert_eq!(
+				crate::ExternalAssets::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID)
+					.expect("external stays approved")
+					.decimals,
+				6
+			);
+			assert_ok!(crate::Pallet::<Test>::do_try_state());
+		});
+	}
+
+	#[test]
+	fn test_redeem_pays_recorded_rate_not_live_rate() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				USDC_ASSET_ID,
+				b"USD Coin".to_vec(),
+				b"USDC".to_vec(),
+				2,
+			));
+
+			let before = get_asset_balance(USDC_ASSET_ID, ALICE);
+			assert_ok!(Psm::redeem(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				100 * INTERNAL_UNIT,
+				Permill::from_percent(1),
+			));
+			let paid = get_asset_balance(USDC_ASSET_ID, ALICE) - before;
+
+			assert_eq!(paid, 99_000_000, "redeem must pay the recorded rate");
+			assert_ne!(paid, 9_900, "the live rate would rob the user 10000x");
+			assert_eq!(
+				get_asset_balance(USDC_ASSET_ID, psm_account()),
+				PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID),
+				"reserve stays equal to tracked debt"
+			);
+		});
+	}
+
+	#[test]
+	fn test_psm_decimals_drift_corrupts_conversion() {
+		new_test_ext().execute_with(|| {
+			let fee = MintingFee::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert_ok!(Psm::mint(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				1_000 * INTERNAL_UNIT,
+				fee,
+			));
+			let debt_before = PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+
+			assert_ok!(Assets::set_metadata(
+				RuntimeOrigin::signed(ALICE),
+				USDC_ASSET_ID,
+				b"USD Coin".to_vec(),
+				b"USDC".to_vec(),
+				2,
+			));
+
+			assert_ok!(Psm::redeem(
+				RuntimeOrigin::signed(ALICE),
+				INTERNAL_ASSET_ID,
+				USDC_ASSET_ID,
+				100 * INTERNAL_UNIT,
+				Permill::from_percent(1),
+			));
+
+			let debt_after = PsmDebt::<Test>::get(INTERNAL_ASSET_ID, USDC_ASSET_ID);
+			assert!(
+				debt_before > debt_after,
+				"redeem must reduce debt; before={debt_before} after={debt_after}"
 			);
 		});
 	}

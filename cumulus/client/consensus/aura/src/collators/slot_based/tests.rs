@@ -16,24 +16,29 @@
 // along with Cumulus. If not, see <https://www.gnu.org/licenses/>.
 
 use super::{
-	block_builder_task::{determine_cores, offset_relay_parent_find_descendants},
+	block_builder_task::{
+		bucket_by_selector, determine_cores, offset_relay_parent_find_descendants, Cores,
+	},
 	relay_chain_data_cache::{RelayChainData, RelayChainDataCache},
 };
 use async_trait::async_trait;
 use codec::Encode;
-use cumulus_primitives_core::CoreSelector;
+use cumulus_primitives_core::{BlockBundleInfo, ClaimQueueOffset, CoreInfo, CoreSelector};
 use cumulus_relay_chain_interface::*;
 use futures::Stream;
 use polkadot_node_subsystem_util::runtime::ClaimQueueSnapshot;
 use polkadot_primitives::{
-	vstaging::RelayParentInfo, CandidateEvent, CommittedCandidateReceiptV2, CoreIndex,
-	Hash as RelayHash, Header as RelayHeader, Id as ParaId, NodeFeatures,
+	vstaging::RelayParentInfo, Block as RelayBlock, CandidateEvent, CommittedCandidateReceiptV2,
+	CoreIndex, Hash as RelayHash, Header as RelayHeader, Id as ParaId, NodeFeatures,
 };
 use sc_consensus_babe::{
 	AuthorityId, ConsensusLog as BabeConsensusLog, NextEpochDescriptor, BABE_ENGINE_ID,
 };
 use sp_core::sr25519;
-use sp_runtime::{generic::BlockId, traits::Header};
+use sp_runtime::{
+	generic::{BlockId, Digest},
+	traits::Header,
+};
 use sp_version::RuntimeVersion;
 use std::{
 	collections::{BTreeMap, HashMap, VecDeque},
@@ -279,6 +284,195 @@ async fn determine_core_no_cores_available() {
 
 	let core = result.unwrap();
 	assert!(core.is_none());
+}
+
+// Deterministic replay of the builder's core plan through a session change, against a modelled
+// relay chain. The collator side is the builder's own `Cores` and `bucket_by_selector`. The relay
+// and the runtime follow these rules (relay parent offset 1):
+// - round `s` builds at scheduling parent `s`, relay parent `s - 1`; the runtime refuses a block
+//   once `CAPACITY` blocks are not included as of the relay parent;
+// - each round, a core's backing group seconds one candidate of that core's segment: the oldest one
+//   not yet seconded on a usable scheduling parent;
+// - relay block `s + 2` backs what was seconded in round `s`, at most one candidate per core, in
+//   chain order; inclusion follows one relay block later;
+// - relay block `SESSION_CHANGE` backs nothing, and seconds on an older session's scheduling parent
+//   are unusable from then on;
+// - relay block `SESSION_CHANGE + 1` is built late enough to back the first core's candidate one
+//   relay block early.
+
+const CORES: u32 = 3;
+const CAPACITY: usize = 12;
+const SESSION_CHANGE: u32 = 20;
+const ROUNDS: u32 = 60;
+
+struct Candidate {
+	/// The relay header type stands in for parablock headers.
+	header: RelayHeader,
+	selector: u32,
+	/// Rounds in which the core's backing group seconded this candidate.
+	seconded: Vec<u32>,
+	/// Relay block that backed this candidate.
+	backed: Option<u32>,
+}
+
+#[derive(Default)]
+struct Replay {
+	candidates: Vec<Candidate>,
+	/// Candidates backed per relay block, indexed by relay block number.
+	backed_per_block: Vec<usize>,
+}
+
+impl Replay {
+	/// A seconding from `seconded_round` can still back at relay block `at`.
+	fn usable(seconded_round: u32, at: u32) -> bool {
+		!(at >= SESSION_CHANGE && seconded_round < SESSION_CHANGE)
+	}
+
+	fn back_relay_block(&mut self, n: u32) {
+		let mut used = Vec::new();
+		if n != SESSION_CHANGE {
+			for candidate in self.candidates.iter_mut().filter(|c| c.backed.is_none()) {
+				let early = n == SESSION_CHANGE + 1 && candidate.selector == 0;
+				let backable = candidate
+					.seconded
+					.iter()
+					.any(|s| Self::usable(*s, n) && (s + 2 <= n || (early && s + 1 == n)));
+				if !backable || used.contains(&candidate.selector) {
+					break;
+				}
+				used.push(candidate.selector);
+				candidate.backed = Some(n);
+			}
+		}
+		self.backed_per_block.push(used.len());
+	}
+
+	fn collator_round(&mut self, s: u32) {
+		let mut unincluded = self
+			.candidates
+			.iter()
+			.filter(|c| c.backed.map_or(true, |n| n + 1 > s - 1))
+			.count();
+		// Built but not backed as of the scheduling parent: the resubmittable segment.
+		let pending: Vec<usize> = (0..self.candidates.len())
+			.filter(|i| self.candidates[*i].backed.map_or(true, |n| n > s))
+			.collect();
+		let headers: Vec<RelayHeader> =
+			pending.iter().map(|i| self.candidates[*i].header.clone()).collect();
+		let owner: HashMap<_, _> =
+			pending.iter().map(|i| (self.candidates[*i].header.hash(), *i)).collect();
+		let buckets = bucket_by_selector::<RelayBlock>(&headers, CORES);
+
+		let mut cores = Cores::new((0..CORES).map(CoreIndex).collect(), ClaimQueueOffset(1));
+		cores.visit_least_queued_first::<RelayBlock>(&buckets);
+		loop {
+			let core_info = cores.core_info();
+			let selector = core_info.selector.0 as u32;
+			let mut segment: Vec<usize> =
+				buckets.get(&selector).into_iter().flatten().map(|h| owner[&h.hash()]).collect();
+
+			if unincluded < CAPACITY {
+				let parent_hash =
+					self.candidates.last().map(|c| c.header.hash()).unwrap_or_default();
+				let mut digest = Digest::default();
+				digest.push(core_info.to_digest_item());
+				let header = <RelayHeader as Header>::new(
+					self.candidates.len() as u32 + 1,
+					Default::default(),
+					Default::default(),
+					parent_hash,
+					digest,
+				);
+				self.candidates.push(Candidate {
+					header,
+					selector,
+					seconded: Vec::new(),
+					backed: None,
+				});
+				segment.push(self.candidates.len() - 1);
+				unincluded += 1;
+			}
+
+			if let Some(oldest) = segment
+				.into_iter()
+				.find(|i| !self.candidates[*i].seconded.iter().any(|x| Self::usable(*x, s)))
+			{
+				self.candidates[oldest].seconded.push(s);
+			}
+
+			if !cores.advance() {
+				break;
+			}
+		}
+	}
+}
+
+#[test]
+fn first_core_backed_early_drains() {
+	let mut replay = Replay { backed_per_block: vec![0], ..Default::default() };
+	for s in 1..=ROUNDS {
+		replay.back_relay_block(s);
+		replay.collator_round(s);
+	}
+	let backed = &replay.backed_per_block;
+	let change = SESSION_CHANGE as usize;
+	assert_eq!(backed[change - 2..=change + 3], [3, 3, 0, 1, 2, 3]);
+	// Backing returns to 3 per relay block. With the selector order, the first core keeps the
+	// extra candidate and backing stays at 1, 2, 3, 3, 3 per relay block.
+	assert!(backed[ROUNDS as usize - 19..].iter().all(|n| *n == 3), "{backed:?}");
+}
+
+/// A parablock header built for `selector`, optionally as block `index` of a bundle.
+fn header_for_core(number: u32, selector: u8, bundle: Option<(u8, bool)>) -> RelayHeader {
+	let mut digest = Digest::default();
+	digest.push(
+		CoreInfo {
+			selector: CoreSelector(selector),
+			claim_queue_offset: ClaimQueueOffset(1),
+			number_of_cores: 3u16.into(),
+		}
+		.to_digest_item(),
+	);
+	if let Some((index, is_last)) = bundle {
+		digest.push(BlockBundleInfo { index, is_last }.to_digest_item());
+	}
+	<RelayHeader as Header>::new(
+		number,
+		Default::default(),
+		Default::default(),
+		Default::default(),
+		digest,
+	)
+}
+
+/// Selectors, core indices and last-core flags in visiting order.
+fn visit(queued: &[RelayHeader]) -> Vec<(u8, u32, bool)> {
+	let mut cores = Cores::new((14..17).map(CoreIndex).collect(), ClaimQueueOffset(1));
+	cores.visit_least_queued_first::<RelayBlock>(&bucket_by_selector::<RelayBlock>(queued, 3));
+	let mut visited = Vec::new();
+	loop {
+		visited.push((cores.core_info().selector.0, cores.core_index().0, cores.is_last_core()));
+		if !cores.advance() {
+			return visited;
+		}
+	}
+}
+
+#[test]
+fn cores_visit_least_queued_first() {
+	// Queued: two on selector 0, none on 1, one on 2. Selector and core stay paired.
+	let queued =
+		[header_for_core(1, 0, None), header_for_core(2, 0, None), header_for_core(3, 2, None)];
+	assert_eq!(visit(&queued), vec![(1, 15, false), (2, 16, false), (0, 14, true)]);
+
+	// A bundle of two counts as one candidate, so these queues are level.
+	let queued = [
+		header_for_core(1, 0, Some((0, false))),
+		header_for_core(2, 0, Some((1, true))),
+		header_for_core(3, 1, Some((0, true))),
+		header_for_core(4, 2, Some((0, true))),
+	];
+	assert_eq!(visit(&queued), vec![(0, 14, false), (1, 15, false), (2, 16, true)]);
 }
 
 #[derive(Clone)]

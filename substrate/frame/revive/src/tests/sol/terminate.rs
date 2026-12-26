@@ -16,22 +16,31 @@
 // limitations under the License.
 
 use crate::{
-	AccountInfo, AccountInfoOf, BalanceOf, BalanceWithDust, Code, CodeInfoOf, Config, H160, H256,
-	HoldReason, Pallet, StorageDeposit, U256,
-	address::{AddressMapper, create1},
+	AccountInfo, AccountInfoOf, BalanceOf, BalanceWithDust, Code, CodeInfoOf, Config,
+	DeletionQueue, DeletionQueueCounter, Deposit, ExecReturnValue, H160, H256, HoldReason,
+	NativeDepositOf, Pallet, StorageDeposit, U256,
+	address::{AddressMapper, create1, create2},
 	metering::TransactionLimits,
+	precompiles::Precompile,
 	storage::AccountType,
-	test_utils::{ALICE, BOB, BOB_ADDR, DJANGO, DJANGO_ADDR, WEIGHT_LIMIT, builder::Contract},
+	test_utils::{
+		ALICE, BOB, DJANGO, DJANGO_ADDR, WEIGHT_LIMIT,
+		builder::{BareCallBuilder, Contract},
+		deposit_limit,
+	},
 	tests::{
-		Balances, BurnDestination, Contracts, ExtBuilder, RuntimeFreezeReason, RuntimeHoldReason,
-		RuntimeOrigin, System, Test, builder, pallet_dummy,
+		Assets, Balances, BurnDestination, Contracts, ExtBuilder, PGAS_ASSET_ID, RuntimeCall,
+		RuntimeFreezeReason, RuntimeHoldReason, RuntimeOrigin, System, Test, Utility, builder,
+		pallet_dummy,
+		precompiles::{IWithInfo, WithInfo},
 		test_utils::{
-			get_balance, get_balance_on_hold, get_code_deposit, get_contract, get_contract_checked,
-			set_balance_with_dust,
+			decode_error, evm_value, get_balance, get_balance_on_hold, get_contract,
+			get_contract_checked, set_balance_with_dust,
 		},
 	},
 };
 use alloy_core::sol_types::{SolCall, SolConstructor};
+use codec::Encode;
 use frame_support::{
 	assert_ok,
 	traits::{
@@ -41,18 +50,15 @@ use frame_support::{
 	weights::Weight,
 };
 use pallet_revive_fixtures::{
-	FixtureType, Terminate, TerminateCaller, TerminateCombined, TerminateCombinedCaller,
-	TerminateDelegator, compile_module_with_type,
+	Caller, FixtureType, RedeployChild, RedeployDeployer, RedeployFactory, Terminate,
+	TerminateCaller, TerminateDelegator, compile_module_with_type,
 };
 use pretty_assertions::assert_eq;
+use sp_runtime::{
+	AccountId32,
+	traits::{Hash, Zero},
+};
 use test_case::{test_case, test_matrix};
-
-/// Decode a contract return value into an error string.
-fn decode_error(output: &[u8]) -> String {
-	use alloy_core::sol_types::SolError;
-	alloy_core::sol! { error Error(string); }
-	Error::abi_decode_validate(output).unwrap().0
-}
 
 const METHOD_PRECOMPILE: u8 = 0;
 const METHOD_DELEGATE_CALL: u8 = 1;
@@ -354,7 +360,7 @@ fn terminate_shall_rollback_if_subsequent_frame_fails(
 		let account = <Test as Config>::AddressMapper::to_account_id(&addr);
 
 		assert!(get_contract_checked(&addr).is_some(), "contract does not exist after create");
-		assert_eq!(get_balance(&account), min_balance, "unexpected contract balance after create");
+		assert_eq!(get_balance(&account), 0, "unexpected contract balance after create");
 
 		let Contract { addr: caller_addr, .. } =
 			builder::bare_instantiate(Code::Upload(caller_code))
@@ -380,7 +386,7 @@ fn terminate_shall_rollback_if_subsequent_frame_fails(
 		);
 		assert_eq!(
 			get_balance(&account),
-			min_balance,
+			0,
 			"unexpected contract balance after reverted terminate"
 		);
 
@@ -465,90 +471,84 @@ fn sent_funds_after_terminate_shall_be_credited_to_beneficiary_base_case(
 	});
 }
 
-/// This test does *not* create and terminate the Terminate contract in the same transaction.
-/// Therefore, the SYSCALL terminate method does not be transferred to beneficiary.
 #[test_matrix(
 	[FixtureType::Solc, FixtureType::Resolc],
-	[FixtureType::Solc, FixtureType::Resolc]
+	[METHOD_PRECOMPILE, METHOD_SYSCALL]
 )]
-fn sent_funds_after_terminate_shall_be_credited_to_beneficiary_precompile(
-	caller_type: FixtureType,
-	callee_type: FixtureType,
-) {
-	let (code, _) = compile_module_with_type("Terminate", callee_type).unwrap();
-	let (caller_code, _) = compile_module_with_type("TerminateCaller", caller_type).unwrap();
-	ExtBuilder::default().build().execute_with(|| {
-		let min_balance = Contracts::min_balance();
+fn terminate_when_late_funds_cannot_be_sent(fixture_type: FixtureType, method: u8) {
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
+	ExtBuilder::default().existential_deposit(50).build().execute_with(|| {
+		let ed = Contracts::min_balance();
+		let late = 123u128;
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+		let upload = || {
+			if fixture_type == FixtureType::Resolc {
+				assert_ok!(Pallet::<Test>::upload_code(
+					RuntimeOrigin::signed(ALICE),
+					code.clone(),
+					<BalanceOf<Test>>::MAX,
+				));
+			}
+		};
+		let deploy_caller = |salt: u8| {
+			builder::bare_instantiate(Code::Upload(caller_code.clone()))
+				.native_value(late)
+				.salt(Some([salt; 32]))
+				.build_and_unwrap_contract()
+				.addr
+		};
+		let call_data = |beneficiary: H160| {
+			TerminateCaller::sendFundsAfterTerminateAndCreateCall {
+				value: alloy_core::primitives::U256::from_limbs(evm_value(late, 0).0),
+				method,
+				beneficiary: beneficiary.0.into(),
+			}
+			.abi_encode()
+		};
 
-		let Contract { addr, .. } = builder::bare_instantiate(Code::Upload(code))
-			.constructor_data(
-				Terminate::constructorCall {
-					skip: true,
-					method: METHOD_PRECOMPILE,
-					beneficiary: DJANGO_ADDR.0.into(),
-				}
-				.abi_encode(),
-			)
-			.build_and_unwrap_contract();
-		let account = <Test as Config>::AddressMapper::to_account_id(&addr);
+		upload();
+		let probe = builder::bare_call(deploy_caller(1))
+			.data(call_data(H160::from([0x41u8; 20])))
+			.build();
+		assert!(probe.result.is_ok(), "probe call failed: {:?}", probe.result);
+		let limit = probe.max_storage_deposit.charge_or_zero() - 1;
 
-		assert!(get_contract_checked(&addr).is_some(), "contract does not exist after create");
-		assert_eq!(get_balance(&account), min_balance, "unexpected contract balance after create");
-
-		let Contract { addr: caller_addr, .. } =
-			builder::bare_instantiate(Code::Upload(caller_code))
-				.native_value(125)
-				.build_and_unwrap_contract();
-		let caller_account = <Test as Config>::AddressMapper::to_account_id(&caller_addr);
-
-		assert_eq!(
-			get_balance(&caller_account),
-			125 + min_balance,
-			"unexpected caller balance before terminate"
-		);
-
-		let result = builder::bare_call(caller_addr)
-			.data(
-				TerminateCaller::sendFundsAfterTerminateCall {
-					terminate_addr: addr.0.into(),
-					value: alloy_core::primitives::U256::from(123_000_000u64),
-					method: METHOD_PRECOMPILE,
-					beneficiary: DJANGO_ADDR.0.into(),
-				}
-				.abi_encode(),
-			)
+		upload();
+		let beneficiary = H160::from([0x42u8; 20]);
+		let beneficiary_account = <Test as Config>::AddressMapper::to_account_id(&beneficiary);
+		let result = builder::bare_call(deploy_caller(2))
+			.data(call_data(beneficiary))
+			.transaction_limits(TransactionLimits::WeightAndDeposit {
+				weight_limit: WEIGHT_LIMIT,
+				deposit_limit: limit,
+			})
 			.build_and_unwrap_result();
 
-		assert!(
-			!result.did_revert(),
-			"sendFundsAfterTerminateCall reverted: {}",
-			decode_error(&result.data)
+		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
+		let addr = H160::from_slice(
+			TerminateCaller::sendFundsAfterTerminateAndCreateCall::abi_decode_returns(&result.data)
+				.unwrap()
+				.as_slice(),
 		);
-		assert!(
-			result.data.is_empty(),
-			"sendFundsAfterTerminateCall returned unexpected data: {:?}",
-			result.data
-		);
-		assert!(get_contract_checked(&addr).is_none(), "contract still exists after terminate");
-		assert_eq!(
-			get_balance(&DJANGO),
-			123 + min_balance,
-			"unexpected DJANGO balance after terminate"
-		);
-		assert_eq!(get_balance(&account), 0, "contract has balance after terminate");
+		let account_id = <Test as Config>::AddressMapper::to_account_id(&addr);
+		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
+		assert_eq!(get_balance(&beneficiary_account), 0, "beneficiary must not be created");
+		assert_eq!(Balances::total_balance(&account_id), ed + late, "late funds stay");
 	});
 }
 
 /// This test does *not* create and terminate the Terminate contract in the same transaction.
-/// Therefore, the SYSCALL terminate method does not be transferred to beneficiary.
+/// Therefore, the funds sent after terminate are not transferred to beneficiary.
 #[test_matrix(
 	[FixtureType::Solc, FixtureType::Resolc],
-	[FixtureType::Solc, FixtureType::Resolc]
+	[FixtureType::Solc, FixtureType::Resolc],
+	[METHOD_PRECOMPILE, METHOD_SYSCALL]
 )]
-fn sent_funds_after_terminate_shall_not_be_credited_to_beneficiary_syscall(
+fn sent_funds_after_terminate_shall_not_be_credited_to_beneficiary(
 	caller_type: FixtureType,
 	callee_type: FixtureType,
+	method: u8,
 ) {
 	let (code, _) = compile_module_with_type("Terminate", callee_type).unwrap();
 	let (caller_code, _) = compile_module_with_type("TerminateCaller", caller_type).unwrap();
@@ -569,7 +569,7 @@ fn sent_funds_after_terminate_shall_not_be_credited_to_beneficiary_syscall(
 		let account = <Test as Config>::AddressMapper::to_account_id(&addr);
 
 		assert!(get_contract_checked(&addr).is_some(), "contract does not exist after create");
-		assert_eq!(get_balance(&account), min_balance, "unexpected contract balance after create");
+		assert_eq!(get_balance(&account), 0, "unexpected contract balance after create");
 
 		let Contract { addr: caller_addr, .. } =
 			builder::bare_instantiate(Code::Upload(caller_code))
@@ -588,7 +588,7 @@ fn sent_funds_after_terminate_shall_not_be_credited_to_beneficiary_syscall(
 				TerminateCaller::sendFundsAfterTerminateCall {
 					terminate_addr: addr.0.into(),
 					value: alloy_core::primitives::U256::from(123_000_000u64),
-					method: METHOD_SYSCALL,
+					method,
 					beneficiary: DJANGO_ADDR.0.into(),
 				}
 				.abi_encode(),
@@ -732,16 +732,11 @@ enum Encumbrance {
 /// A lock identifier pallet-revive does not own.
 const FOREIGN_LOCK: [u8; 8] = *b"foreign ";
 
-/// The balance a `TerminateCombined` contract from [`encumbered_contract`] holds on top of the ED.
+/// The balance a `Terminate` contract from [`encumbered_contract`] holds on top of the ED.
 const SPENDABLE: u128 = 1_000;
 
 /// An amount below one native unit, which only the dust of an account can hold.
 const DUST: u32 = 123_456;
-
-/// The EVM value of `value` in the native currency plus `dust`.
-fn evm_value(value: u128, dust: u32) -> U256 {
-	Pallet::<Test>::convert_native_to_evm(BalanceWithDust::new_unchecked::<Test>(value, dust))
-}
 
 /// The account entry a terminated contract leaves behind: a plain account if `dust` is left on
 /// it, otherwise none.
@@ -762,68 +757,84 @@ fn foreign_freeze() -> RuntimeFreezeReason {
 }
 
 fn terminate_constructor(skip: bool, method: u8) -> Vec<u8> {
-	TerminateCombined::constructorCall { skip, method, beneficiary: DJANGO_ADDR.0.into() }
-		.abi_encode()
+	Terminate::constructorCall { skip, method, beneficiary: DJANGO_ADDR.0.into() }.abi_encode()
 }
 
-/// Deploy a `TerminateCombined` contract with [`SPENDABLE`] on top of the ED and apply
-/// `encumbrance`.
+/// Deploy a `Terminate` contract with [`SPENDABLE`] on top of the ED and apply `encumbrance`.
 ///
 /// The beneficiary and the payout recipient exist already, so that transfers to them do not
 /// charge their ED to the origin.
 fn encumbered_contract(fixture_type: FixtureType, encumbrance: Encumbrance) -> Contract<Test> {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
-	let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
-	let _ = <Test as Config>::Currency::set_balance(&DJANGO, 1_000_000);
-	let _ = <Test as Config>::Currency::set_balance(&BOB, 1_000_000);
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	fund_accounts();
 
 	let contract = builder::bare_instantiate(Code::Upload(code))
 		.constructor_data(terminate_constructor(true, METHOD_PRECOMPILE))
 		.build_and_unwrap_contract();
+	encumber(&contract.account_id, encumbrance);
+	contract
+}
 
-	let _ = <Test as Config>::Currency::set_balance(
-		&contract.account_id,
-		Contracts::min_balance() + SPENDABLE,
-	);
+fn fund_accounts() {
+	let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+	let _ = <Test as Config>::Currency::set_balance(&DJANGO, 1_000_000);
+	let _ = <Test as Config>::Currency::set_balance(&BOB, 1_000_000);
+}
+
+fn encumber(account_id: &<Test as frame_system::Config>::AccountId, encumbrance: Encumbrance) {
+	let _ =
+		<Test as Config>::Currency::set_balance(account_id, Contracts::min_balance() + SPENDABLE);
 	match encumbrance {
 		Encumbrance::None => {},
 		Encumbrance::Lock(amount) => {
-			Balances::set_lock(FOREIGN_LOCK, &contract.account_id, amount, WithdrawReasons::all())
+			Balances::set_lock(FOREIGN_LOCK, account_id, amount, WithdrawReasons::all())
 		},
 		Encumbrance::Hold(amount) => {
-			assert_ok!(Balances::hold(&foreign_hold(), &contract.account_id, amount));
+			assert_ok!(Balances::hold(&foreign_hold(), account_id, amount));
 		},
 		Encumbrance::Freeze(amount) => {
-			assert_ok!(Balances::set_freeze(&foreign_freeze(), &contract.account_id, amount));
+			assert_ok!(Balances::set_freeze(&foreign_freeze(), account_id, amount));
 		},
 		Encumbrance::Consumer => {
-			assert_ok!(System::inc_consumers(&contract.account_id));
+			assert_ok!(System::inc_consumers(account_id));
 		},
 	}
-	contract
+}
+
+/// Deploy a `TerminateCaller` and fund the account of the `Terminate` contract it creates next
+/// with [`SPENDABLE`] on top of the ED, then apply `encumbrance`. The account therefore exists
+/// before its constructor runs: the origin does not pay its ED and does not get it back.
+fn encumbered_same_tx(
+	fixture_type: FixtureType,
+	encumbrance: Encumbrance,
+	caller_value: u128,
+) -> (H160, H160, <Test as frame_system::Config>::AccountId) {
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
+	fund_accounts();
+	if fixture_type == FixtureType::Resolc {
+		assert_ok!(<Pallet<Test>>::upload_code(
+			RuntimeOrigin::signed(ALICE.clone()),
+			code,
+			<BalanceOf<Test>>::MAX,
+		));
+	}
+	let Contract { addr: caller_addr, account_id: caller_account } =
+		builder::bare_instantiate(Code::Upload(caller_code))
+			.native_value(caller_value)
+			.build_and_unwrap_contract();
+	let addr = create1(&caller_addr, System::account_nonce(&caller_account).into());
+	let account_id = <Test as Config>::AddressMapper::to_account_id(&addr);
+	encumber(&account_id, encumbrance);
+	(caller_addr, addr, account_id)
 }
 
 fn call_terminate(addr: H160, method: u8) -> crate::ExecReturnValue {
 	builder::bare_call(addr)
-		.data(
-			TerminateCombined::terminateCall { method, beneficiary: DJANGO_ADDR.0.into() }
-				.abi_encode(),
-		)
+		.data(Terminate::terminateCall { method, beneficiary: DJANGO_ADDR.0.into() }.abi_encode())
 		.build_and_unwrap_result()
 }
 
-/// `System.terminate` succeeds and deletes the contract despite encumbrances the contract did
-/// not create. Only what the encumbrance pins stays on the account.
-///
-/// The storage deposit is refunded to the origin before the payout, as far as the freeze
-/// allows. A lock the free balance covers leaves the whole deposit to the origin: a lock of 1
-/// only keeps the ED on the account, a lock of 500 also comes out of the payout. Refunding after
-/// the payout would instead leave the hold to cover the lock of 500 and take it from the origin.
-/// A lock of 1,000,000 pins the whole account: nothing is refunded or paid out. A freeze behaves
-/// like a lock of the same amount. A foreign hold stays in place and only the free balance is paid
-/// out.
-///
-/// See <https://github.com/paritytech/polkadot-sdk/issues/13017>.
 #[test_matrix(
 	[FixtureType::Solc, FixtureType::Resolc],
 	[
@@ -843,38 +854,40 @@ fn precompile_terminate_with_encumbered_balance(
 	encumbrance: Encumbrance,
 ) {
 	ExtBuilder::default().build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, encumbrance);
+		let (caller_addr, addr, account_id) = encumbered_same_tx(fixture_type, encumbrance, 0);
 		let ed = Contracts::min_balance();
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
-		let alice_before = get_balance(&ALICE);
 		let django_before = get_balance(&DJANGO);
 
-		let result = call_terminate(addr, METHOD_PRECOMPILE);
+		let result = builder::bare_call(caller_addr)
+			.data(
+				TerminateCaller::createAndTerminateCall {
+					value: alloy_core::primitives::U256::ZERO,
+					method: METHOD_PRECOMPILE,
+					beneficiary: DJANGO_ADDR.0.into(),
+				}
+				.abi_encode(),
+			)
+			.build_and_unwrap_result();
 
-		let (refunded, paid_out, left) = match encumbrance {
-			Encumbrance::None => (deposit, SPENDABLE, 0),
+		// The account existed before the constructor ran, so its ED was not paid in this
+		// transaction and stays on the account.
+		let (paid_out, left) = match encumbrance {
+			Encumbrance::None => (SPENDABLE, ed),
 			Encumbrance::Lock(frozen) | Encumbrance::Freeze(frozen) if frozen <= ed + SPENDABLE => {
 				let pinned = frozen.max(ed);
-				(deposit, ed + SPENDABLE - pinned, pinned)
+				(ed + SPENDABLE - pinned, pinned)
 			},
-			Encumbrance::Lock(_) | Encumbrance::Freeze(_) => (0, 0, ed + SPENDABLE + deposit),
-			Encumbrance::Hold(amount) => (deposit, SPENDABLE - amount, ed + amount),
-			Encumbrance::Consumer => (deposit, SPENDABLE, ed),
+			Encumbrance::Lock(_) | Encumbrance::Freeze(_) => (0, ed + SPENDABLE),
+			Encumbrance::Hold(amount) => (SPENDABLE - amount, ed + amount),
+			Encumbrance::Consumer => (SPENDABLE, ed),
 		};
-		assert!(!result.did_revert(), "terminate must succeed with {encumbrance:?}");
+		assert!(!result.did_revert(), "terminate must succeed: {}", decode_error(&result.data));
+		let created =
+			TerminateCaller::createAndTerminateCall::abi_decode_returns(&result.data).unwrap();
+		assert_eq!(H160::from_slice(created.as_slice()), addr);
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
 		assert_eq!(get_balance(&DJANGO) - django_before, paid_out, "beneficiary payout");
-		assert_eq!(
-			get_balance(&ALICE) - alice_before,
-			refunded + code_deposit,
-			"origin must get the storage deposit back",
-		);
-		assert_eq!(
-			get_balance_on_hold(&storage_hold(), &account_id),
-			deposit - refunded,
-			"only the part the freeze needs stays on hold",
-		);
+		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), 0);
 		assert_eq!(Balances::total_balance(&account_id), left, "balance left on the account");
 		match encumbrance {
 			Encumbrance::Hold(amount) => assert_eq!(
@@ -895,16 +908,6 @@ fn precompile_terminate_with_encumbered_balance(
 	});
 }
 
-/// Funds that arrive after `System.terminate` go to the beneficiary as long as the balance covers
-/// the lock or freeze.
-///
-/// The ED is 50 and the late funds are either below it or above it. The sweep sends everything
-/// above the ED and what an encumbrance pins, before the ED is burned. Without an encumbrance the
-/// burn then reaps the account, so nothing is left. An encumbrance keeps the account alive, so the
-/// ED is kept, and the sweep still sent the whole late amount. A lock or freeze of 1,000,000 is
-/// more than the whole balance: the sweep sends nothing and the late funds stay on the account.
-/// Late funds that are not a multiple of the native-to-EVM ratio carry dust. No encumbrance
-/// applies to the dust, so the sweep always sends it and the account keeps no entry for it.
 #[test_matrix(
 	[FixtureType::Solc, FixtureType::Resolc],
 	[
@@ -923,23 +926,16 @@ fn precompile_terminate_with_encumbered_balance_and_late_funds(
 	encumbrance: Encumbrance,
 	(late, late_dust): (u128, u32),
 ) {
-	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	ExtBuilder::default().existential_deposit(50).build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, encumbrance);
+		let (caller_addr, addr, account_id) =
+			encumbered_same_tx(fixture_type, encumbrance, late + 1);
 		let ed = Contracts::min_balance();
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let Contract { addr: caller_addr, .. } =
-			builder::bare_instantiate(Code::Upload(caller_code))
-				// Sending dust burns one more unit.
-				.native_value(late + 1)
-				.build_and_unwrap_contract();
 		let django_before = get_balance(&DJANGO);
 		let django_evm_before = Pallet::<Test>::evm_balance(&DJANGO_ADDR);
 
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCaller::sendFundsAfterTerminateCall {
-					terminate_addr: addr.0.into(),
+				TerminateCaller::sendFundsAfterTerminateAndCreateCall {
 					value: alloy_core::primitives::U256::from_limbs(evm_value(late, late_dust).0),
 					method: METHOD_PRECOMPILE,
 					beneficiary: DJANGO_ADDR.0.into(),
@@ -948,19 +944,23 @@ fn precompile_terminate_with_encumbered_balance_and_late_funds(
 			)
 			.build_and_unwrap_result();
 
+		// The account existed before the constructor ran, so its ED was not paid in this
+		// transaction and stays on the account.
 		let (paid_out, swept, left) = match encumbrance {
-			Encumbrance::None => (SPENDABLE, late, 0),
+			Encumbrance::None => (SPENDABLE, late, ed),
 			Encumbrance::Lock(frozen) | Encumbrance::Freeze(frozen) if frozen <= ed + SPENDABLE => {
 				let pinned = frozen.max(ed);
 				(ed + SPENDABLE - pinned, late, pinned)
 			},
-			Encumbrance::Lock(_) | Encumbrance::Freeze(_) => {
-				(0, 0, ed + SPENDABLE + deposit + late)
-			},
+			Encumbrance::Lock(_) | Encumbrance::Freeze(_) => (0, 0, ed + SPENDABLE + late),
 			Encumbrance::Hold(amount) => (SPENDABLE - amount, late, ed + amount),
 			Encumbrance::Consumer => (SPENDABLE, late, ed),
 		};
 		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
+		let created =
+			TerminateCaller::sendFundsAfterTerminateAndCreateCall::abi_decode_returns(&result.data)
+				.unwrap();
+		assert_eq!(H160::from_slice(created.as_slice()), addr);
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
 		assert_eq!(
 			get_balance(&DJANGO) - django_before,
@@ -999,119 +999,14 @@ fn precompile_terminate_with_encumbered_balance_and_late_funds(
 	});
 }
 
-/// Funds that arrive after `System.terminate` stay on the account if sending them fails. Here the
-/// beneficiary does not exist and the deposit limit does not cover the ED that creating it
-/// charges, as in #13039.
-///
-/// The ED is 50. The ED stays with the late funds, with or without a lock or freeze of 1, so the
-/// balance of the address is exactly the late funds. This includes late funds that are not a
-/// multiple of the native-to-EVM ratio: their dust stays on the account as well, also when it is
-/// all that is left above the ED.
-#[test_matrix(
-	[FixtureType::Solc, FixtureType::Resolc],
-	[Encumbrance::None, Encumbrance::Lock(1), Encumbrance::Freeze(1)],
-	[(43, 0), (57, 0), (43, DUST), (0, DUST)]
-)]
-fn precompile_terminate_when_late_funds_cannot_be_sent(
-	fixture_type: FixtureType,
-	encumbrance: Encumbrance,
-	(late, late_dust): (u128, u32),
-) {
-	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
-	ExtBuilder::default().existential_deposit(50).build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, encumbrance);
-		let ed = Contracts::min_balance();
-		// Nothing to pay out when `System.terminate` is called. The payout would create the
-		// beneficiary already.
-		let _ = <Test as Config>::Currency::set_balance(&account_id, ed);
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
-		let Contract { addr: caller_addr, .. } =
-			builder::bare_instantiate(Code::Upload(caller_code))
-				// Sending dust burns one more unit.
-				.native_value(late + 1)
-				.build_and_unwrap_contract();
-		let beneficiary = H160::from([0x42u8; 20]);
-		let beneficiary_account = <Test as Config>::AddressMapper::to_account_id(&beneficiary);
-		let alice_before = get_balance(&ALICE);
-
-		let result = builder::bare_call(caller_addr)
-			.data(
-				TerminateCaller::sendFundsAfterTerminateCall {
-					terminate_addr: addr.0.into(),
-					value: alloy_core::primitives::U256::from_limbs(evm_value(late, late_dust).0),
-					method: METHOD_PRECOMPILE,
-					beneficiary: beneficiary.0.into(),
-				}
-				.abi_encode(),
-			)
-			.transaction_limits(TransactionLimits::WeightAndDeposit {
-				weight_limit: WEIGHT_LIMIT,
-				deposit_limit: 0,
-			})
-			.build_and_unwrap_result();
-
-		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
-		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
-		assert_eq!(get_balance(&beneficiary_account), 0, "beneficiary must not be created");
-		assert_eq!(
-			get_balance(&ALICE) - alice_before,
-			deposit + code_deposit,
-			"origin must get the storage deposit back",
-		);
-		assert_eq!(Balances::total_balance(&account_id), ed + late, "the ED stays");
-		assert_eq!(Pallet::<Test>::evm_balance(&addr), evm_value(late, late_dust), "late funds");
-		assert_eq!(AccountInfoOf::<Test>::get(addr), leftover_account_info(late_dust));
-	});
-}
-
-/// The contract pays out `address(this).balance` before it calls `System.terminate` under a
-/// lock. The free balance then no longer covers the lock, so the part of the storage deposit
-/// that the lock needs stays on hold and only the rest is refunded. What stays behind is exactly
-/// the locked amount, so only the one who placed the lock loses anything.
-#[test_case(FixtureType::Solc)]
-#[test_case(FixtureType::Resolc)]
-fn precompile_terminate_after_payout_refunds_partially(fixture_type: FixtureType) {
-	ExtBuilder::default().build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, Encumbrance::None);
-		let ed = Contracts::min_balance();
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
-		// Covered by the ED and half of the storage deposit once the balance is paid out.
-		let lock = ed + deposit / 2;
-		Balances::set_lock(FOREIGN_LOCK, &account_id, lock, WithdrawReasons::all());
-		let alice_before = get_balance(&ALICE);
-		let django_before = get_balance(&DJANGO);
-
-		let result = builder::bare_call(addr)
-			.data(
-				TerminateCombined::payoutAndTerminateCall {
-					to: BOB_ADDR.0.into(),
-					beneficiary: DJANGO_ADDR.0.into(),
-				}
-				.abi_encode(),
-			)
-			.build_and_unwrap_result();
-
-		let refunded = deposit - deposit / 2;
-		assert!(!result.did_revert(), "terminate must succeed: {}", decode_error(&result.data));
-		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
-		assert_eq!(get_balance(&DJANGO), django_before, "nothing is left to pay out");
-		assert_eq!(get_balance(&ALICE) - alice_before, refunded + code_deposit);
-		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), deposit / 2);
-		assert_eq!(Balances::total_balance(&account_id), lock, "only the locked amount stays");
-	});
-}
-
 /// `SELFDESTRUCT` of a contract created in the same transaction deletes it even under a lock.
 /// The balance moves to the beneficiary when the opcode executes, and the lock keeps the ED on
 /// the account.
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn syscall_same_tx_with_lock(fixture_type: FixtureType) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
-	let (caller_code, _) =
-		compile_module_with_type("TerminateCombinedCaller", fixture_type).unwrap();
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
 		let ed = Contracts::min_balance();
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
@@ -1139,7 +1034,7 @@ fn syscall_same_tx_with_lock(fixture_type: FixtureType) {
 
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCombinedCaller::createAndTerminateCall {
+				TerminateCaller::createAndTerminateCall {
 					value: alloy_core::primitives::U256::from_limbs(
 						Pallet::<Test>::convert_native_to_evm(SPENDABLE).0,
 					),
@@ -1156,8 +1051,7 @@ fn syscall_same_tx_with_lock(fixture_type: FixtureType) {
 			decode_error(&result.data)
 		);
 		let created =
-			TerminateCombinedCaller::createAndTerminateCall::abi_decode_returns(&result.data)
-				.unwrap();
+			TerminateCaller::createAndTerminateCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(H160::from_slice(created.as_slice()), addr);
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
 		assert_eq!(get_balance(&DJANGO) - django_before, SPENDABLE);
@@ -1186,78 +1080,116 @@ fn syscall_pre_existing_with_lock(fixture_type: FixtureType) {
 
 		// The code is kept: the contract still runs it and holds its reference.
 		let result = builder::bare_call(addr)
-			.data(TerminateCombined::echoCall { value: 7.try_into().unwrap() }.abi_encode())
+			.data(Terminate::echoCall { value: 7.try_into().unwrap() }.abi_encode())
 			.build_and_unwrap_result();
 		assert!(!result.did_revert());
-		let echoed = TerminateCombined::echoCall::abi_decode_returns(&result.data).unwrap();
+		let echoed = Terminate::echoCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(echoed, alloy_core::primitives::U256::from(7));
 		assert_eq!(get_contract(&addr).code_hash, code_hash);
 		assert_eq!(CodeInfoOf::<Test>::get(code_hash).unwrap().refcount(), refcount);
 	});
 }
 
-/// A lock can keep the account of a terminated contract alive as a plain account. A contract
-/// deployed to the same address later takes it over.
+fn salted_constructor() -> Vec<u8> {
+	Terminate::constructorCall {
+		skip: true,
+		method: METHOD_PRECOMPILE,
+		beneficiary: alloy_core::primitives::Address::ZERO,
+	}
+	.abi_encode()
+}
+
+fn salted_terminate(
+	fixture_type: FixtureType,
+	encumbrance: Encumbrance,
+	value: U256,
+	to_itself: bool,
+) -> (H160, H160, <Test as frame_system::Config>::AccountId) {
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_addr, _, _) = encumbered_same_tx(fixture_type, Encumbrance::None, 1);
+	let salt = [7u8; 32];
+	let addr = create2(&caller_addr, &code, &salted_constructor(), &salt);
+	let account_id = <Test as Config>::AddressMapper::to_account_id(&addr);
+	if !matches!(encumbrance, Encumbrance::None) {
+		encumber(&account_id, encumbrance);
+	}
+	let beneficiary = if to_itself { addr } else { DJANGO_ADDR };
+
+	let result = builder::bare_call(caller_addr)
+		.data(
+			TerminateCaller::createWithSaltAndTerminateCall {
+				salt: salt.into(),
+				value: alloy_core::primitives::U256::from_limbs(value.0),
+				method: METHOD_PRECOMPILE,
+				beneficiary: beneficiary.0.into(),
+			}
+			.abi_encode(),
+		)
+		.build_and_unwrap_result();
+	assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
+	let created =
+		TerminateCaller::createWithSaltAndTerminateCall::abi_decode_returns(&result.data).unwrap();
+	assert_eq!(H160::from_slice(created.as_slice()), addr);
+	assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
+	(caller_addr, addr, account_id)
+}
+
+fn redeploy_with_salt(fixture_type: FixtureType, caller_addr: H160, addr: H160) {
+	Contracts::on_idle(System::block_number(), Weight::MAX);
+	if fixture_type == FixtureType::Resolc {
+		let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+		assert_ok!(<Pallet<Test>>::upload_code(
+			RuntimeOrigin::signed(ALICE.clone()),
+			code,
+			<BalanceOf<Test>>::MAX,
+		));
+	}
+
+	let result = builder::bare_call(caller_addr)
+		.data(
+			TerminateCaller::createWithSaltCall {
+				salt: [7u8; 32].into(),
+				method: METHOD_PRECOMPILE,
+			}
+			.abi_encode(),
+		)
+		.build_and_unwrap_result();
+	assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
+	let created = TerminateCaller::createWithSaltCall::abi_decode_returns(&result.data).unwrap();
+	assert_eq!(H160::from_slice(created.as_slice()), addr);
+	assert!(get_contract_checked(&addr).is_some(), "contract must be deployed");
+}
+
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn redeploy_onto_leftover_account(fixture_type: FixtureType) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, Encumbrance::Lock(1));
-		assert!(!call_terminate(addr, METHOD_PRECOMPILE).did_revert());
-		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
+		let (caller_addr, addr, account_id) =
+			salted_terminate(fixture_type, Encumbrance::Lock(1), U256::zero(), false);
 		assert_eq!(Balances::total_balance(&account_id), Contracts::min_balance());
 
-		// The deletion queue has to clear the old contract's deposit bookkeeping first.
-		Contracts::on_idle(System::block_number(), Weight::MAX);
+		redeploy_with_salt(fixture_type, caller_addr, addr);
 
-		let redeployed = builder::bare_instantiate(Code::Upload(code))
-			.constructor_data(terminate_constructor(true, METHOD_PRECOMPILE))
-			.build_and_unwrap_contract();
-
-		assert_eq!(redeployed.addr, addr);
 		let result = builder::bare_call(addr)
-			.data(TerminateCombined::echoCall { value: 7.try_into().unwrap() }.abi_encode())
+			.data(Terminate::echoCall { value: 7.try_into().unwrap() }.abi_encode())
 			.build_and_unwrap_result();
 		assert!(!result.did_revert());
-		let echoed = TerminateCombined::echoCall::abi_decode_returns(&result.data).unwrap();
+		let echoed = Terminate::echoCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(echoed, alloy_core::primitives::U256::from(7));
 	});
 }
 
-/// A contract that terminates to itself with nothing but dust above the ED leaves the ED and the
-/// dust on the account. A contract deployed to the same address later takes over both, without
-/// minting another ED.
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn redeploy_onto_leftover_dust(fixture_type: FixtureType) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, Encumbrance::None);
-		set_balance_with_dust(&addr, BalanceWithDust::new_unchecked::<Test>(0, DUST));
-		let result = builder::bare_call(addr)
-			.data(
-				TerminateCombined::terminateCall {
-					method: METHOD_PRECOMPILE,
-					beneficiary: addr.0.into(),
-				}
-				.abi_encode(),
-			)
-			.build_and_unwrap_result();
-		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
-		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
+		let (caller_addr, addr, account_id) =
+			salted_terminate(fixture_type, Encumbrance::None, evm_value(0, DUST), true);
 		assert_eq!(Balances::total_balance(&account_id), Contracts::min_balance());
 		assert_eq!(AccountInfoOf::<Test>::get(addr), leftover_account_info(DUST));
 
-		// The deletion queue has to clear the old contract's deposit bookkeeping first.
-		Contracts::on_idle(System::block_number(), Weight::MAX);
+		redeploy_with_salt(fixture_type, caller_addr, addr);
 
-		let redeployed = builder::bare_instantiate(Code::Upload(code))
-			.constructor_data(terminate_constructor(true, METHOD_PRECOMPILE))
-			.build_and_unwrap_contract();
-
-		assert_eq!(redeployed.addr, addr);
-		assert!(get_contract_checked(&addr).is_some(), "contract must be deployed");
 		assert_eq!(
 			Pallet::<Test>::evm_balance(&addr),
 			evm_value(0, DUST),
@@ -1278,17 +1210,10 @@ fn burned(before: u128) -> u128 {
 	get_balance(&BurnDestination::get()) - before
 }
 
-/// `System.terminate` with the contract itself as the beneficiary deletes the contract and leaves
-/// its balance on the account, including funds that arrive after the call, as in EIP-8246.
-/// Nothing is burned through `OnBurn`. The ED is 50. With a zero balance the ED is burned and the
-/// account is reaped. With any other balance the ED stays with it, so the balance of the address
-/// does not change apart from the late funds. This includes a balance that is not a multiple of
-/// the native-to-EVM ratio, whose dust stays as well, also when it is all there is above the ED.
-/// Under a lock of 500 the ED stays as well.
 #[test_matrix(
 	[FixtureType::Solc, FixtureType::Resolc],
 	[
-		(Encumbrance::None, 0, 0, 0, 0),
+		(Encumbrance::None, 0, 0, 0, 50),
 		(Encumbrance::None, 43, 0, 0, 50 + 43),
 		(Encumbrance::None, 43, 7, 0, 50 + 50),
 		(Encumbrance::None, 57, 0, 0, 50 + 57),
@@ -1302,23 +1227,14 @@ fn precompile_terminate_to_itself_keeps_balance(
 	fixture_type: FixtureType,
 	(encumbrance, spendable, late, dust, left): (Encumbrance, u128, u128, u32, u128),
 ) {
-	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	ExtBuilder::default().existential_deposit(50).build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, encumbrance);
+		let (caller_addr, addr, account_id) = encumbered_same_tx(fixture_type, encumbrance, late);
 		set_balance_with_dust(&addr, BalanceWithDust::new_unchecked::<Test>(spendable, dust));
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
-		let Contract { addr: caller_addr, .. } =
-			builder::bare_instantiate(Code::Upload(caller_code))
-				.native_value(late)
-				.build_and_unwrap_contract();
 		let burned_before = fund_burn_destination();
-		let alice_before = get_balance(&ALICE);
 
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCaller::sendFundsAfterTerminateCall {
-					terminate_addr: addr.0.into(),
+				TerminateCaller::sendFundsAfterTerminateAndCreateCall {
 					value: alloy_core::primitives::U256::from_limbs(
 						Pallet::<Test>::convert_native_to_evm(late).0,
 					),
@@ -1329,7 +1245,6 @@ fn precompile_terminate_to_itself_keeps_balance(
 			)
 			.build_and_unwrap_result();
 
-		// The lock pins more than the ED, so the contract sees only what is left above the lock.
 		let seen = match encumbrance {
 			Encumbrance::Lock(lock) => left - lock,
 			_ => spendable + late,
@@ -1341,11 +1256,7 @@ fn precompile_terminate_to_itself_keeps_balance(
 		assert_eq!(System::account_exists(&account_id), left != 0, "reaped only when empty");
 		assert_eq!(Pallet::<Test>::evm_balance(&addr), evm_value(seen, dust), "balance of addr");
 		assert_eq!(AccountInfoOf::<Test>::get(addr), leftover_account_info(dust));
-		assert_eq!(
-			get_balance(&ALICE) - alice_before,
-			deposit + code_deposit,
-			"origin must get the storage deposit back",
-		);
+		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), 0);
 	});
 }
 
@@ -1363,9 +1274,8 @@ fn same_tx_terminate_to_itself_keeps_balance(
 	method: u8,
 	(value, dust): (u128, u32),
 ) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
-	let (caller_code, _) =
-		compile_module_with_type("TerminateCombinedCaller", fixture_type).unwrap();
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
 		if fixture_type == FixtureType::Resolc {
@@ -1387,7 +1297,7 @@ fn same_tx_terminate_to_itself_keeps_balance(
 
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCombinedCaller::createAndTerminateCall {
+				TerminateCaller::createAndTerminateCall {
 					value: alloy_core::primitives::U256::from_limbs(evm_value(value, dust).0),
 					method,
 					beneficiary: addr.0.into(),
@@ -1399,8 +1309,7 @@ fn same_tx_terminate_to_itself_keeps_balance(
 		let left = if value == 0 && dust == 0 { 0 } else { Contracts::min_balance() + value };
 		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
 		let created =
-			TerminateCombinedCaller::createAndTerminateCall::abi_decode_returns(&result.data)
-				.unwrap();
+			TerminateCaller::createAndTerminateCall::abi_decode_returns(&result.data).unwrap();
 		assert_eq!(H160::from_slice(created.as_slice()), addr);
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
 		assert_eq!(burned(burned_before), 0, "nothing is burned");
@@ -1424,11 +1333,8 @@ fn syscall_pre_existing_to_itself_changes_nothing(fixture_type: FixtureType) {
 
 		let result = builder::bare_call(addr)
 			.data(
-				TerminateCombined::terminateCall {
-					method: METHOD_SYSCALL,
-					beneficiary: addr.0.into(),
-				}
-				.abi_encode(),
+				Terminate::terminateCall { method: METHOD_SYSCALL, beneficiary: addr.0.into() }
+					.abi_encode(),
 			)
 			.build_and_unwrap_result();
 
@@ -1440,29 +1346,16 @@ fn syscall_pre_existing_to_itself_changes_nothing(fixture_type: FixtureType) {
 	});
 }
 
-/// A contract terminated twice in one transaction sends the funds that arrive afterwards to the
-/// beneficiary it named last. A pre-existing contract calls `System.terminate` with `DJANGO` and
-/// runs `SELFDESTRUCT` with itself as the beneficiary, in either order, and then receives late
-/// funds. They stay on the account with the ED if it named itself last, as in EIP-8246, and go to
-/// `DJANGO` otherwise. Either way the contract is deleted and its deposit is refunded once.
 #[test_matrix([FixtureType::Solc, FixtureType::Resolc], [false, true])]
 fn terminate_twice_late_funds_stay_or_go_to_last_beneficiary(
 	fixture_type: FixtureType,
 	itself_last: bool,
 ) {
-	let (caller_code, _) =
-		compile_module_with_type("TerminateCombinedCaller", fixture_type).unwrap();
 	let late = 7;
 	ExtBuilder::default().build().execute_with(|| {
-		let Contract { addr, account_id } = encumbered_contract(fixture_type, Encumbrance::None);
-		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
-		let Contract { addr: caller_addr, .. } =
-			builder::bare_instantiate(Code::Upload(caller_code))
-				.native_value(late)
-				.build_and_unwrap_contract();
+		let (caller_addr, addr, account_id) =
+			encumbered_same_tx(fixture_type, Encumbrance::None, late);
 		let burned_before = fund_burn_destination();
-		let alice_before = get_balance(&ALICE);
 		let django_before = get_balance(&DJANGO);
 
 		let to_django = (METHOD_PRECOMPILE, DJANGO_ADDR.0.into());
@@ -1471,8 +1364,7 @@ fn terminate_twice_late_funds_stay_or_go_to_last_beneficiary(
 			if itself_last { (to_django, to_itself) } else { (to_itself, to_django) };
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCombinedCaller::terminateTwiceAndSendFundsCall {
-					terminate_addr: addr.0.into(),
+				TerminateCaller::createTerminateTwiceAndSendFundsCall {
 					value: alloy_core::primitives::U256::from_limbs(
 						Pallet::<Test>::convert_native_to_evm(late).0,
 					),
@@ -1486,66 +1378,32 @@ fn terminate_twice_late_funds_stay_or_go_to_last_beneficiary(
 			.build_and_unwrap_result();
 
 		let ed = Contracts::min_balance();
+		// The account existed before the constructor ran, so its ED was not paid in this
+		// transaction and stays on the account.
 		let (to_beneficiary, left, seen) =
-			if itself_last { (SPENDABLE, ed + late, late) } else { (SPENDABLE + late, 0, 0) };
+			if itself_last { (SPENDABLE, ed + late, late) } else { (SPENDABLE + late, ed, 0) };
 		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
 		assert_eq!(get_balance(&DJANGO) - django_before, to_beneficiary, "beneficiary payout");
 		assert_eq!(burned(burned_before), 0, "nothing is burned");
 		assert_eq!(Balances::total_balance(&account_id), left, "balance left on the account");
 		assert_eq!(Pallet::<Test>::evm_balance(&addr), evm_value(seen, 0), "balance of addr");
-		assert_eq!(
-			get_balance(&ALICE) - alice_before,
-			deposit + code_deposit,
-			"origin must get the storage deposit back once",
-		);
+		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), 0);
 	});
 }
 
-/// Only the first `System.terminate` of a contract refunds its storage deposit. Terminating it
-/// twice in one call must still report that refund once.
-#[test_case(FixtureType::Solc)]
-#[test_case(FixtureType::Resolc)]
-fn precompile_terminate_twice_reports_refund_once(fixture_type: FixtureType) {
-	let storage_deposit = |data: Vec<u8>| {
-		ExtBuilder::default().build().execute_with(|| {
-			let Contract { addr, .. } = encumbered_contract(fixture_type, Encumbrance::None);
-			let result = builder::bare_call(addr).data(data).build();
-			assert!(!result.result.unwrap().did_revert());
-			result.storage_deposit
-		})
-	};
-
-	let once = storage_deposit(
-		TerminateCombined::terminateCall {
-			method: METHOD_PRECOMPILE,
-			beneficiary: DJANGO_ADDR.0.into(),
-		}
-		.abi_encode(),
-	);
-	let twice = storage_deposit(
-		TerminateCombined::terminateTwiceCall { beneficiary: DJANGO_ADDR.0.into() }.abi_encode(),
-	);
-
-	assert!(matches!(once, StorageDeposit::Refund(amount) if amount > 0), "{once:?}");
-	assert_eq!(twice, once);
-}
-
 fn terminate_then_selfdestruct(via_delegate_call: bool) -> Vec<u8> {
-	TerminateCombined::terminateThenSelfdestructCall {
+	Terminate::terminateThenSelfdestructCall {
 		beneficiary: DJANGO_ADDR.0.into(),
 		viaDelegateCall: via_delegate_call,
 	}
 	.abi_encode()
 }
 
-/// Call the pre-existing contract from [`encumbered_contract`] with `data`, which terminates it,
-/// and check that it is deleted and its storage deposit is refunded exactly once.
 fn terminate_pre_existing(fixture_type: FixtureType, data: Vec<u8>) {
 	ExtBuilder::default().build().execute_with(|| {
 		let Contract { addr, account_id } = encumbered_contract(fixture_type, Encumbrance::None);
 		let deposit = get_balance_on_hold(&storage_hold(), &account_id);
-		let code_deposit = get_code_deposit(&get_contract(&addr).code_hash);
 		let alice_before = get_balance(&ALICE);
 		let django_before = get_balance(&DJANGO);
 
@@ -1553,23 +1411,15 @@ fn terminate_pre_existing(fixture_type: FixtureType, data: Vec<u8>) {
 		let output = result.result.unwrap();
 
 		assert!(!output.did_revert(), "terminate must succeed: {}", decode_error(&output.data));
-		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
+		assert!(get_contract_checked(&addr).is_some(), "contract must stay");
 		assert_eq!(get_balance(&DJANGO) - django_before, SPENDABLE, "beneficiary payout");
-		assert_eq!(
-			get_balance(&ALICE) - alice_before,
-			deposit + code_deposit,
-			"origin must get the storage deposit back once",
-		);
-		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), 0);
-		assert_eq!(Balances::total_balance(&account_id), 0, "nothing is left on the account");
-		assert_eq!(result.storage_deposit, StorageDeposit::Refund(deposit));
+		assert_eq!(get_balance(&ALICE), alice_before);
+		assert_eq!(get_balance_on_hold(&storage_hold(), &account_id), deposit);
+		assert_eq!(Balances::total_balance(&account_id), Contracts::min_balance() + deposit);
+		assert_eq!(result.storage_deposit, StorageDeposit::Charge(0));
 	})
 }
 
-/// `System.terminate` followed by `SELFDESTRUCT` deletes a pre-existing contract, whether the
-/// `SELFDESTRUCT` runs in the same frame or in a delegate call. The `SELFDESTRUCT` must not turn
-/// the termination into one that only applies to a contract created in the same transaction: the
-/// deposit was already refunded when `System.terminate` was called.
 #[test_matrix([FixtureType::Solc, FixtureType::Resolc], [false, true])]
 fn precompile_terminate_then_syscall_pre_existing(
 	fixture_type: FixtureType,
@@ -1578,17 +1428,12 @@ fn precompile_terminate_then_syscall_pre_existing(
 	terminate_pre_existing(fixture_type, terminate_then_selfdestruct(via_delegate_call));
 }
 
-/// `SELFDESTRUCT` in a delegate call followed by `System.terminate` deletes a pre-existing
-/// contract. The `SELFDESTRUCT` schedules a termination that only applies to a contract created in
-/// the same transaction. The later `System.terminate` makes it unconditional and refunds the
-/// deposit once.
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn syscall_then_precompile_terminate_pre_existing(fixture_type: FixtureType) {
 	terminate_pre_existing(
 		fixture_type,
-		TerminateCombined::selfdestructThenTerminateCall { beneficiary: DJANGO_ADDR.0.into() }
-			.abi_encode(),
+		Terminate::selfdestructThenTerminateCall { beneficiary: DJANGO_ADDR.0.into() }.abi_encode(),
 	);
 }
 
@@ -1596,9 +1441,8 @@ fn syscall_then_precompile_terminate_pre_existing(fixture_type: FixtureType) {
 /// transaction, with the same balances and storage deposit as `System.terminate` alone.
 #[test_matrix([FixtureType::Solc, FixtureType::Resolc], [false, true])]
 fn precompile_terminate_then_syscall_same_tx(fixture_type: FixtureType, via_delegate_call: bool) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
-	let (caller_code, _) =
-		compile_module_with_type("TerminateCombinedCaller", fixture_type).unwrap();
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	let value = alloy_core::primitives::U256::from_limbs(
 		Pallet::<Test>::convert_native_to_evm(SPENDABLE).0,
 	);
@@ -1626,8 +1470,7 @@ fn precompile_terminate_then_syscall_same_tx(fixture_type: FixtureType, via_dele
 
 			assert!(!output.did_revert(), "terminate must succeed: {}", decode_error(&output.data));
 			let created =
-				TerminateCombinedCaller::createAndTerminateCall::abi_decode_returns(&output.data)
-					.unwrap();
+				TerminateCaller::createAndTerminateCall::abi_decode_returns(&output.data).unwrap();
 			let addr = H160::from_slice(created.as_slice());
 			let account_id = <Test as Config>::AddressMapper::to_account_id(&addr);
 			assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
@@ -1639,7 +1482,7 @@ fn precompile_terminate_then_syscall_same_tx(fixture_type: FixtureType, via_dele
 	};
 
 	let once = terminate(
-		TerminateCombinedCaller::createAndTerminateCall {
+		TerminateCaller::createAndTerminateCall {
 			value,
 			method: METHOD_PRECOMPILE,
 			beneficiary: DJANGO_ADDR.0.into(),
@@ -1647,7 +1490,7 @@ fn precompile_terminate_then_syscall_same_tx(fixture_type: FixtureType, via_dele
 		.abi_encode(),
 	);
 	let then_syscall = terminate(
-		TerminateCombinedCaller::createAndTerminateThenSelfdestructCall {
+		TerminateCaller::createAndTerminateThenSelfdestructCall {
 			value,
 			beneficiary: DJANGO_ADDR.0.into(),
 			viaDelegateCall: via_delegate_call,
@@ -1668,7 +1511,7 @@ fn code_infos() -> alloc::collections::BTreeMap<H256, u64> {
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn syscall_in_top_level_constructor_deletes_contract(fixture_type: FixtureType) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
 		let _ = <Test as Config>::Currency::set_balance(&DJANGO, 1_000_000);
@@ -1703,9 +1546,8 @@ fn syscall_in_top_level_constructor_deletes_contract(fixture_type: FixtureType) 
 #[test_case(FixtureType::Solc)]
 #[test_case(FixtureType::Resolc)]
 fn syscall_in_nested_constructor_deletes_contract(fixture_type: FixtureType) {
-	let (code, _) = compile_module_with_type("TerminateCombined", fixture_type).unwrap();
-	let (caller_code, _) =
-		compile_module_with_type("TerminateCombinedCaller", fixture_type).unwrap();
+	let (code, _) = compile_module_with_type("Terminate", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("TerminateCaller", fixture_type).unwrap();
 	ExtBuilder::default().build().execute_with(|| {
 		let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
 		let _ = <Test as Config>::Currency::set_balance(&DJANGO, 1_000_000);
@@ -1728,7 +1570,7 @@ fn syscall_in_nested_constructor_deletes_contract(fixture_type: FixtureType) {
 
 		let result = builder::bare_call(caller_addr)
 			.data(
-				TerminateCombinedCaller::createAndSelfdestructInConstructorCall {
+				TerminateCaller::createAndSelfdestructInConstructorCall {
 					value: alloy_core::primitives::U256::from_limbs(
 						Pallet::<Test>::convert_native_to_evm(SPENDABLE).0,
 					),
@@ -1739,11 +1581,10 @@ fn syscall_in_nested_constructor_deletes_contract(fixture_type: FixtureType) {
 			.build_and_unwrap_result();
 
 		assert!(!result.did_revert(), "call must succeed: {}", decode_error(&result.data));
-		let created =
-			TerminateCombinedCaller::createAndSelfdestructInConstructorCall::abi_decode_returns(
-				&result.data,
-			)
-			.unwrap();
+		let created = TerminateCaller::createAndSelfdestructInConstructorCall::abi_decode_returns(
+			&result.data,
+		)
+		.unwrap();
 		let addr = H160::from_slice(created.as_slice());
 		let account_id = <Test as Config>::AddressMapper::to_account_id(&addr);
 		assert!(get_contract_checked(&addr).is_none(), "contract must be deleted");
@@ -1751,5 +1592,420 @@ fn syscall_in_nested_constructor_deletes_contract(fixture_type: FixtureType) {
 		assert_eq!(Balances::total_balance(&account_id), 0, "nothing is left on the account");
 		assert_eq!(code_infos(), code_infos_before, "no code reference stays behind");
 		assert_eq!(get_balance(&ALICE), alice_before, "origin must get every deposit back");
+	});
+}
+
+/// How `RedeployFactory` deploys its child.
+enum ChildCreation {
+	/// CREATE2 with a fixed salt.
+	Create2,
+	/// CREATE1.
+	Create1,
+}
+
+/// `RedeployFactory` and `RedeployChild` compiled for one backend.
+struct Redeploy {
+	factory_code: Vec<u8>,
+	child_code: Vec<u8>,
+	fixture_type: FixtureType,
+	creation: ChildCreation,
+}
+
+impl Redeploy {
+	fn compile(fixture_type: FixtureType, creation: ChildCreation) -> Self {
+		let (factory_code, _) = compile_module_with_type("RedeployFactory", fixture_type).unwrap();
+		let (child_code, _) = compile_module_with_type("RedeployChild", fixture_type).unwrap();
+		Self { factory_code, child_code, fixture_type, creation }
+	}
+
+	/// Calls that upload `codes` for PVM, which needs the code of a contract uploaded before
+	/// another contract can create it. Deleting the last contract that uses a code removes it
+	/// again, so every redeployment uploads it again. Returns no calls for EVM.
+	fn pvm_uploads(&self, codes: &[&Vec<u8>]) -> Vec<RuntimeCall> {
+		if self.fixture_type != FixtureType::Resolc {
+			return vec![];
+		}
+		codes
+			.iter()
+			.map(|code| {
+				RuntimeCall::Contracts(crate::Call::upload_code {
+					code: code.to_vec(),
+					storage_deposit_limit: deposit_limit::<Test>(),
+				})
+			})
+			.collect()
+	}
+
+	/// Deploys the factory and lets it deploy one child.
+	fn deploy(&self) -> (Contract<Test>, H160) {
+		let factory = builder::bare_instantiate(Code::Upload(self.factory_code.clone()))
+			.build_and_unwrap_contract();
+		let uploads = self.pvm_uploads(&[&self.child_code]);
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			uploads.into_iter().map(Into::into).collect()
+		));
+		let child = match self.creation {
+			ChildCreation::Create2 => {
+				let data = RedeployFactory::deployChildCall {}.abi_encode();
+				let result = call_ok(factory.addr, data);
+				RedeployFactory::deployChildCall::abi_decode_returns(&result.data).unwrap()
+			},
+			ChildCreation::Create1 => {
+				let data = RedeployFactory::deployChildCreate1Call {}.abi_encode();
+				let result = call_ok(factory.addr, data);
+				RedeployFactory::deployChildCreate1Call::abi_decode_returns(&result.data).unwrap()
+			},
+		};
+		(factory, H160::from_slice(child.as_slice()))
+	}
+}
+
+/// Calls `dest` from ALICE and asserts that the call did not revert.
+fn call_ok(dest: H160, data: Vec<u8>) -> ExecReturnValue {
+	let result = BareCallBuilder::<Test>::bare_call(RuntimeOrigin::signed(ALICE), dest)
+		.data(data)
+		.build_and_unwrap_result();
+	assert!(!result.did_revert(), "call to {dest:?} reverted: {}", decode_error(&result.data));
+	result
+}
+
+/// A storage slot of `RedeployChild`.
+enum Slot {
+	Value,
+	Other,
+}
+
+/// Stores `value` in `slot` of `child`.
+fn set(child: H160, slot: Slot, value: u64) {
+	let new_value = alloy_core::primitives::U256::from(value);
+	let data = match slot {
+		Slot::Value => RedeployChild::setValueCall { newValue: new_value }.abi_encode(),
+		Slot::Other => RedeployChild::setOtherCall { newValue: new_value }.abi_encode(),
+	};
+	call_ok(child, data);
+}
+
+/// Reads `slot` of `child`.
+fn get(child: H160, slot: Slot) -> u64 {
+	let value = match slot {
+		Slot::Value => {
+			let result = call_ok(child, RedeployChild::valueCall {}.abi_encode());
+			RedeployChild::valueCall::abi_decode_returns(&result.data)
+		},
+		Slot::Other => {
+			let result = call_ok(child, RedeployChild::otherCall {}.abi_encode());
+			RedeployChild::otherCall::abi_decode_returns(&result.data)
+		},
+	};
+	value.unwrap().to::<u64>()
+}
+
+/// Asserts that the contract at `child` does not use the trie of a contract in the deletion queue.
+fn assert_trie_not_queued(child: H160) {
+	let trie_id = get_contract(&child).trie_id;
+	let queued: Vec<_> = DeletionQueue::<Test>::iter().map(|(_, item)| item.trie_id).collect();
+	assert!(!queued.is_empty(), "the terminated child is still queued");
+	assert!(!queued.contains(&trie_id), "the new child has its own trie");
+}
+
+/// Terminates the child and then the factory.
+fn terminate_child_and_factory(factory: &Contract<Test>, child: H160) {
+	let beneficiary = DJANGO_ADDR.0.into();
+	call_ok(child, RedeployChild::terminateCall { beneficiary }.abi_encode());
+	assert!(get_contract_checked(&child).is_none(), "child must be deleted");
+	call_ok(factory.addr, RedeployFactory::terminateCall { beneficiary }.abi_encode());
+
+	let child_account = <Test as Config>::AddressMapper::to_account_id(&child);
+	assert!(get_contract_checked(&factory.addr).is_none(), "factory must be deleted");
+	assert!(!System::account_exists(&factory.account_id), "factory account is reaped");
+	assert_eq!(DeletionQueue::<Test>::iter().count(), 2, "both tries are queued");
+	assert_eq!(NativeDepositOf::<Test>::iter_prefix(&factory.account_id).count(), 0);
+	assert_eq!(NativeDepositOf::<Test>::iter_prefix(&child_account).count(), 0);
+}
+
+/// Storage deposit held on `account`, native and PGAS combined.
+fn deposit_held(account: &AccountId32) -> u128 {
+	<<Test as Config>::Deposit as Deposit<Test>>::total_on_hold(
+		HoldReason::StorageDepositReserve,
+		account,
+	)
+}
+
+/// Runs `test` with ALICE funded in native currency and PGAS.
+fn with_pgas_funded_alice(test: impl FnOnce()) {
+	ExtBuilder::default()
+		.with_pgas_balances(vec![(ALICE, 1_000_000_000_000)])
+		.build()
+		.execute_with(|| {
+			let _ = <Test as Config>::Currency::set_balance(&ALICE, 100_000_000_000);
+			test();
+		});
+}
+
+/// A contract created at the address of a terminated contract gets its own trie and starts with
+/// empty storage.
+#[test_matrix(
+	[FixtureType::Solc, FixtureType::Resolc],
+	[ChildCreation::Create2, ChildCreation::Create1]
+)]
+#[ignore = "contracts from earlier transactions cannot be terminated, see #13689"]
+fn redeployed_child_does_not_share_storage_with_queued_child(
+	fixture_type: FixtureType,
+	creation: ChildCreation,
+) {
+	let fixture = Redeploy::compile(fixture_type, creation);
+	with_pgas_funded_alice(|| {
+		let (factory, child) = fixture.deploy();
+		set(child, Slot::Value, 42);
+		assert_eq!(get(child, Slot::Value), 42);
+		terminate_child_and_factory(&factory, child);
+
+		let (new_factory, new_child) = fixture.deploy();
+		assert_eq!(new_factory.addr, factory.addr);
+		assert_eq!(new_child, child);
+		assert_trie_not_queued(new_child);
+		assert_eq!(get(new_child, Slot::Value), 0, "the new child starts with empty storage");
+	});
+}
+
+/// A contract created at the address of a terminated contract keeps its storage when the deletion
+/// queue runs.
+#[test_matrix(
+	[FixtureType::Solc, FixtureType::Resolc],
+	[ChildCreation::Create2, ChildCreation::Create1]
+)]
+#[ignore = "contracts from earlier transactions cannot be terminated, see #13689"]
+fn draining_queued_child_keeps_storage_of_redeployed_child(
+	fixture_type: FixtureType,
+	creation: ChildCreation,
+) {
+	let fixture = Redeploy::compile(fixture_type, creation);
+	with_pgas_funded_alice(|| {
+		let (factory, child) = fixture.deploy();
+		set(child, Slot::Value, 42);
+		let old_trie = get_contract(&child).child_trie_info();
+		terminate_child_and_factory(&factory, child);
+		let (_, new_child) = fixture.deploy();
+		assert_eq!(new_child, child);
+
+		let first_key = || sp_io::default_child_storage::next_key(old_trie.storage_key(), &[]);
+		assert!(first_key().is_some(), "the queued child's trie holds its storage");
+		set(new_child, Slot::Other, 7);
+		Contracts::on_idle(System::block_number(), Weight::MAX);
+		assert_eq!(DeletionQueue::<Test>::iter().count(), 0, "deletion queue drained");
+		assert_eq!(first_key(), None, "the queued child's trie is empty");
+		assert_eq!(get(new_child, Slot::Other), 7, "the new child keeps its storage");
+		assert_eq!(get(new_child, Slot::Value), 0, "the new child does not see the old value");
+	});
+}
+
+/// A contract created at the address of a terminated contract is charged for what it writes, the
+/// same as the original contract, and its storage counters record it.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+#[ignore = "contracts from earlier transactions cannot be terminated, see #13689"]
+fn redeployed_child_pays_deposit_for_storage_it_writes(fixture_type: FixtureType) {
+	let fixture = Redeploy::compile(fixture_type, ChildCreation::Create2);
+	with_pgas_funded_alice(|| {
+		let (factory, child) = fixture.deploy();
+		let child_account = <Test as Config>::AddressMapper::to_account_id(&child);
+		let held_before = deposit_held(&child_account);
+		set(child, Slot::Value, 42);
+		let paid = deposit_held(&child_account) - held_before;
+		assert!(paid > 0, "writing a new slot charges a deposit");
+		let info = get_contract(&child);
+		terminate_child_and_factory(&factory, child);
+
+		let (_, new_child) = fixture.deploy();
+		assert_eq!(new_child, child);
+		let held_before = deposit_held(&child_account);
+		set(new_child, Slot::Value, 7);
+		let new_info = get_contract(&new_child);
+		assert_eq!(
+			(
+				deposit_held(&child_account) - held_before,
+				new_info.storage_bytes,
+				new_info.storage_items,
+			),
+			(paid, info.storage_bytes, info.storage_items),
+			"deposit charged and (bytes, items) recorded for the first write of the new child",
+		);
+	});
+}
+
+/// Writing zero to an empty slot of a contract created at the address of a terminated contract
+/// changes neither its deposit nor its storage counters.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+#[ignore = "contracts from earlier transactions cannot be terminated, see #13689"]
+fn redeployed_child_does_not_refund_storage_of_queued_child(fixture_type: FixtureType) {
+	let fixture = Redeploy::compile(fixture_type, ChildCreation::Create2);
+	with_pgas_funded_alice(|| {
+		let (factory, child) = fixture.deploy();
+		set(child, Slot::Value, 42);
+		terminate_child_and_factory(&factory, child);
+		let (_, new_child) = fixture.deploy();
+		assert_eq!(new_child, child);
+		let child_account = <Test as Config>::AddressMapper::to_account_id(&child);
+
+		set(new_child, Slot::Other, 5);
+		let held_before = deposit_held(&child_account);
+		let info_before = get_contract(&new_child);
+		let alice_pgas_before = Assets::balance(PGAS_ASSET_ID, &ALICE);
+
+		set(new_child, Slot::Value, 0);
+		let info_after = get_contract(&new_child);
+		assert_eq!(
+			(
+				deposit_held(&child_account),
+				info_after.extra_deposit(),
+				info_after.storage_items,
+				Assets::balance(PGAS_ASSET_ID, &ALICE),
+			),
+			(held_before, info_before.extra_deposit(), 1, alice_pgas_before),
+			"(deposit held, extra deposit, storage items, ALICE PGAS) after clearing an empty slot",
+		);
+		assert_eq!(get(new_child, Slot::Other), 5);
+	});
+}
+
+/// A contract created at the address of a contract terminated earlier in the same extrinsic gets
+/// its own trie and starts with empty storage.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+#[ignore = "contracts from earlier transactions cannot be terminated, see #13689"]
+fn child_redeployed_in_same_batch_does_not_share_storage(fixture_type: FixtureType) {
+	let fixture = Redeploy::compile(fixture_type, ChildCreation::Create2);
+	with_pgas_funded_alice(|| {
+		let (factory, child) = fixture.deploy();
+		set(child, Slot::Value, 42);
+
+		let call = |dest: H160, data: Vec<u8>| {
+			RuntimeCall::Contracts(crate::Call::call {
+				dest,
+				value: 0,
+				weight_limit: WEIGHT_LIMIT,
+				storage_deposit_limit: deposit_limit::<Test>(),
+				data,
+			})
+		};
+		let beneficiary = DJANGO_ADDR.0.into();
+		let mut calls = vec![
+			call(child, RedeployChild::terminateCall { beneficiary }.abi_encode()),
+			call(factory.addr, RedeployFactory::terminateCall { beneficiary }.abi_encode()),
+		];
+		calls.extend(fixture.pvm_uploads(&[&fixture.child_code]));
+		calls.push(RuntimeCall::Contracts(crate::Call::instantiate_with_code {
+			value: 0,
+			weight_limit: WEIGHT_LIMIT,
+			storage_deposit_limit: deposit_limit::<Test>(),
+			code: fixture.factory_code.clone(),
+			data: vec![],
+			salt: Some([0; 32]),
+		}));
+		calls.push(call(factory.addr, RedeployFactory::deployChildCall {}.abi_encode()));
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			calls.into_iter().map(Into::into).collect()
+		));
+
+		assert!(get_contract_checked(&factory.addr).is_some(), "factory deployed again");
+		assert_eq!(DeletionQueue::<Test>::iter().count(), 2, "both tries are queued");
+		assert_trie_not_queued(child);
+		assert_eq!(get(child, Slot::Value), 0, "the new child starts with empty storage");
+	});
+}
+
+/// A contract created at the address of a contract deleted by `SELFDESTRUCT` in an earlier
+/// transaction gets its own trie and starts with empty storage.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn child_recreated_after_same_tx_selfdestruct_does_not_share_storage(fixture_type: FixtureType) {
+	let fixture = Redeploy::compile(fixture_type, ChildCreation::Create2);
+	let (deployer_code, _) = compile_module_with_type("RedeployDeployer", fixture_type).unwrap();
+	with_pgas_funded_alice(|| {
+		let upload_factory_and_child = || {
+			let uploads = fixture.pvm_uploads(&[&fixture.factory_code, &fixture.child_code]);
+			assert_ok!(Utility::batch_all(
+				RuntimeOrigin::signed(ALICE),
+				uploads.into_iter().map(Into::into).collect()
+			));
+		};
+		let deployer = builder::bare_instantiate(Code::Upload(deployer_code))
+			.build_and_unwrap_contract()
+			.addr;
+
+		upload_factory_and_child();
+		let data = RedeployDeployer::createAndDestroyCall {
+			value: alloy_core::primitives::U256::from(42),
+		};
+		let result = call_ok(deployer, data.abi_encode());
+		let created =
+			RedeployDeployer::createAndDestroyCall::abi_decode_returns(&result.data).unwrap();
+		let factory = H160::from_slice(created.factory.as_slice());
+		let child = H160::from_slice(created.child.as_slice());
+		let factory_account = <Test as Config>::AddressMapper::to_account_id(&factory);
+		assert!(get_contract_checked(&factory).is_none(), "factory must be deleted");
+		assert!(get_contract_checked(&child).is_none(), "child must be deleted");
+		assert!(!System::account_exists(&factory_account), "factory account is reaped");
+		assert_eq!(DeletionQueue::<Test>::iter().count(), 2, "both tries are queued");
+
+		upload_factory_and_child();
+		let result = call_ok(deployer, RedeployDeployer::createPairCall {}.abi_encode());
+		let created = RedeployDeployer::createPairCall::abi_decode_returns(&result.data).unwrap();
+		assert_eq!(H160::from_slice(created.factory.as_slice()), factory);
+		assert_eq!(H160::from_slice(created.child.as_slice()), child);
+		assert_trie_not_queued(child);
+		assert_eq!(get(child, Slot::Value), 0, "the new child starts with empty storage");
+	});
+}
+
+/// A precompile with contract info gets a trie id derived from its address and a zero nonce on
+/// its first call. Earlier terminations do not change it.
+#[test_case(FixtureType::Solc)]
+#[test_case(FixtureType::Resolc)]
+fn precompile_trie_id_does_not_depend_on_terminations(fixture_type: FixtureType) {
+	let fixture = Redeploy::compile(fixture_type, ChildCreation::Create2);
+	let (deployer_code, _) = compile_module_with_type("RedeployDeployer", fixture_type).unwrap();
+	let (caller_code, _) = compile_module_with_type("Caller", fixture_type).unwrap();
+	let precompile = H160(WithInfo::<Test>::MATCHER.base_address());
+	with_pgas_funded_alice(|| {
+		let uploads = fixture.pvm_uploads(&[&fixture.factory_code, &fixture.child_code]);
+		assert_ok!(Utility::batch_all(
+			RuntimeOrigin::signed(ALICE),
+			uploads.into_iter().map(Into::into).collect()
+		));
+		let deployer = builder::bare_instantiate(Code::Upload(deployer_code))
+			.build_and_unwrap_contract()
+			.addr;
+		let data = RedeployDeployer::createAndDestroyCall {
+			value: alloy_core::primitives::U256::from(42),
+		};
+		call_ok(deployer, data.abi_encode());
+		assert_eq!(
+			DeletionQueueCounter::<Test>::get().as_test_tuple(),
+			(2, 0),
+			"(insert, delete) counters after both contracts were terminated",
+		);
+		assert!(get_contract_checked(&precompile).is_none(), "precompile has no contract info yet");
+
+		let caller = builder::bare_instantiate(Code::Upload(caller_code))
+			.build_and_unwrap_contract()
+			.addr;
+		let data = Caller::normalCall {
+			_callee: precompile.0.into(),
+			_value: 0,
+			_data: IWithInfo::dummyCall {}.abi_encode().into(),
+			_gas: u64::MAX,
+		};
+		let result = call_ok(caller, data.abi_encode());
+		let result = Caller::normalCall::abi_decode_returns(&result.data).unwrap();
+		assert!(result.success, "the precompile call must succeed");
+
+		let nonce = <Test as frame_system::Config>::Nonce::zero();
+		let expected = ("bcontract_trie_v1", precompile, nonce)
+			.using_encoded(<Test as frame_system::Config>::Hashing::hash);
+		assert_eq!(get_contract(&precompile).trie_id.to_vec(), expected.as_ref().to_vec());
 	});
 }

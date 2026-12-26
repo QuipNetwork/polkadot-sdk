@@ -19,10 +19,14 @@
 
 mod changeset;
 mod offchain;
+mod proof_size_tracker;
 
 use self::changeset::OverlayedChangeSet;
 use crate::{backend::Backend, stats::StateMachineStats, BackendTransaction, DefaultError};
-use alloc::{collections::btree_set::BTreeSet, vec::Vec};
+use alloc::{
+	collections::{btree_set::BTreeSet, BTreeMap},
+	vec::Vec,
+};
 use codec::{Decode, Encode};
 use hash_db::Hasher;
 pub use offchain::OffchainOverlayedChanges;
@@ -46,6 +50,7 @@ use std::{
 };
 
 pub use self::changeset::{AlreadyInRuntime, NoOpenTransaction, NotInRuntime, OverlayedValue};
+pub use proof_size_tracker::DeltaKeyOp;
 
 /// Changes that are made outside of extrinsics are marked with this index;
 pub const NO_EXTRINSIC_INDEX: u32 = 0xffffffff;
@@ -93,13 +98,15 @@ impl Extrinsics {
 /// It allows changes to be modified using nestable transactions.
 pub struct OverlayedChanges<H: Hasher> {
 	/// Top level storage changes.
-	top: OverlayedChangeSet,
+	top: OverlayedChangeSet<H>,
 	/// Child storage changes. The map key is the child storage key without the common prefix.
-	children: Map<StorageKey, (OverlayedChangeSet, ChildInfo)>,
+	children: Map<StorageKey, (OverlayedChangeSet<H>, ChildInfo)>,
 	/// Offchain related changes.
-	offchain: OffchainOverlayedChanges,
+	offchain: OffchainOverlayedChanges<H>,
 	/// Transaction index changes,
 	transaction_index_ops: Vec<IndexOperation>,
+	/// Length of `transaction_index_ops` at the start of each open transaction.
+	transaction_index_ops_checkpoints: Vec<usize>,
 	/// True if extrinsics stats must be collected.
 	collect_extrinsics: bool,
 	/// Collect statistic on this execution.
@@ -117,23 +124,10 @@ impl<H: Hasher> Default for OverlayedChanges<H> {
 			children: Default::default(),
 			offchain: Default::default(),
 			transaction_index_ops: Default::default(),
+			transaction_index_ops_checkpoints: Default::default(),
 			collect_extrinsics: Default::default(),
 			stats: Default::default(),
 			storage_transaction_cache: None,
-		}
-	}
-}
-
-impl<H: Hasher> Clone for OverlayedChanges<H> {
-	fn clone(&self) -> Self {
-		Self {
-			top: self.top.clone(),
-			children: self.children.clone(),
-			offchain: self.offchain.clone(),
-			transaction_index_ops: self.transaction_index_ops.clone(),
-			collect_extrinsics: self.collect_extrinsics,
-			stats: self.stats.clone(),
-			storage_transaction_cache: self.storage_transaction_cache.clone(),
 		}
 	}
 }
@@ -246,21 +240,13 @@ struct StorageTransactionCache<H: Hasher> {
 	transaction_storage_root: H::Out,
 	/// The state version that was used to compute the transaction and the root.
 	state_version: StateVersion,
+	/// The root of every changed child trie, keyed by its storage key.
+	child_roots: BTreeMap<StorageKey, H::Out>,
 }
 
 impl<H: Hasher> StorageTransactionCache<H> {
 	fn into_inner(self) -> (BackendTransaction<H>, H::Out) {
 		(self.transaction, self.transaction_storage_root)
-	}
-}
-
-impl<H: Hasher> Clone for StorageTransactionCache<H> {
-	fn clone(&self) -> Self {
-		Self {
-			transaction: self.transaction.clone(),
-			transaction_storage_root: self.transaction_storage_root,
-			state_version: self.state_version,
-		}
 	}
 }
 
@@ -343,6 +329,21 @@ impl<H: Hasher> OverlayedChanges<H> {
 		self.top.append_storage(key, element, init, extrinsic_index);
 	}
 
+	/// Append a element to storage, init with existing value if first write, and drop the cached
+	/// storage root.
+	///
+	/// Body of [`sp_externalities::Externalities::storage_append_v2`].
+	/// Unlike [`Self::append_storage`], it drops the cache that [`Self::storage_root`] fills.
+	pub fn append_storage_clearing_root_cache(
+		&mut self,
+		key: StorageKey,
+		element: StorageValue,
+		init: impl Fn() -> StorageValue,
+	) {
+		self.mark_dirty();
+		self.append_storage(key, element, init);
+	}
+
 	/// Set a new value for the specified key and child.
 	///
 	/// `None` can be used to delete a value specified by the given key.
@@ -359,15 +360,32 @@ impl<H: Hasher> OverlayedChanges<H> {
 		let extrinsic_index = self.extrinsic_index();
 		let size_write = val.as_ref().map(|x| x.len() as u64).unwrap_or(0);
 		self.stats.tally_write_overlay(size_write);
-		let storage_key = child_info.storage_key().to_vec();
+		let root_key_op = if val.is_some() { DeltaKeyOp::Updated } else { DeltaKeyOp::Deleted };
+		let changeset = self.child_changeset(child_info);
+		changeset.set(key, val, extrinsic_index);
+		self.track_child_root_key(child_info, root_key_op);
+	}
+
+	fn child_changeset(&mut self, child_info: &ChildInfo) -> &mut OverlayedChangeSet<H> {
 		let top = &self.top;
 		let (changeset, info) = self
 			.children
-			.entry(storage_key)
+			.entry(child_info.storage_key().to_vec())
 			.or_insert_with(|| (top.spawn_child(), child_info.clone()));
 		let updatable = info.try_update(child_info);
 		debug_assert!(updatable);
-		changeset.set(key, val, extrinsic_index);
+		changeset
+	}
+
+	/// Marks the root key of a child trie as changed in the main trie.
+	///
+	/// Every child trie stores its root under a key in the main trie, so any change to the child
+	/// changes that key as well. A deletion may leave the child empty, and then the key is removed.
+	/// The tracker cannot know that in advance, so callers pass `Deleted` for every deletion and
+	/// `Updated` only for a write with a value.
+	fn track_child_root_key(&mut self, child_info: &ChildInfo, op: DeltaKeyOp) {
+		self.top
+			.track_storage_root_key(child_info.prefixed_storage_key().into_inner(), op);
 	}
 
 	/// Clear child storage of given storage key.
@@ -377,15 +395,10 @@ impl<H: Hasher> OverlayedChanges<H> {
 		self.mark_dirty();
 
 		let extrinsic_index = self.extrinsic_index();
-		let storage_key = child_info.storage_key().to_vec();
-		let top = &self.top;
-		let (changeset, info) = self
-			.children
-			.entry(storage_key)
-			.or_insert_with(|| (top.spawn_child(), child_info.clone()));
-		let updatable = info.try_update(child_info);
-		debug_assert!(updatable);
-		changeset.clear_where(|_, _| true, extrinsic_index)
+		let changeset = self.child_changeset(child_info);
+		let cleared = changeset.clear_where(|_, _| true, extrinsic_index);
+		self.track_child_root_key(child_info, DeltaKeyOp::Deleted);
+		cleared
 	}
 
 	/// Removes all key-value pairs which keys share the given prefix.
@@ -405,15 +418,10 @@ impl<H: Hasher> OverlayedChanges<H> {
 		self.mark_dirty();
 
 		let extrinsic_index = self.extrinsic_index();
-		let storage_key = child_info.storage_key().to_vec();
-		let top = &self.top;
-		let (changeset, info) = self
-			.children
-			.entry(storage_key)
-			.or_insert_with(|| (top.spawn_child(), child_info.clone()));
-		let updatable = info.try_update(child_info);
-		debug_assert!(updatable);
-		changeset.clear_where(|key, _| key.starts_with(prefix), extrinsic_index)
+		let changeset = self.child_changeset(child_info);
+		let cleared = changeset.clear_where(|key, _| key.starts_with(prefix), extrinsic_index);
+		self.track_child_root_key(child_info, DeltaKeyOp::Deleted);
+		cleared
 	}
 
 	/// Returns the current nesting depth of the transaction stack.
@@ -438,6 +446,7 @@ impl<H: Hasher> OverlayedChanges<H> {
 			changeset.start_transaction();
 		}
 		self.offchain.overlay_mut().start_transaction();
+		self.transaction_index_ops_checkpoints.push(self.transaction_index_ops.len());
 	}
 
 	/// Rollback the last transaction started by `start_transaction`.
@@ -458,6 +467,7 @@ impl<H: Hasher> OverlayedChanges<H> {
 			.overlay_mut()
 			.rollback_transaction_offchain()
 			.expect("Top and offchain changesets are started in lockstep; qed");
+		self.rollback_transaction_index_ops_to_depth(self.top.transaction_depth());
 		Ok(())
 	}
 
@@ -476,6 +486,7 @@ impl<H: Hasher> OverlayedChanges<H> {
 			.overlay_mut()
 			.commit_transaction_offchain()
 			.expect("Top and offchain changesets are started in lockstep; qed");
+		self.transaction_index_ops_checkpoints.pop();
 		Ok(())
 	}
 
@@ -512,7 +523,15 @@ impl<H: Hasher> OverlayedChanges<H> {
 			.overlay_mut()
 			.exit_runtime_offchain()
 			.expect("Top and offchain changesets are started in lockstep; qed");
+		self.rollback_transaction_index_ops_to_depth(self.top.transaction_depth());
 		Ok(())
+	}
+
+	fn rollback_transaction_index_ops_to_depth(&mut self, depth: usize) {
+		let oldest_rolled_back = self.transaction_index_ops_checkpoints.drain(depth..).next();
+		if let Some(ops_len) = oldest_rolled_back {
+			self.transaction_index_ops.truncate(ops_len);
+		}
 	}
 
 	/// Consume all changes (top + children) and return them.
@@ -666,15 +685,49 @@ impl<H: Hasher> OverlayedChanges<H> {
 			.values_mut()
 			.map(|v| (&v.1, v.0.changes_mut().map(|(k, v)| (&k[..], v.value().map(|v| &v[..])))));
 
-		let (root, transaction) = backend.full_storage_root(delta, child_delta, state_version);
+		let (root, transaction, child_roots) =
+			backend.full_storage_root_with_child_roots(delta, child_delta, state_version);
 
 		self.storage_transaction_cache = Some(StorageTransactionCache {
 			transaction,
 			transaction_storage_root: root,
 			state_version,
+			child_roots,
 		});
 
 		(root, false)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn has_estimation_trie(&mut self) -> bool {
+		self.top.estimation_trie_mut().is_some()
+	}
+
+	/// Updates the recorder's proof size by recording trie nodes using `backend` and all changes
+	/// as seen by the current transaction.
+	pub fn record_proof_for_dirty_keys<B: Backend<H>>(
+		&mut self,
+		backend: &B,
+		state_version: StateVersion,
+	) where
+		H::Out: Ord + Encode + codec::Codec,
+	{
+		for (changeset, info) in self.children.values_mut() {
+			let delta_keys = changeset.take_delta();
+			backend.record_proof_for_child_dirty_keys(
+				info,
+				delta_keys.iter().map(|(key, op)| (&key[..], *op)),
+				changeset.estimation_trie_mut(),
+				state_version,
+			);
+		}
+
+		let delta_keys = self.top.take_delta();
+		backend.record_proof_for_dirty_keys(
+			delta_keys.iter().map(|(key, op)| (&key[..], *op)),
+			self.top.estimation_trie_mut(),
+			state_version,
+		);
 	}
 
 	/// Generate the child storage root using `backend` and all child changes
@@ -739,6 +792,50 @@ impl<H: Hasher> OverlayedChanges<H> {
 		Ok((root, false))
 	}
 
+	/// Generate the child storage root using `backend` and all child changes as seen by the
+	/// current transaction, without writing to the main overlay.
+	///
+	/// Returns the child storage root and whether it was already cached.
+	///
+	/// Body of [`sp_externalities::Externalities::child_storage_root_v3`]. Unlike
+	/// [`Self::child_storage_root`], it reuses only the child roots cached by
+	/// [`Self::storage_root`] and never writes the child root key into the main overlay.
+	pub fn child_storage_root_without_overlay_write<B: Backend<H>>(
+		&mut self,
+		child_info: &ChildInfo,
+		backend: &B,
+		state_version: StateVersion,
+	) -> Result<(H::Out, bool), B::Error>
+	where
+		H::Out: Ord + Encode + Decode,
+	{
+		let storage_key = child_info.storage_key();
+		let prefixed_storage_key = child_info.prefixed_storage_key();
+
+		if let Some(root) = self
+			.storage_transaction_cache
+			.as_ref()
+			.filter(|cache| cache.state_version == state_version)
+			.and_then(|cache| cache.child_roots.get(storage_key))
+		{
+			return Ok((*root, true));
+		}
+
+		let root = if let Some((changes, info)) = self.child_changes_mut(storage_key) {
+			let delta = changes.map(|(k, v)| (k.as_ref(), v.value().map(AsRef::as_ref)));
+			backend.child_storage_root(info, delta, state_version).0
+		} else {
+			// empty overlay
+			backend
+				.storage(prefixed_storage_key.as_slice())?
+				.and_then(|k| Decode::decode(&mut &k[..]).ok())
+				// V1 is equivalent to V0 on empty root.
+				.unwrap_or_else(empty_child_trie_root::<LayoutV1<H>>)
+		};
+
+		Ok((root, false))
+	}
+
 	/// Returns an iterator over the keys (in lexicographic order) following `key` (excluding `key`)
 	/// alongside its value.
 	pub fn iter_after(&mut self, key: &[u8]) -> impl Iterator<Item = (&[u8], &mut OverlayedValue)> {
@@ -760,7 +857,7 @@ impl<H: Hasher> OverlayedChanges<H> {
 	}
 
 	/// Read only access ot offchain overlay.
-	pub fn offchain(&self) -> &OffchainOverlayedChanges {
+	pub fn offchain(&self) -> &OffchainOverlayedChanges<H> {
 		&self.offchain
 	}
 
@@ -821,7 +918,9 @@ where
 /// or an owned extension.
 #[cfg(feature = "std")]
 pub enum OverlayedExtension<'a> {
+	/// A mutable reference to an extension owned elsewhere.
 	MutRef(&'a mut Box<dyn Extension>),
+	/// An extension owned by this overlay.
 	Owned(Box<dyn Extension>),
 }
 
@@ -922,7 +1021,7 @@ mod tests {
 	use std::collections::BTreeMap;
 
 	fn assert_extrinsics(
-		overlay: &mut OverlayedChangeSet,
+		overlay: &mut OverlayedChangeSet<Blake2Hasher>,
 		key: impl AsRef<[u8]>,
 		expected: Vec<u32>,
 	) {
@@ -970,14 +1069,14 @@ mod tests {
 		use sp_core::offchain::STORAGE_PREFIX;
 		fn check_offchain_content(
 			state: &OverlayedChanges<Blake2Hasher>,
-			nb_commit: usize,
 			expected: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 		) {
-			let mut state = state.clone();
-			for _ in 0..nb_commit {
-				state.commit_transaction().unwrap();
-			}
-			let offchain_data: Vec<_> = state.offchain_drain_committed().collect();
+			let offchain_data: Vec<_> = state
+				.offchain()
+				.overlay()
+				.changes()
+				.map(|(key, entry)| (key.clone(), entry.value_ref().clone()))
+				.collect();
 			let expected: Vec<_> = expected
 				.into_iter()
 				.map(|(key, value)| {
@@ -995,31 +1094,102 @@ mod tests {
 
 		let key = vec![42, 69, 169, 142];
 
-		check_offchain_content(&overlayed, 0, vec![]);
+		check_offchain_content(&overlayed, vec![]);
 
 		overlayed.start_transaction();
 
 		overlayed.set_offchain_storage(key.as_slice(), Some(&[1, 2, 3][..]));
-		check_offchain_content(&overlayed, 1, vec![(key.clone(), Some(vec![1, 2, 3]))]);
+		check_offchain_content(&overlayed, vec![(key.clone(), Some(vec![1, 2, 3]))]);
 
 		overlayed.commit_transaction().unwrap();
 
-		check_offchain_content(&overlayed, 0, vec![(key.clone(), Some(vec![1, 2, 3]))]);
+		check_offchain_content(&overlayed, vec![(key.clone(), Some(vec![1, 2, 3]))]);
 
 		overlayed.start_transaction();
 
 		overlayed.set_offchain_storage(key.as_slice(), Some(&[][..]));
-		check_offchain_content(&overlayed, 1, vec![(key.clone(), Some(vec![]))]);
+		check_offchain_content(&overlayed, vec![(key.clone(), Some(vec![]))]);
 
 		overlayed.set_offchain_storage(key.as_slice(), None);
-		check_offchain_content(&overlayed, 1, vec![(key.clone(), None)]);
+		check_offchain_content(&overlayed, vec![(key.clone(), None)]);
 
 		overlayed.rollback_transaction().unwrap();
 
-		check_offchain_content(&overlayed, 0, vec![(key.clone(), Some(vec![1, 2, 3]))]);
+		check_offchain_content(&overlayed, vec![(key.clone(), Some(vec![1, 2, 3]))]);
 
 		overlayed.set_offchain_storage(key.as_slice(), None);
-		check_offchain_content(&overlayed, 0, vec![(key.clone(), None)]);
+		check_offchain_content(&overlayed, vec![(key.clone(), None)]);
+	}
+
+	fn add_renew(overlayed: &mut OverlayedChanges<Blake2Hasher>, extrinsic: u32) {
+		overlayed.add_transaction_index(IndexOperation::Renew { extrinsic, hash: vec![] });
+	}
+
+	fn renewed_extrinsics(overlayed: &OverlayedChanges<Blake2Hasher>) -> Vec<u32> {
+		overlayed
+			.transaction_index_ops()
+			.iter()
+			.map(|op| match op {
+				IndexOperation::Renew { extrinsic, .. } => *extrinsic,
+				IndexOperation::Insert { .. } => panic!("only renews are added"),
+			})
+			.collect()
+	}
+
+	// The node indexes whatever these operations name, while the runtime only keeps a record of
+	// it when the dispatch succeeds. An operation outliving a rollback makes the two disagree.
+	#[test]
+	fn transaction_index_ops_follow_storage_transactions() {
+		let mut overlayed = OverlayedChanges::default();
+
+		add_renew(&mut overlayed, 0);
+
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 1);
+		overlayed.rollback_transaction().unwrap();
+		assert_eq!(renewed_extrinsics(&overlayed), vec![0]);
+
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 2);
+		overlayed.commit_transaction().unwrap();
+		assert_eq!(renewed_extrinsics(&overlayed), vec![0, 2]);
+
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 3);
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 4);
+		overlayed.rollback_transaction().unwrap();
+		add_renew(&mut overlayed, 5);
+		overlayed.commit_transaction().unwrap();
+		assert_eq!(renewed_extrinsics(&overlayed), vec![0, 2, 3, 5]);
+
+		overlayed.start_transaction();
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 6);
+		overlayed.commit_transaction().unwrap();
+		overlayed.rollback_transaction().unwrap();
+		assert_eq!(renewed_extrinsics(&overlayed), vec![0, 2, 3, 5]);
+	}
+
+	#[test]
+	fn transaction_index_ops_of_transactions_left_open_by_runtime_are_dropped() {
+		let mut overlayed = OverlayedChanges::default();
+
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 0);
+
+		overlayed.enter_runtime().unwrap();
+		add_renew(&mut overlayed, 1);
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 2);
+		overlayed.start_transaction();
+		add_renew(&mut overlayed, 3);
+		overlayed.exit_runtime().unwrap();
+
+		assert_eq!(renewed_extrinsics(&overlayed), vec![0, 1]);
+
+		overlayed.rollback_transaction().unwrap();
+		assert_eq!(renewed_extrinsics(&overlayed), Vec::<u32>::new());
 	}
 
 	#[test]
@@ -1047,20 +1217,20 @@ mod tests {
 		overlay.set_storage(b"doug".to_vec(), None);
 
 		{
-			let mut ext = Ext::new(&mut overlay, &backend, None);
+			let mut ext = Ext::new(&mut overlay, &backend, None, state_version);
 			let root = "39245109cef3758c2eed2ccba8d9b370a917850af3824bc8348d505df2c298fa";
 
-			assert_eq!(bytes2hex("", &ext.storage_root(state_version)), root);
+			assert_eq!(bytes2hex("", &ext.storage_root()), root);
 			// Calling a second time should use it from the cache
-			assert_eq!(bytes2hex("", &ext.storage_root(state_version)), root);
+			assert_eq!(bytes2hex("", &ext.storage_root()), root);
 		}
 
 		// Check that the storage root is recalculated
 		overlay.set_storage(b"doug2".to_vec(), Some(b"yes".to_vec()));
 
-		let mut ext = Ext::new(&mut overlay, &backend, None);
+		let mut ext = Ext::new(&mut overlay, &backend, None, state_version);
 		let root = "5c0a4e35cb967de785e1cb8743e6f24b6ff6d45155317f2078f6eb3fc4ff3e3d";
-		assert_eq!(bytes2hex("", &ext.storage_root(state_version)), root);
+		assert_eq!(bytes2hex("", &ext.storage_root()), root);
 	}
 
 	#[test]
@@ -1095,7 +1265,6 @@ mod tests {
 
 	#[test]
 	fn overlayed_child_storage_root_works() {
-		let state_version = StateVersion::default();
 		let child_info = ChildInfo::new_default(b"Child1");
 		let child_info = &child_info;
 		let backend = new_in_mem::<Blake2Hasher>();
@@ -1109,23 +1278,99 @@ mod tests {
 		overlay.set_child_storage(child_info, vec![30], None);
 
 		{
-			let mut ext = Ext::new(&mut overlay, &backend, None);
+			let mut ext = Ext::new(&mut overlay, &backend, None, StateVersion::default());
 			let child_root = "c02965e1df4dc5baf6977390ce67dab1d7a9b27a87c1afe27b50d29cc990e0f5";
 			let root = "eafb765909c3ed5afd92a0c564acf4620d0234b31702e8e8e9b48da72a748838";
 
-			assert_eq!(
-				bytes2hex("", &ext.child_storage_root(child_info, state_version)),
-				child_root,
-			);
+			assert_eq!(bytes2hex("", &ext.child_storage_root(child_info)), child_root,);
 
-			assert_eq!(bytes2hex("", &ext.storage_root(state_version)), root);
+			assert_eq!(bytes2hex("", &ext.storage_root()), root);
 
 			// Calling a second time should use it from the cache
-			assert_eq!(
-				bytes2hex("", &ext.child_storage_root(child_info, state_version)),
-				child_root,
-			);
+			assert_eq!(bytes2hex("", &ext.child_storage_root(child_info)), child_root,);
 		}
+	}
+
+	/// A cached child root must be the one the cached storage root was built from: a root
+	/// computed before later child writes is stale and would disagree with the block's state.
+	#[test]
+	fn cached_child_storage_root_includes_writes_after_an_earlier_child_root() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let backend = new_in_mem::<Blake2Hasher>();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+		overlay.set_child_storage(&child_info, vec![10], Some(vec![10]));
+		overlay
+			.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+			.unwrap();
+		overlay.set_child_storage(&child_info, vec![20], Some(vec![20]));
+		overlay.storage_root(&backend, StateVersion::V1);
+
+		let mut both_keys = OverlayedChanges::<Blake2Hasher>::default();
+		both_keys.set_child_storage(&child_info, vec![10], Some(vec![10]));
+		both_keys.set_child_storage(&child_info, vec![20], Some(vec![20]));
+		let (expected_root, _) = both_keys
+			.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+			.unwrap();
+
+		assert_eq!(
+			overlay
+				.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+				.unwrap(),
+			(expected_root, true),
+		);
+	}
+
+	/// A child root cached by a storage root in one state version must not answer a request for
+	/// the other version: the layouts hash values of 33 bytes or more differently.
+	#[test]
+	fn cached_child_storage_root_is_used_only_for_the_same_state_version() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let backend = new_in_mem::<Blake2Hasher>();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+		overlay.set_child_storage(&child_info, vec![10], Some(vec![10; 40]));
+		overlay.storage_root(&backend, StateVersion::V1);
+
+		let mut fresh = OverlayedChanges::<Blake2Hasher>::default();
+		fresh.set_child_storage(&child_info, vec![10], Some(vec![10; 40]));
+		let (root_v0, _) = fresh
+			.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V0)
+			.unwrap();
+		let (root_v1, _) = fresh
+			.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+			.unwrap();
+		assert_ne!(root_v0, root_v1);
+
+		assert_eq!(
+			overlay
+				.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V0)
+				.unwrap(),
+			(root_v0, false),
+		);
+		assert_eq!(
+			overlay
+				.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+				.unwrap(),
+			(root_v1, true),
+		);
+	}
+
+	/// Versions 1 and 2 of `default_child_storage::root` keep the stale root on purpose: runtimes
+	/// built against them call them forever, and blocks in a chain's history were built with it.
+	#[test]
+	fn child_storage_root_after_storage_root_returns_the_stale_root() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let backend = new_in_mem::<Blake2Hasher>();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+		overlay.set_child_storage(&child_info, vec![10], Some(vec![10]));
+		let (stale_root, _) =
+			overlay.child_storage_root(&child_info, &backend, StateVersion::V1).unwrap();
+		overlay.set_child_storage(&child_info, vec![20], Some(vec![20]));
+		overlay.storage_root(&backend, StateVersion::V1);
+
+		assert_eq!(
+			overlay.child_storage_root(&child_info, &backend, StateVersion::V1).unwrap(),
+			(stale_root, true),
+		);
 	}
 
 	#[test]
@@ -1246,5 +1491,108 @@ mod tests {
 		let next_to_40 = overlay.child_iter_after(child, &[40]).next().unwrap();
 		assert_eq!(next_to_40.0.to_vec(), vec![50]);
 		assert_eq!(next_to_40.1.value(), Some(&vec![50]));
+	}
+
+	fn top_delta_op(
+		overlay: &mut OverlayedChanges<Blake2Hasher>,
+		key: &[u8],
+	) -> Option<DeltaKeyOp> {
+		overlay.top.take_delta().iter().find(|(k, _)| *k == key).map(|(_, op)| *op)
+	}
+
+	#[test]
+	fn child_write_reports_child_root_key_once_in_top_delta() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let root_key = child_info.prefixed_storage_key().into_inner();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+
+		overlay.set_child_storage(&child_info, vec![1], Some(vec![1]));
+		assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Updated));
+
+		overlay.set_child_storage(&child_info, vec![2], Some(vec![2]));
+		assert_eq!(top_delta_op(&mut overlay, &root_key), None);
+
+		// The child may end up empty, so its root key may be removed from the main trie.
+		overlay.set_child_storage(&child_info, vec![1], None);
+		assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Deleted));
+
+		// The child exists again, which differs from the reported deletion.
+		overlay.set_child_storage(&child_info, vec![3], Some(vec![3]));
+		assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Updated));
+	}
+
+	#[test]
+	fn clearing_child_reports_child_root_key_as_deleted_in_top_delta() {
+		let clears: [fn(&mut OverlayedChanges<Blake2Hasher>, &ChildInfo); 2] = [
+			|overlay, child_info| {
+				overlay.clear_child_storage(child_info);
+			},
+			|overlay, child_info| {
+				overlay.clear_child_prefix(child_info, &[1]);
+			},
+		];
+		for clear in clears {
+			let child_info = ChildInfo::new_default(b"Child1");
+			let root_key = child_info.prefixed_storage_key().into_inner();
+			let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+
+			clear(&mut overlay, &child_info);
+			assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Deleted));
+		}
+	}
+
+	/// A mid-block child root only reads. Writing the root into the main overlay would turn the
+	/// child root key's tracked op into one that depends on overlay housekeeping, which host
+	/// rollbacks change on the collator only, so collator and validator estimates would differ.
+	#[test]
+	fn child_storage_root_leaves_child_root_key_untouched() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let root_key = child_info.prefixed_storage_key().into_inner();
+		let backend = InMemoryBackend::<Blake2Hasher>::from((
+			vec![(Some(child_info.clone()), vec![(vec![1], Some(vec![1]))])],
+			StateVersion::V1,
+		));
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+
+		overlay.clear_child_prefix(&child_info, &[2]);
+		overlay
+			.child_storage_root_without_overlay_write(&child_info, &backend, StateVersion::V1)
+			.unwrap();
+
+		assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Deleted));
+		assert_eq!(overlay.storage(&root_key), None);
+	}
+
+	/// Versions 1 and 2 of `default_child_storage::root` keep writing the root on purpose: runtimes
+	/// built against them call them forever, and blocks in a chain's history were built with it.
+	#[test]
+	fn child_storage_root_writes_the_child_root_key() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let root_key = child_info.prefixed_storage_key().into_inner();
+		let backend = new_in_mem::<Blake2Hasher>();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+		overlay.set_child_storage(&child_info, vec![1], Some(vec![1]));
+
+		let (root, _) =
+			overlay.child_storage_root(&child_info, &backend, StateVersion::V1).unwrap();
+
+		assert_eq!(overlay.storage(&root_key), Some(Some(root.encode().as_slice())));
+	}
+
+	#[test]
+	fn rolled_back_child_write_does_not_report_child_root_key() {
+		let child_info = ChildInfo::new_default(b"Child1");
+		let root_key = child_info.prefixed_storage_key().into_inner();
+		let mut overlay = OverlayedChanges::<Blake2Hasher>::default();
+
+		overlay.start_transaction();
+		overlay.set_child_storage(&child_info, vec![1], Some(vec![1]));
+		overlay.rollback_transaction().unwrap();
+		assert_eq!(top_delta_op(&mut overlay, &root_key), None);
+
+		overlay.start_transaction();
+		overlay.set_child_storage(&child_info, vec![1], Some(vec![1]));
+		overlay.commit_transaction().unwrap();
+		assert_eq!(top_delta_op(&mut overlay, &root_key), Some(DeltaKeyOp::Updated));
 	}
 }

@@ -207,7 +207,7 @@ impl dmp::Config for Test {
 impl origin::Config for Test {}
 
 parameter_types! {
-	pub const ParasUnsignedPriority: TransactionPriority = TransactionPriority::max_value();
+	pub const ParasUnsignedPriority: TransactionPriority = TransactionPriority::MAX;
 }
 
 impl paras::Config for Test {
@@ -990,9 +990,6 @@ fn basic_swap_works() {
 
 		// Deregister on-demand parachain
 		assert_ok!(Registrar::deregister(para_origin(2000).into(), ParaId::from(2000)));
-		// Correct deposit is unreserved
-		assert_eq!(Balances::reserved_balance(&account_id(1)), crowdloan_deposit);
-		assert_eq!(Balances::reserved_balance(&account_id(2)), para_id_deposit + code_deposit + 20);
 		// Crowdloan ownership is swapped
 		assert!(crowdloan::Funds::<Test>::get(ParaId::from(2000)).is_none());
 		assert!(crowdloan::Funds::<Test>::get(ParaId::from(2001)).is_some());
@@ -1013,6 +1010,11 @@ fn basic_swap_works() {
 		// Go way in the future when the para is offboarded
 		run_to_block(lease_start_block + 1000);
 
+		// Deposit is only returned once offboarded
+		assert_ok!(Registrar::deregister(signed(1), ParaId::from(2000)));
+		assert_eq!(Balances::reserved_balance(&account_id(1)), crowdloan_deposit);
+		assert_eq!(Balances::reserved_balance(&account_id(2)), para_id_deposit + code_deposit + 20);
+
 		// Withdraw of contributions works
 		assert_eq!(Balances::free_balance(&crowdloan_account), total);
 		for i in 10..20 {
@@ -1027,6 +1029,8 @@ fn basic_swap_works() {
 
 		// Final deregister sets everything back to the start
 		assert_ok!(Registrar::deregister(para_origin(2001).into(), ParaId::from(2001)));
+		run_to_block(lease_start_block + 1100);
+		assert_ok!(Registrar::deregister(signed(2), ParaId::from(2001)));
 		assert_eq!(Balances::reserved_balance(&account_id(2)), 0);
 	})
 }

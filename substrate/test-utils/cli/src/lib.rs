@@ -60,7 +60,7 @@ pub fn start_node_inline(args: Vec<&str>) -> Result<(), sc_service::error::Error
 	use sc_cli::SubstrateCli;
 
 	// Prepend the args with some dummy value because the first arg is skipped.
-	let cli_call = std::iter::once("node-template").chain(args);
+	let cli_call = std::iter::once("substrate-node").chain(args);
 	let cli = node_cli::Cli::from_iter(cli_call);
 	let runner = cli.create_runner(&cli.run).unwrap();
 	runner.run_node_until_exit(|config| async move { node_cli::service::new_full(config, cli) })
@@ -95,7 +95,13 @@ pub fn start_node() -> Child {
 	Command::new(cargo_bin("substrate-node"))
 		.stdout(process::Stdio::piped())
 		.stderr(process::Stdio::piped())
-		.args(&["--dev", "--tmp", "--rpc-port=45789", "--no-hardware-benchmarks"])
+		.args(&[
+			"--dev",
+			"--tmp",
+			"--rpc-port=45789",
+			"--no-hardware-benchmarks",
+			"--disable-webrtc",
+		])
 		.spawn()
 		.unwrap()
 }
@@ -234,6 +240,7 @@ pub async fn run_node_for_a_while(base_path: &Path, args: &[&str]) {
 			.stdout(process::Stdio::piped())
 			.stderr(process::Stdio::piped())
 			.args(args)
+			.arg("--disable-webrtc")
 			.arg("-d")
 			.arg(base_path)
 			.spawn()

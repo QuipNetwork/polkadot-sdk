@@ -1,0 +1,10 @@
+title: 'nomination-pools: check stash_killed in pool_withdraw_unbonded'
+doc:
+- audience: Runtime Dev
+  description: |-
+    `pool_withdraw_unbonded` now fails with `Defensive(BondedStashKilledPrematurely)` when the
+    staking withdrawal would remove the pool's stash, the same check `withdraw_unbonded` already
+    does.
+crates:
+- name: pallet-nomination-pools
+  bump: patch

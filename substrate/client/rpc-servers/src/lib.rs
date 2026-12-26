@@ -29,10 +29,12 @@ use futures::future::BoxFuture;
 use jsonrpsee::{
 	core::BoxError,
 	server::{
-		serve_with_graceful_shutdown, stop_channel, ws, PingConfig, ServerHandle, StopHandle,
+		serve_with_graceful_shutdown, stop_channel, ws, PingConfig, ServerConfig, ServerHandle,
+		StopHandle,
 	},
 	Methods, RpcModule,
 };
+use sc_rpc_api::MaxResponseSize;
 use tower::Service;
 use utils::{
 	build_rpc_api, deny_unsafe, format_listen_addrs, get_proxy_ip, ListenAddrError, RpcSettings,
@@ -301,7 +303,7 @@ where
 			.layer(NodeHealthProxyLayer::default())
 			.layer(cors);
 
-		let mut builder = jsonrpsee::server::Server::builder()
+		let mut server_config = ServerConfig::builder()
 			.max_request_body_size(max_payload_in_mb.saturating_mul(MEGABYTE))
 			.max_response_body_size(max_payload_out_mb.saturating_mul(MEGABYTE))
 			.max_connections(max_connections)
@@ -312,16 +314,19 @@ where
 					.inactive_limit(Duration::from_secs(60))
 					.max_failures(3),
 			)
-			.set_http_middleware(http_middleware)
-			.set_message_buffer_capacity(max_buffer_capacity_per_connection)
+			.set_message_buffer_capacity(max_buffer_capacity_per_connection.get())
 			.set_batch_request_config(batch_config)
 			.custom_tokio_runtime(rpc_handle.clone());
 
 		if let Some(provider) = id_provider.clone() {
-			builder = builder.set_id_provider(provider);
+			server_config = server_config.set_id_provider(provider);
 		} else {
-			builder = builder.set_id_provider(RandomStringIdProvider::new(16));
+			server_config = server_config.set_id_provider(RandomStringIdProvider::new(16));
 		};
+
+		let builder = jsonrpsee::server::Server::builder()
+			.set_config(server_config.build())
+			.set_http_middleware(http_middleware);
 
 		let service_builder = builder.to_service_builder();
 		let deny_unsafe = deny_unsafe(&local_addr, &rpc_methods);
@@ -349,6 +354,8 @@ where
 				let svc =
 					tower::service_fn(move |mut req: http::Request<hyper::body::Incoming>| {
 						req.extensions_mut().insert(deny_unsafe);
+						req.extensions_mut()
+							.insert(MaxResponseSize(max_payload_out_mb.saturating_mul(MEGABYTE)));
 
 						let PerConnection { methods, metrics, tokio_handle, stop_handle } =
 							cfg2.clone();
@@ -373,16 +380,20 @@ where
 						let is_websocket = ws::is_upgrade_request(&req);
 						let transport_label = if is_websocket { "ws" } else { "http" };
 
+						let max_batch_response_size =
+							max_payload_out_mb.saturating_mul(MEGABYTE) as usize;
 						let middleware_layer = match (metrics, rate_limit_cfg) {
 							(None, None) => None,
 							(Some(metrics), None) => Some(
-								MiddlewareLayer::new()
+								MiddlewareLayer::new(max_batch_response_size)
 									.with_metrics(Metrics::new(metrics, transport_label)),
 							),
-							(None, Some(rate_limit)) =>
-								Some(MiddlewareLayer::new().with_rate_limit_per_minute(rate_limit)),
+							(None, Some(rate_limit)) => Some(
+								MiddlewareLayer::new(max_batch_response_size)
+									.with_rate_limit_per_minute(rate_limit),
+							),
 							(Some(metrics), Some(rate_limit)) => Some(
-								MiddlewareLayer::new()
+								MiddlewareLayer::new(max_batch_response_size)
 									.with_metrics(Metrics::new(metrics, transport_label))
 									.with_rate_limit_per_minute(rate_limit),
 							),
@@ -444,6 +455,7 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::num::NonZeroU32;
 
 	fn test_runtime() -> tokio::runtime::Runtime {
 		tokio::runtime::Builder::new_multi_thread()
@@ -472,7 +484,7 @@ mod tests {
 			max_payload_in_mb: 1,
 			max_payload_out_mb: 1,
 			max_subscriptions_per_connection: 1,
-			max_buffer_capacity_per_connection: 1,
+			max_buffer_capacity_per_connection: NonZeroU32::MIN,
 			rate_limit: None,
 			rate_limit_trust_proxy_headers: false,
 			rate_limit_whitelisted_ips: Vec::new(),
@@ -496,5 +508,44 @@ mod tests {
 
 		let res = start_server(config(vec![endpoint(taken_addr)])).await;
 		assert!(res.is_err(), "expected a bind error, got Ok");
+	}
+
+	#[tokio::test]
+	async fn requests_carry_the_max_response_size_of_their_endpoint() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let mut rpc_api = RpcModule::new(());
+		rpc_api
+			.register_method("max_response_size", |_, _, ext| {
+				MaxResponseSize::from_extensions(ext).0
+			})
+			.expect("method name is unique; qed");
+
+		let mut endpoints = Vec::new();
+		for max_payload_out_mb in [1, 2] {
+			let mut endpoint = endpoint("127.0.0.1:0".parse().expect("valid address; qed"));
+			endpoint.max_payload_out_mb = max_payload_out_mb;
+			endpoints.push(endpoint);
+		}
+		let server = start_server(Config { rpc_api, ..config(endpoints) })
+			.await
+			.expect("server starts; qed");
+
+		for (addr, max_payload_out_mb) in server.listen_addrs().iter().zip([1, 2]) {
+			let body = r#"{"jsonrpc":"2.0","id":1,"method":"max_response_size"}"#;
+			let request = format!(
+				"POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+				 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+				body.len(),
+			);
+
+			let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connects; qed");
+			stream.write_all(request.as_bytes()).await.expect("request is sent; qed");
+			let mut response = String::new();
+			stream.read_to_string(&mut response).await.expect("response is read; qed");
+
+			let expected = format!(r#""result":{}"#, max_payload_out_mb * MEGABYTE);
+			assert!(response.contains(&expected), "expected {expected} in {response}");
+		}
 	}
 }

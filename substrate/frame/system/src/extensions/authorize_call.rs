@@ -16,12 +16,13 @@
 // limitations under the License.
 
 use crate::Config;
+use core::borrow::Borrow;
 use frame_support::{
 	dispatch::DispatchInfo,
 	pallet_prelude::{
 		Decode, DecodeWithMemTracking, DispatchResult, Encode, TransactionSource, TypeInfo, Weight,
 	},
-	traits::Authorize,
+	traits::{Authorize, OriginTrait},
 	CloneNoBound, DebugNoBound, EqNoBound, PartialEqNoBound,
 };
 use sp_runtime::{
@@ -29,7 +30,7 @@ use sp_runtime::{
 		AsTransactionAuthorizedOrigin, Dispatchable, Implication, PostDispatchInfoOf,
 		TransactionExtension, ValidateResult,
 	},
-	transaction_validity::TransactionValidityError,
+	transaction_validity::{InvalidTransaction, TransactionValidityError},
 };
 
 /// A transaction extension that authorizes some calls (i.e. dispatchable functions) to be
@@ -37,6 +38,9 @@ use sp_runtime::{
 ///
 /// This transaction extension use the runtime implementation of the trait
 /// [`Authorize`](frame_support::traits::Authorize) to set the validity of the transaction.
+///
+/// The `Authorized` origin it creates is still subject to the runtime call filter: if the filter
+/// rejects the call, the transaction is invalid, as the call would fail at dispatch anyway.
 #[derive(
 	Encode,
 	Decode,
@@ -56,9 +60,10 @@ impl<T> AuthorizeCall<T> {
 	}
 }
 
-impl<T: Config + Send + Sync> TransactionExtension<T::RuntimeCall> for AuthorizeCall<T>
+impl<Call, T: Config + Send + Sync> TransactionExtension<Call> for AuthorizeCall<T>
 where
-	T::RuntimeCall: Dispatchable<Info = DispatchInfo>,
+	Call: Dispatchable<RuntimeOrigin = T::RuntimeOrigin, Info = DispatchInfo>
+		+ Borrow<T::RuntimeCall>,
 {
 	const IDENTIFIER: &'static str = "AuthorizeCall";
 	type Implicit = ();
@@ -68,29 +73,35 @@ where
 	fn validate(
 		&self,
 		origin: T::RuntimeOrigin,
-		call: &T::RuntimeCall,
+		call: &Call,
 		_info: &DispatchInfo,
 		_len: usize,
 		_self_implicit: Self::Implicit,
 		_inherited_implication: &impl Implication,
 		source: TransactionSource,
-	) -> ValidateResult<Self::Val, T::RuntimeCall> {
+	) -> ValidateResult<Self::Val, Call> {
+		let call: &T::RuntimeCall = call.borrow();
 		if !origin.is_transaction_authorized() {
 			if let Some(authorize) = call.authorize(source) {
-				return authorize.map(|(validity, unspent)| {
-					(validity, unspent, crate::Origin::<T>::Authorized.into())
-				});
+				let (validity, unspent) = authorize?;
+				let authorized: T::RuntimeOrigin = crate::Origin::<T>::Authorized.into();
+				// The authorized origin must still be subject to the runtime call filter.
+				if !authorized.filter_call(call) {
+					return Err(InvalidTransaction::Call.into());
+				}
+				return Ok((validity, unspent, authorized));
 			}
 		}
 
-		Ok((Default::default(), Weight::zero(), origin))
+		// The authorize callback did not run, so its benchmarked weight is unspent.
+		Ok((Default::default(), call.weight_of_authorize(), origin))
 	}
 
 	fn prepare(
 		self,
 		val: Self::Val,
 		_origin: &T::RuntimeOrigin,
-		_call: &T::RuntimeCall,
+		_call: &Call,
 		_info: &DispatchInfo,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
@@ -100,14 +111,15 @@ where
 	fn post_dispatch_details(
 		pre: Self::Pre,
 		_info: &DispatchInfo,
-		_post_info: &PostDispatchInfoOf<T::RuntimeCall>,
+		_post_info: &PostDispatchInfoOf<Call>,
 		_len: usize,
 		_result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
 		Ok(pre)
 	}
 
-	fn weight(&self, call: &T::RuntimeCall) -> Weight {
+	fn weight(&self, call: &Call) -> Weight {
+		let call: &T::RuntimeCall = call.borrow();
 		call.weight_of_authorize()
 	}
 }
@@ -206,9 +218,22 @@ mod tests {
 		TransactionExtension,
 	>;
 
+	frame_support::parameter_types! {
+		pub static Pallet1Paused: bool = false;
+	}
+
+	/// Stands in for safe mode / tx-pause filtering `Pallet1`.
+	pub struct PausablePallet1;
+	impl frame_support::traits::Contains<RuntimeCall> for PausablePallet1 {
+		fn contains(call: &RuntimeCall) -> bool {
+			!(Pallet1Paused::get() && matches!(call, RuntimeCall::Pallet1(_)))
+		}
+	}
+
 	#[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 	impl frame_system::Config for Runtime {
 		type Block = Block;
+		type BaseCallFilter = PausablePallet1;
 	}
 
 	impl pallet1::Config for Runtime {}
@@ -305,6 +330,8 @@ mod tests {
 				.expect_err("Transaction is failing, because origin is wrong");
 
 			assert_eq!(dispatch_res.error, DispatchError::BadOrigin);
+			// The origin was already authorized, so the authorize weight is refunded.
+			assert_eq!(dispatch_res.post_info.actual_weight, Some(pallet1::CALL_WEIGHT));
 			assert_eq!(info.call_weight, pallet1::CALL_WEIGHT);
 			assert_eq!(info.extension_weight, pallet1::AUTH_WEIGHT);
 		});
@@ -338,6 +365,62 @@ mod tests {
 				.expect("valid");
 
 			assert!(!new_origin.filter_call(&filtered_call));
+		});
+	}
+
+	#[test]
+	fn skipped_authorization_refunds_its_weight() {
+		new_test_ext().execute_with(|| {
+			let ext = frame_system::AuthorizeCall::<Runtime>::new();
+			let call = RuntimeCall::Pallet1(pallet1::Call::call1 { valid: true });
+			let origin: RuntimeOrigin = crate::Origin::<Runtime>::Signed(42).into();
+
+			// `weight()` books the authorize weight whatever the origin is.
+			assert_eq!(ext.weight(&call), pallet1::AUTH_WEIGHT);
+
+			let (_, unspent, _) = ext
+				.validate(
+					origin,
+					&call,
+					&crate::DispatchInfo::default(),
+					Default::default(),
+					(),
+					&TxBaseImplication(()),
+					External,
+				)
+				.expect("valid");
+
+			// The origin is already authorized, so the callback is skipped and none of the
+			// weight booked for it is spent.
+			assert_eq!(unspent, pallet1::AUTH_WEIGHT);
+		});
+	}
+
+	#[test]
+	fn filtered_call_is_not_authorized() {
+		let call = RuntimeCall::Pallet1(pallet1::Call::call1 { valid: true });
+
+		new_test_ext().execute_with(|| {
+			Pallet1Paused::set(true);
+
+			let tx = UncheckedExtrinsic::new_transaction(
+				call,
+				(frame_system::AuthorizeCall::<Runtime>::new(),),
+			);
+			let info = tx.get_dispatch_info();
+			let len = tx.using_encoded(|e| e.len());
+			let checked = Checkable::check(tx, &frame_system::ChainContext::<Runtime>::default())
+				.expect("Transaction is general so signature is good");
+
+			// The call filter rejects the call at dispatch, so it must not be admitted either.
+			assert_eq!(
+				checked.validate::<Runtime>(TransactionSource::External, &info, len),
+				Err(TransactionValidityError::Invalid(InvalidTransaction::Call)),
+			);
+			assert_eq!(
+				checked.apply::<Runtime>(&info, len).map(|_| ()),
+				Err(TransactionValidityError::Invalid(InvalidTransaction::Call)),
+			);
 		});
 	}
 }

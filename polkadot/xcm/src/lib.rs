@@ -25,11 +25,11 @@
 extern crate alloc;
 
 use codec::{
-	Decode, DecodeLimit, DecodeWithMemTracking, Encode, Error as CodecError, Input, MaxEncodedLen,
+	Decode, DecodeAll, DecodeWithMemTracking, Encode, Error as CodecError, Input, MaxEncodedLen,
 	MemTrackingInput,
 };
 use derive_where::derive_where;
-use frame_support::dispatch::GetDispatchInfo;
+use frame_support::{decode_depth::decode_with_depth_limit, dispatch::GetDispatchInfo};
 use scale_info::TypeInfo;
 
 pub mod v3;
@@ -56,12 +56,10 @@ mod tests;
 pub const MAX_XCM_SIZE: usize = 8 * 1024 * 1024;
 /// Maximum nesting level for XCM decoding.
 ///
-/// The `DoubleEncoded<T>` calls found within the XCM instructions are ignored when applying this
-/// limit. So from this perspective, they are treated as if they don't have depth.
-pub const MAX_XCM_DECODE_DEPTH: u32 = 8;
-/// The maximum nesting depth allowed for `DoubleEncoded<T>` calls found within XCM instructions.
-///
-/// The limit is applied only for nested `DoubleEncoded<T>`
+/// Applies whenever a [`VersionedXcm`] is decoded and includes the nesting of the calls in
+/// `DoubleEncoded<T>` that are decoded locally.
+pub const MAX_XCM_DECODE_DEPTH: u32 = 10;
+/// Maximum recursion level when executing nested XCMs.
 pub const RECURSION_LIMIT: u8 = 10;
 /// The maximal number of instructions in an XCM before decoding fails.
 ///
@@ -108,7 +106,10 @@ macro_rules! versioned_type {
 		$(#[$index5:meta])+
 		V5($v5:ty),
 	}) => {
-		#[derive(Clone, Eq, PartialEq, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo)]
+		#[derive(
+			Clone, Eq, PartialEq, Debug, Encode, Decode, DecodeWithMemTracking, MaxEncodedLen,
+			TypeInfo,
+		)]
 		#[codec(encode_bound())]
 		#[codec(decode_bound())]
 		#[scale_info(replace_segment("staging_xcm", "xcm"))]
@@ -212,11 +213,6 @@ macro_rules! versioned_type {
 					V4(x) => x.try_into().map_err(|_| ()),
 					V5(x) => Ok(x),
 				}
-			}
-		}
-		impl MaxEncodedLen for $n {
-			fn max_encoded_len() -> usize {
-				<$v3>::max_encoded_len()
 			}
 		}
 		impl IdentifyVersion for $n {
@@ -346,10 +342,11 @@ impl VersionedAssets {
 }
 
 /// A single XCM message, together with its version code.
-#[derive(Encode, Decode, DecodeWithMemTracking, TypeInfo)]
+///
+/// Decoding is limited to [`MAX_XCM_DECODE_DEPTH`] and [`MAX_XCM_SIZE`].
+#[derive(Encode, DecodeWithMemTracking, TypeInfo)]
 #[derive_where(Clone, Eq, PartialEq, Debug)]
 #[codec(encode_bound())]
-#[codec(decode_bound(RuntimeCall: Decode))]
 #[codec(decode_with_mem_tracking_bound(RuntimeCall: Decode))]
 #[scale_info(bounds(), skip_type_params(RuntimeCall))]
 #[scale_info(replace_segment("staging_xcm", "xcm"))]
@@ -360,6 +357,21 @@ pub enum VersionedXcm<RuntimeCall> {
 	V4(v4::Xcm<RuntimeCall>),
 	#[codec(index = 5)]
 	V5(v5::Xcm<RuntimeCall>),
+}
+
+impl<C: Decode> Decode for VersionedXcm<C> {
+	fn decode<I: Input>(input: &mut I) -> Result<Self, CodecError> {
+		// Adds 1 byte to the `MAX_XCM_SIZE` as the decoding fails exactly at the given value and
+		// the maximum should be allowed to fit in.
+		let input = &mut MemTrackingInput::new(input, MAX_XCM_SIZE.saturating_add(1));
+
+		match input.read_byte()? {
+			3 => decode_with_depth_limit(MAX_XCM_DECODE_DEPTH, input).map(Self::V3),
+			4 => decode_with_depth_limit(MAX_XCM_DECODE_DEPTH, input).map(Self::V4),
+			5 => decode_with_depth_limit(MAX_XCM_DECODE_DEPTH, input).map(Self::V5),
+			_ => Err("Could not decode `VersionedXcm`, variant doesn't exist".into()),
+		}
+	}
 }
 
 impl<C: Decode + GetDispatchInfo> IntoVersion for VersionedXcm<C> {
@@ -392,18 +404,7 @@ impl<C: Decode> VersionedXcm<C> {
 	pub fn decode_all_with_mem_and_depth_limit(
 		input: &mut &[u8],
 	) -> Result<VersionedXcm<C>, CodecError> {
-		// Adds 1 byte to the `MAX_XCM_SIZE` as the decoding fails exactly at the given value and
-		// the maximum should be allowed to fit in.
-		let mut mem_tracking_input = MemTrackingInput::new(input, MAX_XCM_SIZE.saturating_add(1));
-		let xcm =
-			VersionedXcm::decode_with_depth_limit(MAX_XCM_DECODE_DEPTH, &mut mem_tracking_input)?;
-		// We need to also make sure that we consumed all the input data, but we can't use
-		// `decode_all()`, because it only accepts a byte slice as input.
-		if !input.is_empty() {
-			return Err(DECODE_ALL_ERR_MSG.into());
-		}
-
-		Ok(xcm)
+		Self::decode_all(input)
 	}
 
 	/// Checks if the XCM is decodable. Consequently, it checks all decoding constraints,
@@ -413,8 +414,9 @@ impl<C: Decode> VersionedXcm<C> {
 	/// Note that this is a best effort and it has limitations. For example:
 	/// - this uses the limit of the sender - not the receiver
 	/// - if the XCM contains double encoded calls to be executed on the remote chain, they won't be
-	///   decoded here. So the `RECURSION_LIMIT` will not be checked for them, and also their
-	///   decoded heap memory will not be included when checking the `MAX_XCM_SIZE`.
+	///   decoded here. So their depth will not be included when checking the
+	///   `MAX_XCM_DECODE_DEPTH`, and their decoded heap memory will not be included when checking
+	///   the `MAX_XCM_SIZE`.
 	pub fn check_is_decodable(&self) -> Result<(), ()> {
 		self.using_encoded(|mut enc| {
 			Self::decode_all_with_mem_and_depth_limit(&mut enc).map(|_| ())

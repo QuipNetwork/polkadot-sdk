@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use crate::statement::error::Error;
 use jsonrpsee::ConnectionId;
 use parking_lot::RwLock;
 use sc_rpc::utils::Subscription;
@@ -26,6 +27,11 @@ use std::{collections::HashMap, sync::Arc};
 type SubscriptionStateRef = SubscriptionHandle;
 type SubscriptionRegistry =
 	Arc<RwLock<HashMap<ConnectionId, HashMap<String, SubscriptionStateRef>>>>;
+
+/// Each subscription can pin up to `SUBSCRIPTION_BUFFER_SIZE` replay batches for a client that
+/// stops reading, so this bounds what one connection can pin. The specification allows rejecting
+/// a connection's third subscription.
+const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 2;
 
 /// Long-lived registry owned by the RPC server
 #[derive(Clone, Default)]
@@ -44,15 +50,18 @@ impl StatementSubscriptions {
 		conn_id: ConnectionId,
 		sub_id: String,
 		handle: SubscriptionHandle,
-	) -> Option<SubscriptionEntry> {
+	) -> Result<SubscriptionEntry, Error> {
 		let mut registry = self.registry.write();
 		let connection = registry.entry(conn_id).or_default();
 		if connection.contains_key(&sub_id) {
-			return None;
+			return Err(Error::InvalidSubscription);
+		}
+		if connection.len() >= MAX_SUBSCRIPTIONS_PER_CONNECTION {
+			return Err(Error::ReachedLimits);
 		}
 
 		connection.insert(sub_id.clone(), handle);
-		Some(SubscriptionEntry { conn_id, sub_id, registry: self.registry.clone() })
+		Ok(SubscriptionEntry { conn_id, sub_id, registry: self.registry.clone() })
 	}
 
 	/// Gets a subscription owned by the connection
@@ -319,7 +328,32 @@ mod tests {
 		let (handle_b, _dir_b) = empty_subscription_state();
 
 		let _entry = subscriptions.register(conn_a, sub_id.clone(), handle_a).unwrap();
-		assert!(subscriptions.register(conn_a, sub_id.clone(), duplicate_handle).is_none());
-		assert!(subscriptions.register(conn_b, sub_id, handle_b).is_some());
+		assert!(matches!(
+			subscriptions.register(conn_a, sub_id.clone(), duplicate_handle),
+			Err(Error::InvalidSubscription)
+		));
+		assert!(subscriptions.register(conn_b, sub_id, handle_b).is_ok());
+	}
+
+	#[test]
+	fn a_connection_holds_at_most_two_subscriptions() {
+		// A client that stops reading can make each subscription pin up to 128 replay batches,
+		// so one connection must not multiply that by opening subscriptions without limit.
+		let subscriptions = StatementSubscriptions::new();
+		let conn_a = ConnectionId(1);
+		let conn_b = ConnectionId(2);
+		let states: Vec<_> = (0..5).map(|_| empty_subscription_state()).collect();
+		let handle = |index: usize| states[index].0.clone();
+
+		let first = subscriptions.register(conn_a, "1".into(), handle(0)).unwrap();
+		let _second = subscriptions.register(conn_a, "2".into(), handle(1)).unwrap();
+		assert!(matches!(
+			subscriptions.register(conn_a, "3".into(), handle(2)),
+			Err(Error::ReachedLimits)
+		));
+		assert!(subscriptions.register(conn_b, "1".into(), handle(3)).is_ok());
+
+		drop(first);
+		assert!(subscriptions.register(conn_a, "3".into(), handle(4)).is_ok());
 	}
 }

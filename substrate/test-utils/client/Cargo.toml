@@ -26,7 +26,7 @@ sc-consensus = { workspace = true, default-features = true }
 sc-executor = { workspace = true, default-features = true }
 sc-service = { workspace = true, default-features = false }
 serde = { workspace = true, default-features = true }
-serde_json = { workspace = true, default-features = true }
+serde_json = { features = ["raw_value"], workspace = true, default-features = true }
 sp-blockchain = { workspace = true, default-features = true }
 sp-consensus = { workspace = true, default-features = true }
 sp-core = { workspace = true, default-features = true }

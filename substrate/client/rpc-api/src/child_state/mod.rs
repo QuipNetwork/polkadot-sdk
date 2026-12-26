@@ -28,7 +28,7 @@ use sp_core::storage::{PrefixedStorageKey, StorageData, StorageKey};
 #[rpc(client, server)]
 pub trait ChildStateApi<Hash> {
 	/// Returns the keys with prefix from a child storage, leave empty to get all the keys
-	#[method(name = "childstate_getKeys", blocking)]
+	#[method(name = "childstate_getKeys", blocking, with_extensions)]
 	#[deprecated(since = "2.0.0", note = "Please use `getKeysPaged` with proper paging support")]
 	fn storage_keys(
 		&self,
@@ -60,7 +60,7 @@ pub trait ChildStateApi<Hash> {
 	) -> Result<Option<StorageData>, Error>;
 
 	/// Returns child storage entries for multiple keys at a specific block's state.
-	#[method(name = "childstate_getStorageEntries", blocking)]
+	#[method(name = "childstate_getStorageEntries", blocking, with_extensions)]
 	fn storage_entries(
 		&self,
 		child_storage_key: PrefixedStorageKey,
@@ -87,7 +87,7 @@ pub trait ChildStateApi<Hash> {
 	) -> Result<Option<u64>, Error>;
 
 	/// Returns proof of storage for child key entries at a specific block's state.
-	#[method(name = "state_getChildReadProof", blocking)]
+	#[method(name = "state_getChildReadProof", blocking, with_extensions)]
 	fn read_child_proof(
 		&self,
 		child_storage_key: PrefixedStorageKey,

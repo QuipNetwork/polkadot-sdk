@@ -87,10 +87,10 @@ mod benchmarks {
 				Collective::<T, I>::propose(
 					SystemOrigin::Signed(caller.clone()).into(),
 					threshold,
-					Box::new(proposal.clone()),
+					Box::new(proposal.clone().into()),
 					MAX_BYTES,
 				)?;
-				let hash = T::Hashing::hash_of(&proposal);
+				let hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 				// Vote on the proposal to increase state relevant for `set_members`.
 				// Not voting for last old member because they proposed and not voting for the first
 				// member to keep the proposal from passing.
@@ -155,7 +155,7 @@ mod benchmarks {
 			SystemCall::<T>::remark { remark: id_to_remark_data(1, b as usize) }.into();
 
 		#[extrinsic_call]
-		_(SystemOrigin::Signed(caller), Box::new(proposal.clone()), bytes_in_storage);
+		_(SystemOrigin::Signed(caller), Box::new(proposal.clone().into()), bytes_in_storage);
 
 		let proposal_hash = T::Hashing::hash_of(&proposal);
 		// Note that execution fails due to mis-matched origin
@@ -196,11 +196,11 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(caller),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			bytes_in_storage,
 		);
 
-		let proposal_hash = T::Hashing::hash_of(&proposal);
+		let proposal_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		// Note that execution fails due to mis-matched origin
 		assert_last_event::<T, I>(Event::Executed { proposal_hash, result: Ok(()) }.into());
 		Ok(())
@@ -240,7 +240,7 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal),
+				Box::new(proposal.into()),
 				bytes_in_storage,
 			)?;
 		}
@@ -255,13 +255,13 @@ mod benchmarks {
 		propose(
 			SystemOrigin::Signed(caller.clone()),
 			threshold,
-			Box::new(proposal.clone()),
+			Box::new(proposal.clone().into()),
 			bytes_in_storage,
 		);
 
 		// New proposal is recorded
 		assert_eq!(Proposals::<T, I>::get().len(), p as usize);
-		let proposal_hash = T::Hashing::hash_of(&proposal);
+		let proposal_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		assert_last_event::<T, I>(
 			Event::Proposed { account: caller, proposal_index: p - 1, proposal_hash, threshold }
 				.into(),
@@ -306,10 +306,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		let index = p - 1;
@@ -392,10 +392,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(proposer.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		let index = p - 1;
@@ -480,10 +480,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		// Caller switches vote to nay on their own proposal, allowing them to be the deciding
@@ -575,10 +575,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		let index = p - 1;
@@ -663,10 +663,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		// The prime member votes aye, so abstentions default to aye.
@@ -739,10 +739,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		System::<T>::set_block_number(BlockNumberFor::<T>::max_value());
@@ -798,10 +798,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		System::<T>::set_block_number(BlockNumberFor::<T>::max_value());
@@ -862,10 +862,10 @@ mod benchmarks {
 			Collective::<T, I>::propose(
 				SystemOrigin::Signed(caller.clone()).into(),
 				threshold,
-				Box::new(proposal.clone()),
+				Box::new(proposal.clone().into()),
 				bytes_in_storage,
 			)?;
-			last_hash = T::Hashing::hash_of(&proposal);
+			last_hash = Collective::<T, I>::proposal_hash(&proposal, threshold);
 		}
 
 		System::<T>::set_block_number(BlockNumberFor::<T>::max_value());

@@ -34,6 +34,7 @@ pub mod bench;
 
 mod children;
 mod parity_db;
+mod partial_state;
 mod pinned_blocks_cache;
 mod record_stats_state;
 mod stats;
@@ -46,6 +47,7 @@ use log::{debug, trace, warn};
 use parking_lot::{Mutex, RwLock};
 use prometheus_endpoint::Registry;
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
 	io,
 	path::{Path, PathBuf},
@@ -53,6 +55,7 @@ use std::{
 };
 
 use crate::{
+	partial_state::{DbPartialState, PartialStateStatus},
 	pinned_blocks_cache::PinnedBlocksCache,
 	record_stats_state::RecordStatsState,
 	stats::StateUsageStats,
@@ -64,6 +67,7 @@ use sc_client_api::{
 	backend::NewBlockState,
 	blockchain::{BlockGap, BlockGapType},
 	leaves::{FinalizationOutcome, LeafSet},
+	partial_state::PartialStateStore,
 	utils::is_descendent_of,
 	IoInfo, MemoryInfo, MemorySize, TrieCacheContext, UsageInfo,
 };
@@ -81,16 +85,15 @@ use sp_database::Transaction;
 use sp_runtime::{
 	generic::BlockId,
 	traits::{
-		Block as BlockT, Hash, HashingFor, Header as HeaderT, NumberFor, One, SaturatedConversion,
-		Zero,
+		Block as BlockT, HashingFor, Header as HeaderT, NumberFor, One, SaturatedConversion, Zero,
 	},
 	Justification, Justifications, StateVersion, Storage,
 };
 use sp_state_machine::{
 	backend::{AsTrieBackend, Backend as StateBackend},
-	BackendTransaction, ChildStorageCollection, DBValue, IndexOperation, IterArgs,
-	OffchainChangesCollection, StateMachineStats, StorageCollection, StorageIterator, StorageKey,
-	StorageValue, UsageInfo as StateUsageInfo,
+	BackendTransaction, ChildStorageCollection, DBValue, DeltaKeyOp, EstimationTrie,
+	IndexOperation, IterArgs, OffchainChangesCollection, StateMachineStats, StorageCollection,
+	StorageIterator, StorageKey, StorageValue, UsageInfo as StateUsageInfo,
 };
 use sp_trie::{cache::SharedTrieCache, prefixed_key, MemoryDB, MerkleValue, PrefixedMemoryDB};
 use utils::BLOCK_GAP_CURRENT_VERSION;
@@ -306,6 +309,30 @@ impl<B: BlockT> StateBackend<HashingFor<B>> for RefTrackingState<B> {
 		self.state.child_storage_root(child_info, delta, state_version)
 	}
 
+	fn record_proof_for_dirty_keys<'a>(
+		&self,
+		delta: impl Iterator<Item = (&'a [u8], DeltaKeyOp)>,
+		estimation_trie: &mut Option<EstimationTrie<HashingFor<B>>>,
+		state_version: StateVersion,
+	) {
+		self.state.record_proof_for_dirty_keys(delta, estimation_trie, state_version)
+	}
+
+	fn record_proof_for_child_dirty_keys<'a>(
+		&self,
+		child_info: &ChildInfo,
+		delta: impl Iterator<Item = (&'a [u8], DeltaKeyOp)>,
+		estimation_trie: &mut Option<EstimationTrie<HashingFor<B>>>,
+		state_version: StateVersion,
+	) {
+		self.state.record_proof_for_child_dirty_keys(
+			child_info,
+			delta,
+			estimation_trie,
+			state_version,
+		)
+	}
+
 	fn raw_iter(&self, args: IterArgs) -> Result<Self::RawIter, Self::Error> {
 		self.state.raw_iter(args).map(|inner| RawIter { inner })
 	}
@@ -484,7 +511,6 @@ struct PendingBlock<Block: BlockT> {
 	header: Block::Header,
 	justifications: Option<Justifications>,
 	body: Option<Vec<Block::Extrinsic>>,
-	indexed_body: Option<Vec<Vec<u8>>>,
 	leaf_state: NewBlockState,
 	register_as_leaf: bool,
 }
@@ -506,7 +532,8 @@ struct MetaUpdate<Block: BlockT> {
 	pub number: NumberFor<Block>,
 	pub is_best: bool,
 	pub is_finalized: bool,
-	pub with_state: bool,
+	/// Update the finalized-state checkpoint independently of header finality.
+	pub update_finalized_state: bool,
 }
 
 fn cache_header<Hash: std::cmp::Eq + std::hash::Hash, Header>(
@@ -545,7 +572,7 @@ impl<Block: BlockT> BlockchainDb<Block> {
 	}
 
 	fn update_meta(&self, update: MetaUpdate<Block>) {
-		let MetaUpdate { hash, number, is_best, is_finalized, with_state } = update;
+		let MetaUpdate { hash, number, is_best, is_finalized, update_finalized_state } = update;
 		let mut meta = self.meta.write();
 		if number.is_zero() {
 			meta.genesis_hash = hash;
@@ -556,10 +583,11 @@ impl<Block: BlockT> BlockchainDb<Block> {
 			meta.best_hash = hash;
 		}
 
+		if update_finalized_state {
+			meta.finalized_state = Some((hash, number));
+		}
+
 		if is_finalized {
-			if with_state {
-				meta.finalized_state = Some((hash, number));
-			}
 			meta.finalized_number = number;
 			meta.finalized_hash = hash;
 
@@ -918,6 +946,7 @@ pub struct BlockImportOperation<Block: BlockT> {
 	commit_state: bool,
 	create_gap: bool,
 	reset_storage: bool,
+	synced_state: bool,
 	index_ops: Vec<IndexOperation>,
 	prefetched_indexed_transactions: HashMap<DbHash, Vec<u8>>,
 }
@@ -990,20 +1019,13 @@ impl<Block: BlockT> sc_client_api::backend::BlockImportOperation<Block>
 		&mut self,
 		header: Block::Header,
 		body: Option<Vec<Block::Extrinsic>>,
-		indexed_body: Option<Vec<Vec<u8>>>,
 		justifications: Option<Justifications>,
 		leaf_state: NewBlockState,
 		register_as_leaf: bool,
 	) -> ClientResult<()> {
 		assert!(self.pending_block.is_none(), "Only one block per operation is allowed");
-		self.pending_block = Some(PendingBlock {
-			header,
-			body,
-			indexed_body,
-			justifications,
-			leaf_state,
-			register_as_leaf,
-		});
+		self.pending_block =
+			Some(PendingBlock { header, body, justifications, leaf_state, register_as_leaf });
 		Ok(())
 	}
 
@@ -1091,6 +1113,17 @@ impl<Block: BlockT> sc_client_api::backend::BlockImportOperation<Block>
 	fn set_create_gap(&mut self, create_gap: bool) {
 		self.create_gap = create_gap;
 	}
+
+	fn mark_state_synced(&mut self) -> ClientResult<()> {
+		// Commit it like a state import with no changes: `commit_state` records the block as
+		// having state and `reset_storage` optimizes the column as after any whole-state import.
+		// `synced_state` makes the commit check the block is the recorded target and drop the
+		// attempt's records.
+		self.commit_state = true;
+		self.reset_storage = true;
+		self.synced_state = true;
+		Ok(())
+	}
 }
 
 struct StorageDb<Block: BlockT> {
@@ -1099,15 +1132,26 @@ struct StorageDb<Block: BlockT> {
 	prefix_keys: bool,
 }
 
+impl<Block: BlockT> StorageDb<Block> {
+	/// The key a trie node is stored under in `STATE`.
+	///
+	/// With `prefix_keys` the node's trie position goes in front of its hash, so a node found at
+	/// two positions is stored twice. Without it the key is the hash alone: the database counts
+	/// references itself and holds such a node once. Reads and state sync writes both use this.
+	fn state_key<'a>(&self, hash: &'a Block::Hash, prefix: Prefix) -> Cow<'a, [u8]> {
+		if self.prefix_keys {
+			Cow::Owned(prefixed_key::<HashingFor<Block>>(hash, prefix))
+		} else {
+			Cow::Borrowed(hash.as_ref())
+		}
+	}
+}
+
 impl<Block: BlockT> sp_state_machine::Storage<HashingFor<Block>> for StorageDb<Block> {
 	fn get(&self, key: &Block::Hash, prefix: Prefix) -> Result<Option<DBValue>, String> {
-		if self.prefix_keys {
-			let key = prefixed_key::<HashingFor<Block>>(key, prefix);
-			self.state_db.get(&key, self)
-		} else {
-			self.state_db.get(key.as_ref(), self)
-		}
-		.map_err(|e| format!("Database backend error: {e:?}"))
+		self.state_db
+			.get(&*self.state_key(key, prefix), self)
+			.map_err(|e| format!("Database backend error: {e:?}"))
 	}
 }
 
@@ -1213,6 +1257,7 @@ pub struct Backend<Block: BlockT> {
 	io_stats: FrozenForDuration<(kvdb::IoStats, StateUsageInfo)>,
 	state_usage: Arc<StateUsageStats>,
 	genesis_state: RwLock<Option<Arc<DbGenesisStorage<Block>>>>,
+	partial_state: DbPartialState<Block>,
 	shared_trie_cache: Option<sp_trie::cache::SharedTrieCache<HashingFor<Block>>>,
 	pruning_filters: Vec<Arc<dyn PruningFilter>>,
 }
@@ -1396,17 +1441,22 @@ impl<Block: BlockT> Backend<Block> {
 			SharedTrieCache::new(sp_trie::cache::CacheSize::new(maximum_size), config.metrics_registry.as_ref())
 		});
 
+		let storage = Arc::new(storage_db);
+		let state_usage = Arc::new(StateUsageStats::new());
+		let partial_state =
+			DbPartialState::new(storage.clone(), blockchain.meta.clone(), state_usage.clone());
 		let backend = Backend {
-			storage: Arc::new(storage_db),
+			storage,
 			offchain_storage,
 			blockchain,
 			canonicalization_delay,
 			import_lock: Default::default(),
 			is_archive: is_archive_pruning,
 			io_stats: FrozenForDuration::new(std::time::Duration::from_secs(1)),
-			state_usage: Arc::new(StateUsageStats::new()),
+			state_usage,
 			blocks_pruning: config.blocks_pruning,
 			genesis_state: RwLock::new(None),
+			partial_state,
 			shared_trie_cache,
 			pruning_filters: config.pruning_filters.clone(),
 		};
@@ -1425,7 +1475,7 @@ impl<Block: BlockT> Backend<Block> {
 				number: info.finalized_number,
 				is_best: info.finalized_hash == info.best_hash,
 				is_finalized: true,
-				with_state: true,
+				update_finalized_state: true,
 			});
 		}
 
@@ -1452,6 +1502,8 @@ impl<Block: BlockT> Backend<Block> {
 			},
 			_ => {},
 		}
+
+		backend.partial_state.load()?;
 
 		db.commit(db_init_transaction)?;
 
@@ -1583,7 +1635,13 @@ impl<Block: BlockT> Backend<Block> {
 			);
 			current_transaction_justifications.insert(hash, justification);
 		}
-		Ok(MetaUpdate { hash, number, is_best: false, is_finalized: true, with_state })
+		Ok(MetaUpdate {
+			hash,
+			number,
+			is_best: false,
+			is_finalized: true,
+			update_finalized_state: with_state,
+		})
 	}
 
 	// performs forced canonicalization with a delay after importing a non-finalized block.
@@ -1637,6 +1695,9 @@ impl<Block: BlockT> Backend<Block> {
 	}
 
 	fn try_commit_operation(&self, mut operation: BlockImportOperation<Block>) -> ClientResult<()> {
+		// Locked while a state sync may be in progress.
+		let mut partial_state_status = self.partial_state.maybe_lock(&operation)?;
+
 		let mut transaction = Transaction::new();
 
 		operation.apply_aux(&mut transaction);
@@ -1713,9 +1774,6 @@ impl<Block: BlockT> Backend<Block> {
 					transaction.set_from_vec(columns::BODY_INDEX, &lookup_key, body);
 				}
 			}
-			if let Some(body) = pending_block.indexed_body {
-				apply_indexed_body::<Block>(&mut transaction, body);
-			}
 			if let Some(justifications) = pending_block.justifications {
 				transaction.set_from_vec(
 					columns::JUSTIFICATIONS,
@@ -1728,7 +1786,7 @@ impl<Block: BlockT> Backend<Block> {
 				transaction.set(columns::META, meta_keys::GENESIS_HASH, hash.as_ref());
 
 				if operation.commit_state {
-					transaction.set_from_vec(columns::META, meta_keys::FINALIZED_STATE, lookup_key);
+					transaction.set(columns::META, meta_keys::FINALIZED_STATE, &lookup_key);
 				} else {
 					// When we don't want to commit the genesis state, we still preserve it in
 					// memory to bootstrap consensus. It is queried for an initial list of
@@ -1738,6 +1796,10 @@ impl<Block: BlockT> Backend<Block> {
 						operation.db_updates.clone(),
 					)));
 				}
+			}
+
+			if operation.synced_state {
+				self.partial_state.complete(&partial_state_status, hash, &mut transaction)?;
 			}
 
 			let finalized = if operation.commit_state {
@@ -1806,13 +1868,20 @@ impl<Block: BlockT> Backend<Block> {
 						>,
 					)?;
 					apply_state_commit(&mut transaction, commit);
-					meta_updates.push(MetaUpdate {
-						hash,
-						number,
-						is_best: false,
-						is_finalized: true,
-						with_state: true,
-					});
+
+					// Only advance the state checkpoint; leave the finalized header unchanged.
+					let finalized_state = self.blockchain.meta.read().finalized_state;
+					if finalized_state.is_none_or(|(_, finalized_number)| finalized_number < number)
+					{
+						transaction.set(columns::META, meta_keys::FINALIZED_STATE, &lookup_key);
+						meta_updates.push(MetaUpdate {
+							hash,
+							number,
+							is_best: false,
+							is_finalized: false,
+							update_finalized_state: true,
+						});
+					}
 				}
 
 				// Check if need to finalize. Genesis is always finalized instantly.
@@ -1995,7 +2064,7 @@ impl<Block: BlockT> Backend<Block> {
 				number,
 				is_best: pending_block.leaf_state.is_best(),
 				is_finalized: finalized,
-				with_state: operation.commit_state,
+				update_finalized_state: finalized && operation.commit_state,
 			});
 			Some((pending_block.header, hash))
 		} else {
@@ -2016,7 +2085,7 @@ impl<Block: BlockT> Backend<Block> {
 					number: *number,
 					is_best: true,
 					is_finalized: false,
-					with_state: false,
+					update_finalized_state: false,
 				});
 			} else {
 				return Err(sp_blockchain::Error::UnknownBlock(format!(
@@ -2040,6 +2109,12 @@ impl<Block: BlockT> Backend<Block> {
 
 		if let Some((header, hash)) = imported {
 			trace!(target: "db", "DB Commit done {hash:?}");
+			if operation.synced_state {
+				// The target block is in, the attempt is over.
+				if let Some(status) = &mut partial_state_status {
+					**status = PartialStateStatus::Inactive;
+				}
+			}
 			let header_metadata = CachedHeaderMetadata::from(&header);
 			self.blockchain.insert_header_metadata(header_metadata.hash, header_metadata);
 			cache_header(&mut self.blockchain.header_cache.lock(), hash, Some(header));
@@ -2175,6 +2250,7 @@ impl<Block: BlockT> Backend<Block> {
 		// Discard all blocks from displaced branches
 		for &hash in displaced.displaced_blocks.iter() {
 			self.blockchain.insert_persisted_body_if_pinned(hash)?;
+			self.blockchain.insert_persisted_justifications_if_pinned(hash)?;
 			self.prune_block(transaction, BlockId::<Block>::hash(hash))?;
 		}
 		Ok(())
@@ -2357,13 +2433,6 @@ fn apply_index_ops<Block: BlockT>(
 	extrinsic_index.encode()
 }
 
-fn apply_indexed_body<Block: BlockT>(transaction: &mut Transaction<DbHash>, body: Vec<Vec<u8>>) {
-	for extrinsic in body {
-		let hash = sp_runtime::traits::BlakeTwo256::hash(&extrinsic);
-		transaction.store(columns::TRANSACTION, DbHash::from_slice(hash.as_ref()), extrinsic);
-	}
-}
-
 impl<Block> sc_client_api::backend::AuxStore for Backend<Block>
 where
 	Block: BlockT,
@@ -2415,6 +2484,7 @@ impl<Block: BlockT> sc_client_api::backend::Backend<Block> for Backend<Block> {
 			commit_state: false,
 			create_gap: true,
 			reset_storage: false,
+			synced_state: false,
 			index_ops: Default::default(),
 			prefetched_indexed_transactions: Default::default(),
 		})
@@ -2676,7 +2746,7 @@ impl<Block: BlockT> sc_client_api::backend::Backend<Block> for Backend<Block> {
 							number: number_to_revert,
 							is_best,
 							is_finalized: update_finalized,
-							with_state: false,
+							update_finalized_state: false,
 						});
 					},
 					None => return Ok(c.saturated_into::<NumberFor<Block>>()),
@@ -2887,6 +2957,10 @@ impl<Block: BlockT> sc_client_api::backend::Backend<Block> for Backend<Block> {
 		)
 	}
 
+	fn partial_state(&self) -> Option<&dyn PartialStateStore<Block>> {
+		Some(&self.partial_state)
+	}
+
 	fn pin_block(&self, hash: <Block as BlockT>::Hash) -> sp_blockchain::Result<()> {
 		let hint = || {
 			let header_metadata = self.blockchain.header_metadata(hash);
@@ -3017,7 +3091,7 @@ pub(crate) mod tests {
 		op.update_db_storage(overlay).unwrap();
 		header.state_root = root.into();
 
-		op.set_block_data(header.clone(), Some(body), None, None, NewBlockState::Best, true)
+		op.set_block_data(header.clone(), Some(body), None, NewBlockState::Best, true)
 			.unwrap();
 
 		backend.commit_operation(op)?;
@@ -3058,7 +3132,7 @@ pub(crate) mod tests {
 		op.update_db_storage(overlay).unwrap();
 		header.state_root = root.into();
 
-		op.set_block_data(header.clone(), Some(body), None, None, NewBlockState::Best, true)
+		op.set_block_data(header.clone(), Some(body), None, NewBlockState::Best, true)
 			.unwrap();
 
 		backend.commit_operation(op)?;
@@ -3084,7 +3158,6 @@ pub(crate) mod tests {
 		op.set_block_data(
 			header.clone(),
 			Some(vec![]),
-			None,
 			None,
 			if best { NewBlockState::Best } else { NewBlockState::Normal },
 			true,
@@ -3125,7 +3198,7 @@ pub(crate) mod tests {
 			.0;
 		header.state_root = root.into();
 
-		op.set_block_data(header.clone(), None, None, None, NewBlockState::Normal, true)
+		op.set_block_data(header.clone(), None, None, NewBlockState::Normal, true)
 			.unwrap();
 		backend.commit_operation(op).unwrap();
 
@@ -3156,7 +3229,7 @@ pub(crate) mod tests {
 						extrinsics_root: Default::default(),
 					};
 
-					op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+					op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 						.unwrap();
 					db.commit_operation(op).unwrap();
 				}
@@ -3218,7 +3291,7 @@ pub(crate) mod tests {
 				state_version,
 			)
 			.unwrap();
-			op.set_block_data(header.clone(), Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header.clone(), Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			db.commit_operation(op).unwrap();
@@ -3253,7 +3326,7 @@ pub(crate) mod tests {
 			header.state_root = root.into();
 
 			op.update_storage(storage, Vec::new()).unwrap();
-			op.set_block_data(header.clone(), Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header.clone(), Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			db.commit_operation(op).unwrap();
@@ -3295,7 +3368,7 @@ pub(crate) mod tests {
 			.unwrap();
 
 			key = op.db_updates.insert(EMPTY_PREFIX, b"hello");
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -3332,7 +3405,7 @@ pub(crate) mod tests {
 
 			op.db_updates.insert(EMPTY_PREFIX, b"hello");
 			op.db_updates.remove(&key, EMPTY_PREFIX);
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -3368,7 +3441,7 @@ pub(crate) mod tests {
 			let hash = header.hash();
 
 			op.db_updates.remove(&key, EMPTY_PREFIX);
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -3401,7 +3474,7 @@ pub(crate) mod tests {
 				.into();
 			let hash = header.hash();
 
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -3428,7 +3501,7 @@ pub(crate) mod tests {
 				.into();
 			let hash = header.hash();
 
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -3755,7 +3828,7 @@ pub(crate) mod tests {
 				extrinsics_root: ext_root,
 			};
 			let mut op = backend.begin_operation().unwrap();
-			op.set_block_data(header.clone(), Some(vec![]), None, None, state, register_as_leaf)
+			op.set_block_data(header.clone(), Some(vec![]), None, state, register_as_leaf)
 				.unwrap();
 			backend.commit_operation(op).unwrap();
 			header.hash()
@@ -4240,7 +4313,7 @@ pub(crate) mod tests {
 				state_version,
 			)
 			.unwrap();
-			op.set_block_data(header.clone(), Some(vec![]), None, None, NewBlockState::Best, true)
+			op.set_block_data(header.clone(), Some(vec![]), None, NewBlockState::Best, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -4276,7 +4349,7 @@ pub(crate) mod tests {
 			let hash = header.hash();
 
 			op.update_storage(storage, Vec::new()).unwrap();
-			op.set_block_data(header, Some(vec![]), None, None, NewBlockState::Normal, true)
+			op.set_block_data(header, Some(vec![]), None, NewBlockState::Normal, true)
 				.unwrap();
 
 			backend.commit_operation(op).unwrap();
@@ -4287,7 +4360,7 @@ pub(crate) mod tests {
 		{
 			let header = backend.blockchain().header(hash1).unwrap().unwrap();
 			let mut op = backend.begin_operation().unwrap();
-			op.set_block_data(header, None, None, None, NewBlockState::Best, true).unwrap();
+			op.set_block_data(header, None, None, NewBlockState::Best, true).unwrap();
 			backend.commit_operation(op).unwrap();
 		}
 
@@ -5470,13 +5543,13 @@ pub(crate) mod tests {
 			extrinsics_root: Default::default(),
 		};
 		let mut op = backend.begin_operation().unwrap();
-		op.set_block_data(header, None, None, None, NewBlockState::Best, true).unwrap();
+		op.set_block_data(header, None, None, NewBlockState::Best, true).unwrap();
 		assert!(matches!(backend.commit_operation(op), Err(sp_blockchain::Error::SetHeadTooOld)));
 
 		// Insert 2 as best again.
 		let header = backend.blockchain().header(block2).unwrap().unwrap();
 		let mut op = backend.begin_operation().unwrap();
-		op.set_block_data(header, None, None, None, NewBlockState::Best, true).unwrap();
+		op.set_block_data(header, None, None, NewBlockState::Best, true).unwrap();
 		backend.commit_operation(op).unwrap();
 		assert_eq!(backend.blockchain().info().best_hash, block2);
 	}
@@ -5494,10 +5567,109 @@ pub(crate) mod tests {
 		let header = backend.blockchain().header(block1).unwrap().unwrap();
 
 		let mut op = backend.begin_operation().unwrap();
-		op.set_block_data(header, None, None, None, NewBlockState::Final, true).unwrap();
+		op.set_block_data(header, None, None, NewBlockState::Final, true).unwrap();
 		backend.commit_operation(op).unwrap();
 
 		assert_eq!(backend.blockchain().info().finalized_hash, block1);
+	}
+
+	#[test]
+	fn restoring_state_survives_restart_and_continues() {
+		let source = Backend::<Block>::new_test_with_tx_storage(BlocksPruning::KeepAll, 0);
+		let backend = Backend::<Block>::new_test(10, 10);
+		let genesis = insert_header(&source, 0, Default::default(), None, Default::default());
+		assert_eq!(
+			insert_header(&backend, 0, Default::default(), None, Default::default()),
+			genesis,
+		);
+
+		// Header sync can finalize blocks before their state is available locally.
+		let mut blocks = vec![genesis];
+		for number in 1..=3 {
+			let parent = blocks[number - 1];
+			let hash = insert_header(&source, number as u64, parent, None, Default::default());
+			source.finalize_block(hash, None).unwrap();
+			let header = source.blockchain().header(hash).unwrap().unwrap();
+			let mut op = backend.begin_operation().unwrap();
+			op.set_block_data(header, None, None, NewBlockState::Best, true).unwrap();
+			backend.commit_operation(op).unwrap();
+			backend.finalize_block(hash, None).unwrap();
+			blocks.push(hash);
+		}
+		assert_eq!(backend.blockchain().info().finalized_hash, blocks[3]);
+		assert_eq!(backend.blockchain().info().finalized_state, Some((genesis, 0)));
+
+		// Restore two blocks so recovery must preserve finality on subsequent imports too.
+		for number in 1..=2 {
+			let parent = blocks[number - 1];
+			let header = backend.blockchain().header(blocks[number]).unwrap().unwrap();
+			let mut op = backend.begin_operation().unwrap();
+			backend.begin_state_operation(&mut op, parent).unwrap();
+			let (root, overlay) = op.old_state.storage_root(
+				vec![(parent.as_ref(), Some(parent.as_ref()))].into_iter(),
+				StateVersion::V1,
+			);
+			assert_eq!(*header.state_root(), root);
+			op.update_db_storage(overlay).unwrap();
+			op.set_block_data(header, Some(Vec::new()), None, NewBlockState::Normal, true)
+				.unwrap();
+			backend.commit_operation(op).unwrap();
+		}
+		let restored = backend.blockchain().info();
+
+		let db = backend.storage.db.clone();
+		drop(backend);
+		let backend = reopen_backend(db, BlocksPruning::Some(10));
+		let reopened = backend.blockchain().info();
+
+		// Recovery must continue at the next missing state after the backend is reopened.
+		assert!(!backend.have_state_at(blocks[3], 3));
+		let parent = blocks[2];
+		let header = backend.blockchain().header(blocks[3]).unwrap().unwrap();
+		let mut op = backend.begin_operation().unwrap();
+		backend.begin_state_operation(&mut op, parent).unwrap();
+		let (root, overlay) = op.old_state.storage_root(
+			vec![(parent.as_ref(), Some(parent.as_ref()))].into_iter(),
+			StateVersion::V1,
+		);
+		assert_eq!(*header.state_root(), root);
+		op.update_db_storage(overlay).unwrap();
+		op.set_block_data(header, Some(Vec::new()), None, NewBlockState::Normal, true)
+			.unwrap();
+		backend
+			.commit_operation(op)
+			.expect("state recovery must continue after reopening");
+
+		let info = backend.blockchain().info();
+		assert_eq!(restored.finalized_state, Some((blocks[2], 2)));
+		assert_eq!(reopened.finalized_state, Some((blocks[2], 2)));
+		assert_eq!(info.finalized_state, Some((blocks[3], 3)));
+		for info in [restored, reopened, info] {
+			assert_eq!((info.finalized_hash, info.finalized_number), (blocks[3], 3));
+			assert_eq!((info.best_hash, info.best_number), (blocks[3], 3));
+		}
+		let state = backend.state_at(blocks[3], TrieCacheContext::Untrusted).unwrap();
+		for parent in &blocks[..3] {
+			assert_eq!(state.storage(parent.as_ref()).unwrap(), Some(parent.as_ref().to_vec()));
+		}
+
+		// Reimporting older finalized state must preserve the source's newer checkpoint.
+		let mut op = source.begin_operation().unwrap();
+		source.begin_state_operation(&mut op, genesis).unwrap();
+		let (_, overlay) = op.old_state.storage_root(
+			[(genesis.as_ref(), Some(genesis.as_ref()))].into_iter(),
+			StateVersion::V1,
+		);
+		op.update_db_storage(overlay).unwrap();
+		let header = source.blockchain().header(blocks[1]).unwrap().unwrap();
+		op.set_block_data(header, None, None, NewBlockState::Normal, true).unwrap();
+		source.commit_operation(op).unwrap();
+		assert_eq!(source.blockchain().info().finalized_state, Some((blocks[3], 3)));
+
+		let db = source.storage.db.clone();
+		drop(source);
+		let source = reopen_backend(db, BlocksPruning::KeepAll);
+		assert_eq!(source.blockchain().info().finalized_state, Some((blocks[3], 3)));
 	}
 
 	#[test]
@@ -5557,15 +5729,8 @@ pub(crate) mod tests {
 				extrinsics_root: Default::default(),
 			};
 
-			op.set_block_data(
-				header.clone(),
-				Some(Vec::new()),
-				None,
-				None,
-				NewBlockState::Normal,
-				true,
-			)
-			.unwrap();
+			op.set_block_data(header.clone(), Some(Vec::new()), None, NewBlockState::Normal, true)
+				.unwrap();
 
 			backend.commit_operation(op).unwrap();
 
@@ -5583,15 +5748,8 @@ pub(crate) mod tests {
 				extrinsics_root: Default::default(),
 			};
 
-			op.set_block_data(
-				header.clone(),
-				Some(Vec::new()),
-				None,
-				None,
-				NewBlockState::Normal,
-				true,
-			)
-			.unwrap();
+			op.set_block_data(header.clone(), Some(Vec::new()), None, NewBlockState::Normal, true)
+				.unwrap();
 
 			backend.commit_operation(op).unwrap();
 
@@ -5609,15 +5767,8 @@ pub(crate) mod tests {
 				extrinsics_root: H256::from_low_u64_le(42),
 			};
 
-			op.set_block_data(
-				header.clone(),
-				Some(Vec::new()),
-				None,
-				None,
-				NewBlockState::Normal,
-				true,
-			)
-			.unwrap();
+			op.set_block_data(header.clone(), Some(Vec::new()), None, NewBlockState::Normal, true)
+				.unwrap();
 
 			backend.commit_operation(op).unwrap();
 
@@ -5765,7 +5916,6 @@ pub(crate) mod tests {
 					header.clone(),
 					Some(Vec::new()),
 					None,
-					None,
 					NewBlockState::Normal,
 					true,
 				)
@@ -5810,7 +5960,6 @@ pub(crate) mod tests {
 				op.set_block_data(
 					header.clone(),
 					Some(Vec::new()),
-					None,
 					None,
 					NewBlockState::Normal,
 					true,
@@ -5857,7 +6006,6 @@ pub(crate) mod tests {
 					header.clone(),
 					Some(Vec::new()),
 					None,
-					None,
 					NewBlockState::Best,
 					true,
 				)
@@ -5894,7 +6042,6 @@ pub(crate) mod tests {
 				op.set_block_data(
 					header.clone(),
 					Some(Vec::new()),
-					None,
 					None,
 					NewBlockState::Best,
 					true,
@@ -6241,6 +6388,48 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn pinned_displaced_block_keeps_justifications() {
+		let backend = Backend::<Block>::new_test_with_tx_storage(BlocksPruning::Some(1), 10);
+
+		let genesis =
+			insert_block(&backend, 0, Default::default(), None, Default::default(), vec![], None)
+				.unwrap();
+		let block_1 =
+			insert_block(&backend, 1, genesis, None, Default::default(), vec![], None).unwrap();
+
+		// A fork block imported together with a justification.
+		let justifications = Justifications::from((CONS0_ENGINE_ID, vec![1, 2, 3]));
+		let header = Header {
+			number: 1,
+			parent_hash: genesis,
+			state_root: BlakeTwo256::trie_root(Vec::new(), StateVersion::V1),
+			digest: Default::default(),
+			extrinsics_root: H256::random(),
+		};
+		let fork = header.hash();
+		let mut op = backend.begin_operation().unwrap();
+		backend.begin_state_operation(&mut op, genesis).unwrap();
+		op.set_block_data(
+			header,
+			Some(vec![]),
+			Some(justifications.clone()),
+			NewBlockState::Normal,
+			true,
+		)
+		.unwrap();
+		backend.commit_operation(op).unwrap();
+
+		backend.pin_block(fork).unwrap();
+		backend.finalize_block(block_1, None).unwrap();
+
+		let bc = backend.blockchain();
+		assert_eq!(Some(justifications), bc.justifications(fork).unwrap());
+
+		backend.unpin_block(fork);
+		assert_eq!(None, bc.justifications(fork).unwrap());
+	}
+
+	#[test]
 	fn prune_blocks_with_empty_predicates_prunes_all() {
 		// Test backward compatibility: empty predicates means all blocks are pruned
 		let backend = Backend::<Block>::new_test_with_tx_storage_and_filters(
@@ -6445,7 +6634,7 @@ pub(crate) mod tests {
 
 		let mut op = backend.begin_operation().unwrap();
 		// body = None triggers MissingBody gap when parent exists
-		op.set_block_data(header.clone(), None, None, None, NewBlockState::Best, true)
+		op.set_block_data(header.clone(), None, None, NewBlockState::Best, true)
 			.unwrap();
 		backend.commit_operation(op).unwrap();
 
@@ -6453,7 +6642,7 @@ pub(crate) mod tests {
 	}
 
 	/// Re-open a backend from an existing database with the given blocks pruning mode.
-	fn reopen_backend(
+	pub(crate) fn reopen_backend(
 		db: Arc<dyn sp_database::Database<DbHash>>,
 		blocks_pruning: BlocksPruning,
 	) -> Backend<Block> {

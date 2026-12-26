@@ -595,6 +595,8 @@ impl Decode for MultiAssets {
 	}
 }
 
+/// Fails if an asset can't be converted, or if the converted assets aren't sorted, or an asset id
+/// is repeated, which decoding would reject.
 impl TryFrom<NewMultiAssets> for MultiAssets {
 	type Error = ();
 	fn try_from(new: NewMultiAssets) -> Result<Self, Self::Error> {
@@ -603,7 +605,7 @@ impl TryFrom<NewMultiAssets> for MultiAssets {
 			.into_iter()
 			.map(MultiAsset::try_from)
 			.collect::<Result<Vec<_>, ()>>()?;
-		Ok(MultiAssets(v))
+		Self::from_sorted_and_deduplicated(v)
 	}
 }
 

@@ -331,8 +331,8 @@ pub struct RpcConfiguration {
 	pub max_subs_per_conn: u32,
 	/// JSON-RPC server default port.
 	pub port: u16,
-	/// The number of messages the JSON-RPC server is allowed to keep in memory.
-	pub message_buffer_capacity: u32,
+	/// The number of messages the JSON-RPC server is allowed to keep in memory per connection.
+	pub message_buffer_capacity: NonZeroU32,
 	/// JSON-RPC server batch config.
 	pub batch_config: RpcBatchRequestConfig,
 	/// RPC rate limit per minute.

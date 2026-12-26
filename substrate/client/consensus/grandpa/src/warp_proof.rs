@@ -218,7 +218,12 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			let hash = proof.header.hash();
 			let number = *proof.header.number();
 
-			if let Some((set_id, list)) = hard_forks.get(&(hash, number)) {
+			let is_target = fragment_num == self.proofs.len() - 1 && self.is_finished;
+
+			if let Some((set_id, list)) = hard_forks
+				.get(&(hash, number))
+				.filter(|(set_id, _)| *set_id > current_set_id && !is_target)
+			{
 				current_set_id = *set_id;
 				current_authorities = list.clone();
 			} else {
@@ -236,7 +241,7 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 				if let Some(scheduled_change) = find_scheduled_change::<Block>(&proof.header) {
 					current_authorities = scheduled_change.next_authorities;
 					current_set_id += 1;
-				} else if fragment_num != self.proofs.len() - 1 || !self.is_finished {
+				} else if !is_target {
 					// Only the last fragment of the last proof message is allowed to be missing the
 					// authority set change.
 					return Err(Error::InvalidProof(
@@ -515,5 +520,75 @@ mod tests {
 
 		assert_eq!(new_set_id, current_set_id);
 		assert_eq!(new_authorities, expected_authorities);
+	}
+
+	#[test]
+	fn warp_sync_proof_hard_fork_must_advance_set_and_not_be_target() {
+		use super::WarpSyncFragment;
+		use sp_runtime::traits::Header as _;
+		use substrate_test_runtime_client::runtime::{Block, Header};
+
+		let header = Header::new(
+			1,
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+		);
+		let justification: GrandpaJustification<Block> =
+			sp_consensus_grandpa::GrandpaJustification {
+				round: 1,
+				commit: finality_grandpa::Commit {
+					target_hash: header.hash(),
+					target_number: 1,
+					precommits: Vec::new(),
+				},
+				votes_ancestries: Vec::new(),
+			}
+			.into();
+		let authorities = vec![(Ed25519Keyring::Alice.public().into(), 1)];
+		let hard_forks: std::collections::HashMap<_, _> =
+			[((header.hash(), 1), (5, authorities.clone()))].into_iter().collect();
+		let proof = |is_finished| WarpSyncProof::<Block> {
+			proofs: vec![WarpSyncFragment {
+				header: header.clone(),
+				justification: justification.clone(),
+			}],
+			is_finished,
+		};
+
+		assert_eq!(
+			proof(false).verify(2, authorities.clone(), &hard_forks).unwrap(),
+			(5, authorities.clone())
+		);
+		assert!(proof(false).verify(5, authorities.clone(), &hard_forks).is_err());
+		assert!(proof(false).verify(9, authorities.clone(), &hard_forks).is_err());
+		assert!(proof(true).verify(2, authorities.clone(), &hard_forks).is_err());
+
+		// Consecutive hard forks apply in order, but not replayed in reverse.
+		let next = Header::new(
+			2,
+			Default::default(),
+			Default::default(),
+			header.hash(),
+			Default::default(),
+		);
+		let mut hard_forks = hard_forks;
+		hard_forks.insert((next.hash(), 2), (6, authorities.clone()));
+		let proof = |headers: [&Header; 2]| WarpSyncProof::<Block> {
+			proofs: headers
+				.into_iter()
+				.map(|header| WarpSyncFragment {
+					header: header.clone(),
+					justification: justification.clone(),
+				})
+				.collect(),
+			is_finished: false,
+		};
+		assert_eq!(
+			proof([&header, &next]).verify(2, authorities.clone(), &hard_forks).unwrap(),
+			(6, authorities.clone())
+		);
+		assert!(proof([&next, &header]).verify(2, authorities.clone(), &hard_forks).is_err());
 	}
 }

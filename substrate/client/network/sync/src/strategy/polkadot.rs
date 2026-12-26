@@ -26,30 +26,29 @@ use crate::{
 	strategy::{
 		chain_sync::{ChainSync, ChainSyncMode, GapSyncBodyPolicyProvider},
 		state::StateStrategy,
+		state_sync::{StateSync, STALE_TARGET_DISTANCE, STALE_TARGET_FAILED_REQUESTS},
 		warp::{WarpSync, WarpSyncConfig},
 		StrategyKey, SyncingAction, SyncingStrategy,
 	},
-	types::SyncStatus,
+	types::{SyncState, SyncStatus},
 	LOG_TARGET,
 };
 use log::{debug, error, info, warn};
 use prometheus_endpoint::Registry;
-use sc_client_api::{BlockBackend, ProofProvider};
+use sc_client_api::{BlockBackend, PartialStateImport, ProofProvider};
 use sc_consensus::{BlockImportError, BlockImportStatus};
 use sc_network::ProtocolName;
 use sc_network_common::sync::{message::BlockAnnounce, SyncMode};
 use sc_network_types::PeerId;
 use sp_blockchain::{Error as ClientError, HeaderBackend, HeaderMetadata};
-use sp_runtime::traits::{Block as BlockT, Header, NumberFor};
+use sp_runtime::traits::{Block as BlockT, CheckedSub, Header, NumberFor};
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 /// Corresponding `ChainSync` mode.
 fn chain_sync_mode(sync_mode: SyncMode) -> ChainSyncMode {
 	match sync_mode {
 		SyncMode::Full => ChainSyncMode::Full,
-		SyncMode::LightState { skip_proofs, storage_chain_mode } => {
-			ChainSyncMode::LightState { skip_proofs, storage_chain_mode }
-		},
+		SyncMode::LightState => ChainSyncMode::LightState,
 		SyncMode::Warp => ChainSyncMode::Full,
 	}
 }
@@ -93,6 +92,10 @@ pub struct PolkadotSyncingStrategy<B: BlockT, Client> {
 	/// Connected peers and their best blocks used to seed a new strategy when switching to it in
 	/// `PolkadotSyncingStrategy::proceed_to_next`.
 	peer_best_blocks: HashMap<PeerId, (B::Hash, NumberFor<B>)>,
+	/// Warp sync configuration and protocol name, needed to start the warp sync again. `Some`
+	/// from a startup that resumed a state sync until `restart_warp_sync_if_stale` starts the
+	/// warp sync over.
+	warp_restart: Option<(WarpSyncConfig<B>, Option<ProtocolName>)>,
 }
 
 impl<B: BlockT, Client> SyncingStrategy<B> for PolkadotSyncingStrategy<B, Client>
@@ -102,6 +105,7 @@ where
 		+ BlockBackend<B>
 		+ HeaderMetadata<B, Error = sp_blockchain::Error>
 		+ ProofProvider<B>
+		+ PartialStateImport<B>
 		+ Send
 		+ Sync
 		+ 'static,
@@ -245,6 +249,19 @@ where
 		}
 	}
 
+	fn on_request_failed(&mut self, peer_id: &PeerId, key: StrategyKey) {
+		// `WarpSync` only learns of it when the peer is disconnected.
+		if key == StateStrategy::<B>::STRATEGY_KEY {
+			if let Some(state) = &mut self.state {
+				state.on_request_failed(peer_id);
+			}
+		} else if key == ChainSync::<B, Client>::STRATEGY_KEY {
+			if let Some(chain_sync) = &mut self.chain_sync {
+				chain_sync.on_request_failed(peer_id, key);
+			}
+		}
+	}
+
 	fn on_blocks_processed(
 		&mut self,
 		imported: usize,
@@ -314,6 +331,8 @@ where
 		&mut self,
 		network_service: &NetworkServiceHandle,
 	) -> Result<Vec<SyncingAction<B>>, ClientError> {
+		self.restart_warp_sync_if_stale();
+
 		// This function presumes that strategies are executed serially and must be refactored once
 		// we have parallel strategies.
 		let actions: Vec<_> = if let Some(ref mut warp) = self.warp {
@@ -341,6 +360,7 @@ where
 		+ BlockBackend<B>
 		+ HeaderMetadata<B, Error = sp_blockchain::Error>
 		+ ProofProvider<B>
+		+ PartialStateImport<B>
 		+ Send
 		+ Sync
 		+ 'static,
@@ -361,6 +381,25 @@ where
 		}
 
 		if let SyncMode::Warp = config.mode {
+			// An interrupted state sync is resumed as recorded. No warp proof is downloaded again,
+			// so no authority set change above its target is imported header-only, and the target
+			// never moves. If the target turns out too old, the warp sync starts over.
+			if let Some(resumable) = client.resumable_partial_state()? {
+				let state = StateStrategy::new_with_provider(
+					Box::new(StateSync::resume(client.clone(), resumable)),
+					std::iter::empty(),
+					config.state_request_protocol_name.clone(),
+				);
+				return Ok(Self {
+					config,
+					client,
+					warp: None,
+					state: Some(state),
+					chain_sync: None,
+					peer_best_blocks: Default::default(),
+					warp_restart: warp_sync_config.zip(Some(warp_sync_protocol_name)),
+				});
+			}
 			let warp_sync_config = warp_sync_config
 				.expect("Warp sync configuration must be supplied in warp sync mode.");
 			let warp_sync = WarpSync::new(
@@ -377,6 +416,7 @@ where
 				state: None,
 				chain_sync: None,
 				peer_best_blocks: Default::default(),
+				warp_restart: None,
 			})
 		} else {
 			let chain_sync = ChainSync::new(
@@ -397,11 +437,74 @@ where
 				state: None,
 				chain_sync: Some(chain_sync),
 				peer_best_blocks: Default::default(),
+				warp_restart: None,
 			})
 		}
 	}
 
-	/// Proceed with the next strategy if the active one finished.
+	/// Start the warp sync over if the resumed state sync has a target too old to download.
+	///
+	/// A parachain is given its finalized head at startup, and the target is too old when it is
+	/// [`STALE_TARGET_DISTANCE`] blocks or more below that head. Other chains do not know the
+	/// finalized block of their peers: there the target is too old once
+	/// [`STALE_TARGET_FAILED_REQUESTS`] state requests in a row failed.
+	///
+	/// The old attempt is abandoned first, so no later start resumes it. Its nodes stay in the
+	/// database until the state sync that follows the warp sync begins, which removes them.
+	fn restart_warp_sync_if_stale(&mut self) {
+		// Only a state sync resumed at startup is checked.
+		let (Some(state), Some((warp_sync_config, _))) = (&self.state, &self.warp_restart) else {
+			return;
+		};
+		// A download with every chunk written is idle: it needs no peer, only the import is left.
+		let SyncState::Downloading { target } = state.status().state else { return };
+		let stale = match warp_sync_config {
+			WarpSyncConfig::WithTarget(finalized) => finalized
+				.number()
+				.checked_sub(&target)
+				.is_some_and(|distance| distance >= STALE_TARGET_DISTANCE.into()),
+			WarpSyncConfig::WithProvider(_) => {
+				state.failed_requests() >= STALE_TARGET_FAILED_REQUESTS
+			},
+		};
+		// Recent enough: the resumed state sync goes on.
+		if !stale {
+			return;
+		}
+		// The record goes first, from here on no start resumes this target.
+		// If that fails, the state sync goes on and the next call tries again.
+		if let Err(e) = self.client.abandon_partial_state() {
+			warn!(
+				target: LOG_TARGET,
+				"Failed to abandon the state sync of #{target}, it goes on: {e}",
+			);
+			return;
+		}
+		let Some((warp_sync_config, warp_sync_protocol_name)) = self.warp_restart.take() else {
+			return;
+		};
+		info!(
+			target: LOG_TARGET,
+			"The resumed state sync of #{target} is too old for the peers to serve. Starting the \
+			 warp sync over.",
+		);
+		// Too old: a new warp sync replaces the state sync and takes over its peers.
+		let mut warp_sync = WarpSync::new(
+			self.client.clone(),
+			warp_sync_config,
+			warp_sync_protocol_name,
+			self.config.block_downloader.clone(),
+			self.config.min_peers_to_start_warp_sync,
+		);
+		for (peer_id, (best_hash, best_number)) in &self.peer_best_blocks {
+			warp_sync.add_peer(*peer_id, *best_hash, *best_number);
+		}
+		self.state = None;
+		self.warp = Some(warp_sync);
+	}
+
+	/// Proceed with the next strategy if the active one finished. A state sync that failed is an
+	/// error: the database has no state for a block sync to start from.
 	pub fn proceed_to_next(&mut self) -> Result<(), ClientError> {
 		// The strategies are switched as `WarpSync` -> `StateStrategy` -> `ChainSync`.
 		if let Some(ref mut warp) = self.warp {
@@ -411,15 +514,16 @@ where
 						target: LOG_TARGET,
 						"Warp sync is complete, continuing with state sync."
 					);
+					let peers = self
+						.peer_best_blocks
+						.iter()
+						.map(|(peer_id, (_, best_number))| (*peer_id, *best_number));
 					let state_sync = StateStrategy::new(
 						self.client.clone(),
 						res.target_header,
 						res.target_body,
 						res.target_justifications,
-						false,
-						self.peer_best_blocks
-							.iter()
-							.map(|(peer_id, (_, best_number))| (*peer_id, *best_number)),
+						peers,
 						self.config.state_request_protocol_name.clone(),
 					);
 
@@ -461,7 +565,34 @@ where
 			if state.is_succeeded() {
 				info!(target: LOG_TARGET, "State sync is complete, continuing with block sync.");
 			} else {
-				error!(target: LOG_TARGET, "State sync failed. Falling back to full sync.");
+				// The record of a download survives a failed import, so that a restart imports
+				// again without downloading. A run that starts from a completed download is that
+				// second try. If its import fails, the record goes and the next start warp syncs
+				// from scratch. Otherwise the same import would fail at every start.
+				if state.resumed_complete() {
+					match self.client.abandon_partial_state() {
+						Ok(()) => warn!(
+							target: LOG_TARGET,
+							"The target block of the state sync completed earlier failed to \
+							 import again. Its download is dropped, the next start warp syncs \
+							 from scratch.",
+						),
+						Err(e) => warn!(
+							target: LOG_TARGET,
+							"Failed to abandon the state sync whose target block does not \
+							 import, the next start tries the import again: {e}",
+						),
+					}
+				}
+				// Warp sync leaves the database without any state, the genesis one included, so a
+				// block sync has nothing to execute blocks on. The error ends the syncing engine,
+				// and the node stops.
+				error!(
+					target: LOG_TARGET,
+					"State sync failed and the database has no state to sync blocks from. Restart \
+					 the node to try again.",
+				);
+				return Err(ClientError::Backend("State sync failed".into()));
 			}
 			let chain_sync = match ChainSync::new(
 				chain_sync_mode(self.config.mode),
@@ -489,5 +620,267 @@ where
 		} else {
 			unreachable!("Only warp & state strategies can finish; qed")
 		}
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+	use crate::{
+		mock::MockBlockDownloader,
+		service::network::NetworkServiceProvider,
+		strategy::{
+			chain_sync::{test::client_knowing_header_only, GapSyncBodyPolicy},
+			state_sync::begin_and_wait,
+			warp::test::MockWarpSyncProvider,
+		},
+	};
+	use sc_client_api::partial_state::{PartialStateTarget, ResumablePartialState};
+	use substrate_test_runtime_client::{
+		runtime::{Block, Header as TestHeader},
+		DefaultTestClientBuilderExt, TestClientBuilder, TestClientBuilderExt,
+	};
+
+	fn header(number: u64) -> TestHeader {
+		TestHeader::new(
+			number,
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+		)
+	}
+
+	fn warp_mode_config() -> PolkadotSyncingStrategyConfig<Block> {
+		PolkadotSyncingStrategyConfig {
+			mode: SyncMode::Warp,
+			max_parallel_downloads: 1,
+			max_blocks_per_request: 64,
+			min_peers_to_start_warp_sync: None,
+			metrics_registry: None,
+			state_request_protocol_name: ProtocolName::from("/state/2"),
+			block_downloader: Arc::new(MockBlockDownloader::new()),
+			gap_sync_body_policy: Arc::new(|| Ok(GapSyncBodyPolicy::HeadersOnly)),
+		}
+	}
+
+	/// A warp-syncing node that finds a recorded state sync resumes it as it was: no warp phase,
+	/// so the warp target cannot replace the recorded one. Without a record it warp syncs.
+	#[test]
+	fn warp_mode_resumes_a_recorded_state_sync_without_a_warp_phase() {
+		let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+		begin_and_wait(
+			&*client,
+			PartialStateTarget { header: header(1), body: None, justifications: None },
+		)
+		.unwrap();
+		let strategy = PolkadotSyncingStrategy::new(
+			warp_mode_config(),
+			client,
+			Some(WarpSyncConfig::WithTarget(header(5))),
+			None,
+		)
+		.unwrap();
+		assert!(strategy.warp.is_none() && strategy.state.is_some());
+		assert_eq!(
+			strategy.status().best_seen_block,
+			Some(1),
+			"the recorded target, not the warp one"
+		);
+
+		let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+		let strategy = PolkadotSyncingStrategy::new(
+			warp_mode_config(),
+			client,
+			Some(WarpSyncConfig::WithTarget(header(5))),
+			None,
+		)
+		.unwrap();
+		assert!(strategy.warp.is_some() && strategy.state.is_none());
+	}
+
+	/// A resumed state sync starts the warp sync over when its target is too old. A parachain
+	/// tells by the finalized head it is given: `STALE_TARGET_DISTANCE` blocks or more past the
+	/// target. Other chains tell by `STALE_TARGET_FAILED_REQUESTS` state requests failing in a row.
+	#[test]
+	fn warp_mode_restarts_the_warp_sync_when_the_resumed_target_is_too_old() {
+		let network_provider = NetworkServiceProvider::new();
+		let network_handle = network_provider.handle();
+		// Resume the state sync of block 1.
+		let resumed = |warp_sync_config| {
+			let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+			begin_and_wait(
+				&*client,
+				PartialStateTarget { header: header(1), body: None, justifications: None },
+			)
+			.unwrap();
+			PolkadotSyncingStrategy::new(warp_mode_config(), client, Some(warp_sync_config), None)
+				.unwrap()
+		};
+		let stale = 1 + STALE_TARGET_DISTANCE as u64;
+
+		let mut strategy = resumed(WarpSyncConfig::WithTarget(header(stale - 1)));
+		strategy.actions(&network_handle).unwrap();
+		assert!(strategy.warp.is_none() && strategy.state.is_some(), "recent enough");
+		assert!(strategy.client.resumable_partial_state().unwrap().is_some(), "still recorded");
+
+		let mut strategy = resumed(WarpSyncConfig::WithTarget(header(stale)));
+		strategy.actions(&network_handle).unwrap();
+		assert!(strategy.warp.is_some() && strategy.state.is_none(), "too old");
+		assert!(strategy.client.resumable_partial_state().unwrap().is_none(), "abandoned");
+
+		// Without a finalized head the best block of a peer does not count, however far it is.
+		// Each peer is asked for the state, its request fails and it is dropped. That counts once.
+		let provider = Arc::new(MockWarpSyncProvider::<Block>::new());
+		let mut strategy = resumed(WarpSyncConfig::WithProvider(provider));
+		for _ in 0..STALE_TARGET_FAILED_REQUESTS {
+			// A bad answer in between does not show that the target is still served.
+			strategy.on_generic_response(
+				&PeerId::random(),
+				StateStrategy::<Block>::STRATEGY_KEY,
+				ProtocolName::from("/state/2"),
+				Box::new(Vec::<u8>::new()),
+			);
+			let peer_id = PeerId::random();
+			strategy.add_peer(peer_id, Default::default(), stale);
+			strategy.actions(&network_handle).unwrap();
+			assert!(strategy.warp.is_none() && strategy.state.is_some(), "still asking");
+			strategy.on_request_failed(&peer_id, StateStrategy::<Block>::STRATEGY_KEY);
+			strategy.remove_peer(&peer_id);
+		}
+		strategy.actions(&network_handle).unwrap();
+		assert!(strategy.warp.is_some() && strategy.state.is_none(), "no peer serves it");
+		assert!(strategy.client.resumable_partial_state().unwrap().is_none(), "abandoned");
+	}
+
+	/// A failed request reaches `ChainSync` as well. Fast sync counts the failed state requests of
+	/// a target it resumed, and abandons the target once peers no longer serve it.
+	#[test]
+	fn fast_mode_abandons_a_resumed_target_that_peers_no_longer_serve() {
+		let network_provider = NetworkServiceProvider::new();
+		let network_handle = network_provider.handle();
+		let target = header(1);
+		let client = client_knowing_header_only(&target);
+		begin_and_wait(
+			&*client,
+			PartialStateTarget { header: target.clone(), body: None, justifications: None },
+		)
+		.unwrap();
+		let config =
+			PolkadotSyncingStrategyConfig { mode: SyncMode::LightState, ..warp_mode_config() };
+		let mut strategy =
+			PolkadotSyncingStrategy::new(config, client.clone(), None, None).unwrap();
+		for _ in 0..STALE_TARGET_FAILED_REQUESTS {
+			strategy.add_peer(PeerId::random(), target.hash(), 1);
+		}
+		// The finalized block starts the state sync, which resumes the recorded target.
+		strategy.on_block_finalized(&target.hash(), 1);
+
+		for _ in 0..STALE_TARGET_FAILED_REQUESTS {
+			assert!(client.resumable_partial_state().unwrap().is_some(), "still asking");
+			let actions = strategy.actions(&network_handle).unwrap();
+			let (peer_id, key) = actions
+				.iter()
+				.find_map(|action| match action {
+					SyncingAction::StartRequest { peer_id, key, .. } => Some((*peer_id, *key)),
+					_ => None,
+				})
+				.expect("a peer is asked for the state");
+			strategy.on_request_failed(&peer_id, key);
+		}
+		assert!(client.resumable_partial_state().unwrap().is_none(), "abandoned");
+	}
+
+	/// A state sync that fails is an error, which stops the node: there is no state for a block
+	/// sync to start from. Here the target cannot be recorded, as this database holds block state.
+	#[test]
+	fn failed_state_sync_is_an_error() {
+		let network_provider = NetworkServiceProvider::new();
+		let network_handle = network_provider.handle();
+		let client = Arc::new(TestClientBuilder::new().build());
+		let mut strategy = PolkadotSyncingStrategy::new(
+			warp_mode_config(),
+			client.clone(),
+			Some(WarpSyncConfig::WithTarget(header(5))),
+			None,
+		)
+		.unwrap();
+		strategy.warp = None;
+		strategy.state = Some(StateStrategy::new(
+			client,
+			header(1),
+			None,
+			None,
+			std::iter::empty(),
+			ProtocolName::from("/state/2"),
+		));
+
+		// Nothing happens until the client's task has ended.
+		let result = loop {
+			match strategy.actions(&network_handle) {
+				Ok(actions) if actions.is_empty() => std::thread::yield_now(),
+				result => break result,
+			}
+		};
+		assert!(result.is_err());
+	}
+
+	/// The record of a download outlives a failed import of its target block, so a restart tries
+	/// the import again. If the import of a download completed by an earlier run fails, the
+	/// record is abandoned: the next start warp syncs from scratch and does not fail the same
+	/// import forever.
+	#[test]
+	fn failed_import_abandons_a_download_completed_by_an_earlier_run() {
+		let network_provider = NetworkServiceProvider::new();
+		let network_handle = network_provider.handle();
+		// Resume the recorded state sync of block 1 and fail the import of its target.
+		let fail_import = |complete| {
+			let client = Arc::new(TestClientBuilder::new().set_no_genesis().build());
+			let target = PartialStateTarget { header: header(1), body: None, justifications: None };
+			begin_and_wait(&*client, target.clone()).unwrap();
+			let mut strategy = PolkadotSyncingStrategy::new(
+				warp_mode_config(),
+				client.clone(),
+				Some(WarpSyncConfig::WithTarget(header(5))),
+				None,
+			)
+			.unwrap();
+			strategy.state = Some(StateStrategy::new_with_provider(
+				Box::new(StateSync::resume(
+					client.clone(),
+					ResumablePartialState { target, cursor: vec![], complete },
+				)),
+				std::iter::empty(),
+				ProtocolName::from("/state/2"),
+			));
+
+			// A download completed earlier has only the import left, and queues it at once.
+			let actions = strategy.actions(&network_handle).unwrap();
+			assert_eq!(
+				actions
+					.iter()
+					.any(|action| matches!(action, SyncingAction::ImportBlocks { .. })),
+				complete,
+			);
+			strategy.on_blocks_processed(
+				0,
+				1,
+				vec![(
+					Err(BlockImportError::VerificationFailed(None, String::from("test-error"))),
+					header(1).hash(),
+				)],
+			);
+			assert!(strategy.actions(&network_handle).is_err(), "the node stops either way");
+			client
+		};
+
+		let client = fail_import(false);
+		assert!(
+			client.resumable_partial_state().unwrap().is_some(),
+			"the next start imports again"
+		);
+
+		let client = fail_import(true);
+		assert!(client.resumable_partial_state().unwrap().is_none(), "abandoned");
 	}
 }

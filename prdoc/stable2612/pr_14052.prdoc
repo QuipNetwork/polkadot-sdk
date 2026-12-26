@@ -1,0 +1,11 @@
+title: "grandpa: check justification signatures before the vote ancestry"
+doc:
+- audience: Node Dev
+  description: |-
+    `GrandpaJustification` verification now checks precommit signatures and voter membership
+    before validating the commit, bounds the total precommit weight at twice the voter set, and
+    checks the vote ancestry in a single pass over its headers. Justifications with duplicate or
+    unused ancestry headers are rejected.
+crates:
+- name: sc-consensus-grandpa
+  bump: patch
