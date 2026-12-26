@@ -1056,6 +1056,38 @@ mod test {
 		assert!(dry_run(data));
 	}
 
+	/// stable2612's `CachedCall` (#14309): a wrapper keeps a copy of its nested call's bytes, so
+	/// decoding a `utility::batch` of `remark(n)` counts the remark's own n, plus its encoded
+	/// length, plus a constant (the batch's one-element vector). A plain `remark(n)` counts n.
+	/// That copy is real heap held with the call, and the step B C5 decision accepts it as the true
+	/// count. Every Quip limit that counts a wrapped call (`UncheckedExtrinsic`'s call decode limit,
+	/// `DecodedLength`) sees about twice the payload. This test pins the model, so a change shows.
+	#[test]
+	fn a_wrapped_call_counts_its_cached_encoding() {
+		let count = |bytes: &[u8]| {
+			let mut input = bytes;
+			let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+			let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("decodes");
+			tracker.used_mem()
+		};
+		let mut constants = Vec::new();
+		for n in [0usize, 1_000, 100_000] {
+			let remark: RuntimeCall =
+				frame_system::Call::<Test>::remark { remark: vec![0u8; n] }.into();
+			let batch: RuntimeCall =
+				pallet_utility::Call::<Test>::batch { calls: vec![remark.clone().into()] }.into();
+			let (remark, batch) = (remark.encode(), batch.encode());
+			assert_eq!(count(&remark), n, "a plain remark counts its bytes");
+			let wrapped = count(&batch);
+			assert!(wrapped >= n + remark.len(), "{wrapped} < {n} + {}", remark.len());
+			constants.push(wrapped - n - remark.len());
+		}
+		assert!(
+			constants.windows(2).all(|w| w[0] == w[1]),
+			"a batch counts the remark, its encoding and a constant: {constants:?}"
+		);
+	}
+
 	/// A call to the runtime-pallets address is decoded under `MaxRuntimePalletsCallSize`: a
 	/// remark counts its bytes, so at the limit it decodes and one byte over it is refused, by the
 	/// decode itself, by the extrinsic's check, and by the dry run (both decode through
