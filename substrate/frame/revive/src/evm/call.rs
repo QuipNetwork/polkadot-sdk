@@ -352,8 +352,10 @@ impl GenericTransaction {
 /// limited to `MAX_EXTRINSIC_DEPTH`, the whole input consumed, and at most
 /// [`Config::MaxRuntimePalletsCallSize`] bytes allocated, as codec counts them.
 ///
-/// The call is decoded as a [`CachedCall`], as upstream does at this site, so the dispatch and
-/// the dry run use this one decoded call.
+/// The call is decoded as a plain call and then wrapped with [`CachedCall::new`], so the dispatch
+/// and the dry run use this one decoded call. It is not decoded as a `CachedCall`: that records
+/// a copy of the input bytes, which the limit would count on top of the call, halving it (step B,
+/// C5). The wrapped call has no cached bytes and is encoded from the call if asked.
 pub fn decode_runtime_pallets_call<T: Config>(
 	data: &[u8],
 ) -> Result<CachedCall<CallOf<T>>, codec::Error> {
@@ -363,10 +365,10 @@ pub fn decode_runtime_pallets_call<T: Config>(
 		// as `UncheckedExtrinsic` does for its own call.
 		let limit = (T::MaxRuntimePalletsCallSize::get() as usize).saturating_add(1);
 		let mut counted = MemTrackingInput::new(&mut input, limit);
-		CachedCall::<CallOf<T>>::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut counted)?
+		CallOf::<T>::decode_with_depth_limit(MAX_EXTRINSIC_DEPTH, &mut counted)?
 	};
 	if !input.is_empty() {
 		return Err("Input buffer has still data left after decoding!".into());
 	}
-	Ok(call)
+	Ok(CachedCall::new(call))
 }
