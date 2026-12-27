@@ -51,6 +51,15 @@ pub const NUM_BIGINT_DIGIT_BITS: u32 = if cfg!(target_pointer_width = "64") { 64
 /// `AccountInfo::is_contract`) reads the beneficiary's `AccountInfoOf`, which neither the
 /// `seal_terminate` nor the `seal_terminate_logic` benchmark measures. It is charged even where
 /// the read is skipped (a beneficiary created in this transaction, or nothing to pay out).
+///
+/// The `MaxEncodedLen` estimate is used on purpose. The SDK's revive weights are generated with
+/// `pov_mode = Measured`, where the CLI charges the measured bytes of a read plus the same trie
+/// overhead, so 2,792 B is the upper bound of what such a read would be charged. The CLI's
+/// per-prefix term is not added: the terminating contract's own `AccountInfoOf` is read when its
+/// frame loads, so the prefix is already in the proof. If the revive weights are
+/// regenerated on this fork, `seal_terminate`'s benchmark (which pays a beneficiary that is not
+/// whitelisted) would itself record this read, and this extra charge should then be removed so it
+/// is not counted twice.
 pub const BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE: u64 = 317 + 5 * 15 * 33;
 
 /// One read of the termination beneficiary's `AccountInfoOf`, see
