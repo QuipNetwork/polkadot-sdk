@@ -40,6 +40,36 @@ pub const BENCH_MIN_EVM_INIT_CODE_LEN: u32 = 1;
 /// digits.
 pub const NUM_BIGINT_DIGIT_BITS: u32 = if cfg!(target_pointer_width = "64") { 64 } else { 32 };
 
+/// The proof size of one first read of `AccountInfoOf`, estimated as the benchmark CLI estimates
+/// it (`MaxEncodedLen` mode, `writer.rs`): the storage's `max_size` (its hashed key and value)
+/// plus the trie overhead of a map assumed to hold up to 1,000,000 entries, five layers of
+/// 15 × 33 B. Test `beneficiary_account_info_read_proof_size_matches_the_storage` derives it from
+/// `AccountInfoOf`'s storage info, so a change of hasher or value turns it red.
+///
+/// `RuntimeCosts::Terminate` charges this read on both arms: the payout's existential-deposit
+/// predicate (step B, C1: `Stack::needs_ed_from_origin` → `ed_follows_frame_lifecycle` →
+/// `AccountInfo::is_contract`) reads the beneficiary's `AccountInfoOf`, which neither the
+/// `seal_terminate` nor the `seal_terminate_logic` benchmark measures. It is charged even where
+/// the read is skipped (a beneficiary created in this transaction, or nothing to pay out).
+///
+/// The `MaxEncodedLen` estimate is used on purpose. The SDK's revive weights are generated with
+/// `pov_mode = Measured`, where the CLI charges the measured bytes of a read plus the same trie
+/// overhead, so 2,792 B is the upper bound of what such a read would be charged. The CLI's
+/// per-prefix term is not added: the terminating contract's own `AccountInfoOf` is read when its
+/// frame loads, so the prefix is already in the proof. If the revive weights are
+/// regenerated on this fork, `seal_terminate`'s benchmark (which pays a beneficiary that is not
+/// whitelisted) would itself record this read, and this extra charge should then be removed so it
+/// is not counted twice.
+pub const BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE: u64 = 317 + 5 * 15 * 33;
+
+/// One read of the termination beneficiary's `AccountInfoOf`, see
+/// [`BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE`].
+fn beneficiary_account_info_read<T: Config>() -> Weight {
+	T::DbWeight::get()
+		.reads(1)
+		.saturating_add(Weight::from_parts(0, BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE))
+}
+
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[derive(Copy, Clone)]
 pub enum RuntimeCosts {
@@ -115,7 +145,9 @@ pub enum RuntimeCosts {
 	Now,
 	/// Weight of calling `seal_gas_limit`.
 	GasLimit,
-	/// Weight of calling `seal_terminate`.
+	/// Weight of calling `seal_terminate`, from the PVM host function, the EVM `SELFDESTRUCT`
+	/// and the system precompile's `terminate`, plus one `AccountInfoOf` read for the payout's
+	/// existential-deposit predicate (see [`BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE`]).
 	Terminate { code_removed: bool },
 	/// Weight of calling `seal_deposit_event` with the given number of topics and event size.
 	///
@@ -517,6 +549,7 @@ impl<T: Config> Token<T> for RuntimeCosts {
 				} else {
 					T::WeightInfo::seal_terminate(code_removed.into())
 				}
+				.saturating_add(beneficiary_account_info_read::<T>())
 			},
 			DepositEvent { num_topic, len } => {
 				let topic_bytes =
@@ -708,6 +741,49 @@ mod tests {
 	/// Returns the weight the runtime charges for `cost`.
 	fn weight(cost: &RuntimeCosts) -> Weight {
 		<RuntimeCosts as Token<Test>>::weight(cost)
+	}
+
+	/// Both arms of `Terminate` charge the SDK's terminate weights plus one read of the
+	/// beneficiary's `AccountInfoOf` (step B, C1's existential-deposit predicate).
+	#[test]
+	fn terminate_charges_the_beneficiary_account_info_read_on_both_arms() {
+		let read = <Test as frame_system::Config>::DbWeight::get()
+			.reads(1)
+			.saturating_add(Weight::from_parts(0, BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE));
+		assert_eq!(
+			weight(&RuntimeCosts::Terminate { code_removed: true }),
+			<Test as Config>::WeightInfo::seal_terminate(1)
+				.saturating_add(<Test as Config>::WeightInfo::seal_terminate_logic())
+				.saturating_add(read),
+		);
+		assert_eq!(
+			weight(&RuntimeCosts::Terminate { code_removed: false }),
+			<Test as Config>::WeightInfo::seal_terminate(0).saturating_add(read),
+		);
+	}
+
+	/// The constant is the benchmark CLI's estimate for a first read of `AccountInfoOf`, derived
+	/// from the storage: `max_size` (hashed key and value) plus the trie overhead of a map of up
+	/// to 1,000,000 entries (`log16` rounded up: five layers of 15 × 33 B).
+	#[test]
+	fn beneficiary_account_info_read_proof_size_matches_the_storage() {
+		use frame_support::traits::StorageInfoTrait;
+		let info = crate::AccountInfoOf::<Test>::storage_info();
+		assert_eq!(info.len(), 1);
+		let max_size = info[0].max_size.expect("AccountInfoOf has a MaxEncodedLen bound");
+		let layers = {
+			let (mut layers, mut capacity) = (0u64, 1u64);
+			while capacity < 1_000_000 {
+				capacity *= 16;
+				layers += 1;
+			}
+			layers
+		};
+		assert_eq!(layers, 5);
+		assert_eq!(
+			BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE,
+			u64::from(max_size) + layers * 15 * 33
+		);
 	}
 
 	#[test]
