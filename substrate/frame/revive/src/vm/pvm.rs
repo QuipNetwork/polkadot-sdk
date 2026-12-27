@@ -1034,6 +1034,28 @@ mod tests {
 		}
 	}
 
+	/// The PVM host function `terminate` charges `RuntimeCosts::Terminate { code_removed: true }`,
+	/// which includes the beneficiary's `AccountInfoOf` read (step C, L3). Driven through the
+	/// benchmark entry point, the host function's own body.
+	#[cfg(feature = "runtime-benchmarks")]
+	#[test]
+	fn terminate_host_fn_charges_the_terminate_cost() {
+		use crate::exec::PrecompileExt as _;
+		let mut ext = crate::exec::mock_ext::MockExt::<Test>::new();
+		let mut memory = [7u8; 20];
+		let mut runtime = Runtime::<_, [u8]>::new(&mut ext, vec![]);
+		let before = runtime.ext().frame_meter().weight_consumed();
+		let result = runtime.bench_terminate(memory.as_mut_slice(), 0);
+		assert!(matches!(result, Err(TrapReason::Termination)));
+		let charged = runtime.ext().frame_meter().weight_consumed() - before;
+		assert_eq!(
+			charged,
+			<RuntimeCosts as crate::metering::Token<Test>>::weight(&RuntimeCosts::Terminate {
+				code_removed: true
+			})
+		);
+	}
+
 	#[test]
 	fn mem_read_early_return() {
 		assert_eq!(

@@ -170,6 +170,26 @@ mod tests {
 	use codec::Decode;
 	use frame_support::traits::fungible::Mutate;
 
+	/// The system precompile's `terminate` charges `RuntimeCosts::Terminate` with the code
+	/// removed, which includes the beneficiary's `AccountInfoOf` read (step C, L3).
+	#[test]
+	fn terminate_charges_the_terminate_cost() {
+		ExtBuilder::default().build().execute_with(|| {
+			let mut ext = crate::exec::mock_ext::MockExt::<Test>::new();
+			let before = ext.frame_meter().weight_consumed();
+			let input = ISystem::ISystemCalls::terminate(ISystem::terminateCall {
+				beneficiary: [7u8; 20].into(),
+			});
+			<System<Test>>::call(&<System<Test>>::MATCHER.base_address(), &input, &mut ext)
+				.unwrap();
+			let charged = ext.frame_meter().weight_consumed() - before;
+			assert_eq!(
+				charged,
+				Token::<Test>::weight(&RuntimeCosts::Terminate { code_removed: true })
+			);
+		});
+	}
+
 	#[test]
 	fn test_system_precompile() {
 		run_test_vectors::<System<Test>>(include_str!("testdata/900-blake2_256.json"));
