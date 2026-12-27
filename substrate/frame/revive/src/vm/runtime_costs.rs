@@ -38,6 +38,8 @@ pub const BENCH_MIN_EVM_INIT_CODE_LEN: u32 = 1;
 /// digits, and its odd-modulus path does constant work per exponent digit, so
 /// [`RuntimeCosts::Modexp`] counts the odd-modulus exponent and the modulus length in these
 /// digits.
+pub const NUM_BIGINT_DIGIT_BITS: u32 = if cfg!(target_pointer_width = "64") { 64 } else { 32 };
+
 /// The proof size of one first read of `AccountInfoOf`, estimated as the benchmark CLI estimates
 /// it (`MaxEncodedLen` mode, `writer.rs`): the storage's `max_size` (its hashed key and value)
 /// plus the trie overhead of a map assumed to hold up to 1,000,000 entries, five layers of
@@ -58,8 +60,6 @@ fn beneficiary_account_info_read<T: Config>() -> Weight {
 		.reads(1)
 		.saturating_add(Weight::from_parts(0, BENEFICIARY_ACCOUNT_INFO_READ_PROOF_SIZE))
 }
-
-pub const NUM_BIGINT_DIGIT_BITS: u32 = if cfg!(target_pointer_width = "64") { 64 } else { 32 };
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[derive(Copy, Clone)]
