@@ -310,10 +310,11 @@ pub mod pallet {
 		/// By default, it is safe to set this to `EnsureSigned`, allowing anyone to upload contract
 		/// code.
 		///
-		/// Quip policy: it gates every route to PVM code, `upload_code`, `instantiate_with_code`
-		/// with PVM code, and `instantiate` of stored code (which is PVM only), and `upload_code`
-		/// of EVM runtime code. It does not gate EVM init code: an EVM create is checked by
-		/// [`Self::InstantiateOrigin`] alone.
+		/// Quip policy: it gates every top-level route to PVM code, `upload_code`,
+		/// `instantiate_with_code` with PVM code, and `instantiate` of stored code (which is PVM
+		/// only), and `upload_code` of EVM runtime code. It does not gate EVM init code: an EVM
+		/// create is checked by [`Self::InstantiateOrigin`] alone. A PVM contract can still
+		/// instantiate any stored PVM code for any caller, with no origin check.
 		#[pallet::no_default_bounds]
 		type UploadOrigin: EnsureOrigin<OriginFor<Self>, Success = Self::AccountId>;
 

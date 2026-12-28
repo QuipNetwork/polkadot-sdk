@@ -3517,9 +3517,27 @@ fn only_instantiation_origin_can_instantiate() {
 	});
 }
 
-/// EVM init code that returns the one-byte runtime `0x00`.
-fn evm_init_code_returning_stop() -> Vec<u8> {
-	vec![0x60, 0x01, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x01, 0x60, 0x00, 0xf3, 0x00]
+/// EVM init code that returns the one-byte runtime `runtime`.
+fn evm_init_code_returning(runtime: u8) -> Vec<u8> {
+	vec![0x60, 0x01, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x01, 0x60, 0x00, 0xf3, runtime]
+}
+
+/// The errors of the eth calls that reverted so far in this block (`EthExtrinsicRevert`).
+fn eth_reverts() -> Vec<DispatchError> {
+	System::events()
+		.into_iter()
+		.filter_map(|record| match record.event {
+			RuntimeEvent::Contracts(crate::Event::EthExtrinsicRevert { dispatch_error }) => {
+				Some(dispatch_error)
+			},
+			_ => None,
+		})
+		.collect()
+}
+
+/// The `CodeInfo` of the one-byte EVM runtime `runtime`, if it is stored.
+fn evm_runtime_code_info(runtime: u8) -> Option<crate::CodeInfo<Test>> {
+	crate::CodeInfoOf::<Test>::get(H256(sp_io::hashing::keccak_256(&[runtime])))
 }
 
 /// Quip policy: an EVM create is checked by `InstantiateOrigin` alone. An account that may
@@ -3530,8 +3548,7 @@ fn evm_create_needs_only_the_instantiate_origin() {
 	UploadAccount::set(Some(ALICE));
 	ExtBuilder::default().build().execute_with(|| {
 		let _ = Balances::set_balance(&BOB, 1_000_000_000);
-		let init = evm_init_code_returning_stop();
-		let runtime_hash = H256(sp_io::hashing::keccak_256(&[0x00]));
+		let init = evm_init_code_returning(0x00);
 		let bob_before = Balances::free_balance(&BOB);
 
 		// `instantiate_with_code`.
@@ -3540,7 +3557,7 @@ fn evm_create_needs_only_the_instantiate_origin() {
 				.origin(RuntimeOrigin::signed(BOB))
 				.build()
 		);
-		let info = crate::CodeInfoOf::<Test>::get(runtime_hash).expect("the created code");
+		let info = evm_runtime_code_info(0x00).expect("the created code");
 		assert_eq!(info.owner(), &BOB, "the instantiating account owns the code");
 		assert!(info.deposit() > 0, "and pays its deposit");
 		assert!(
@@ -3548,12 +3565,22 @@ fn evm_create_needs_only_the_instantiate_origin() {
 			"the code deposit left BOB's free balance"
 		);
 
-		// `eth_instantiate_with_code`, what an `eth_transact` create becomes.
+		// `eth_instantiate_with_code`, what an `eth_transact` create becomes. A failed eth call
+		// is rolled back and still dispatches `Ok`, so the create is checked by state: its own
+		// runtime `0x01` is stored, owned by BOB, and nothing reverted. The transaction fee hold
+		// is funded as the eth path settles its fee from it.
+		assert!(evm_runtime_code_info(0x01).is_none());
+		<Test as Config>::FeeInfo::deposit_txfee(<Test as Config>::Currency::issue(
+			1_000_000_000_000_000,
+		));
 		assert_ok!(
-			builder::eth_instantiate_with_code(init.clone())
+			builder::eth_instantiate_with_code(evm_init_code_returning(0x01))
 				.origin(crate::Origin::<Test>::EthTransaction(BOB).into())
 				.build()
 		);
+		assert_eq!(eth_reverts(), vec![], "the eth create did not revert");
+		let info = evm_runtime_code_info(0x01).expect("the eth create stored its code");
+		assert_eq!(info.owner(), &BOB, "the eth signer owns the code");
 
 		// A dry run: `bare_instantiate` with a dry-run `ExecConfig`, as the `ReviveApi` instantiate
 		// and the eth dry run call it.
@@ -3564,15 +3591,22 @@ fn evm_create_needs_only_the_instantiate_origin() {
 			.build();
 		assert_ok!(dry_run.result);
 
-		// An account that may do neither is refused before anything else.
+		// An account that may do neither is refused before anything else: the extrinsic with
+		// `BadOrigin`, and the eth create (which dispatches `Ok`) reverts with `BadOrigin` and
+		// stores nothing.
 		InstantiateAccount::set(Some(ALICE));
 		assert_err_ignore_postinfo!(
-			builder::instantiate_with_code(evm_init_code_returning_stop())
+			builder::instantiate_with_code(evm_init_code_returning(0x02))
 				.origin(RuntimeOrigin::signed(BOB))
 				.salt(Some([8; 32]))
 				.build(),
 			DispatchError::BadOrigin
 		);
+		let _ = builder::eth_instantiate_with_code(evm_init_code_returning(0x02))
+			.origin(crate::Origin::<Test>::EthTransaction(BOB).into())
+			.build();
+		assert_eq!(eth_reverts(), vec![DispatchError::BadOrigin], "the eth create was refused");
+		assert!(evm_runtime_code_info(0x02).is_none(), "the refused eth create stored nothing");
 		InstantiateAccount::set(None);
 	});
 }
