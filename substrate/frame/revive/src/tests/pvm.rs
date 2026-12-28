@@ -3532,6 +3532,7 @@ fn evm_create_needs_only_the_instantiate_origin() {
 		let _ = Balances::set_balance(&BOB, 1_000_000_000);
 		let init = evm_init_code_returning_stop();
 		let runtime_hash = H256(sp_io::hashing::keccak_256(&[0x00]));
+		let bob_before = Balances::free_balance(&BOB);
 
 		// `instantiate_with_code`.
 		assert_ok!(
@@ -3542,6 +3543,10 @@ fn evm_create_needs_only_the_instantiate_origin() {
 		let info = crate::CodeInfoOf::<Test>::get(runtime_hash).expect("the created code");
 		assert_eq!(info.owner(), &BOB, "the instantiating account owns the code");
 		assert!(info.deposit() > 0, "and pays its deposit");
+		assert!(
+			Balances::free_balance(&BOB) <= bob_before - info.deposit(),
+			"the code deposit left BOB's free balance"
+		);
 
 		// `eth_instantiate_with_code`, what an `eth_transact` create becomes.
 		assert_ok!(
@@ -3550,10 +3555,12 @@ fn evm_create_needs_only_the_instantiate_origin() {
 				.build()
 		);
 
-		// The dry run (`ReviveApi` instantiate and the eth dry run call `bare_instantiate`).
+		// A dry run: `bare_instantiate` with a dry-run `ExecConfig`, as the `ReviveApi` instantiate
+		// and the eth dry run call it.
 		let dry_run = builder::bare_instantiate(Code::Upload(init))
 			.origin(RuntimeOrigin::signed(BOB))
 			.salt(Some([7; 32]))
+			.exec_config(crate::ExecConfig::new_substrate_tx().with_dry_run(None))
 			.build();
 		assert_ok!(dry_run.result);
 
@@ -3608,6 +3615,7 @@ fn pvm_creation_still_needs_the_upload_origin() {
 		);
 		let dry_run = builder::bare_instantiate(Code::Existing(stored))
 			.origin(RuntimeOrigin::signed(BOB))
+			.exec_config(crate::ExecConfig::new_substrate_tx().with_dry_run(None))
 			.build();
 		assert_eq!(dry_run.result.map(|_| ()), Err(DispatchError::BadOrigin));
 		assert_err_ignore_postinfo!(
