@@ -309,10 +309,20 @@ pub mod pallet {
 		///
 		/// By default, it is safe to set this to `EnsureSigned`, allowing anyone to upload contract
 		/// code.
+		///
+		/// Quip policy: it gates every route to PVM code, `upload_code`, `instantiate_with_code`
+		/// with PVM code, and `instantiate` of stored code (which is PVM only), and `upload_code`
+		/// of EVM runtime code. It does not gate EVM init code: an EVM create is checked by
+		/// [`Self::InstantiateOrigin`] alone.
 		#[pallet::no_default_bounds]
 		type UploadOrigin: EnsureOrigin<OriginFor<Self>, Success = Self::AccountId>;
 
 		/// Origin allowed to instantiate code.
+		///
+		/// Quip policy: it is the only origin an EVM create checks (`instantiate_with_code` or an
+		/// `eth_transact` create with EVM init code), and its account owns the created code and
+		/// pays its deposit. PVM creation and `instantiate` of stored code also require
+		/// [`Self::UploadOrigin`].
 		///
 		/// # Note
 		///
@@ -2434,14 +2444,23 @@ impl<T: Config> Pallet<T> {
 				Code::Upload(code) => {
 					if T::AllowEVMBytecode::get() {
 						ensure!(data.is_empty(), <Error<T>>::EvmConstructorNonEmptyData);
-						let origin = T::UploadOrigin::ensure_origin(origin)?;
-						let executable = ContractBlob::from_evm_init_code(code, origin)?;
+						// Quip policy: EVM init code is created by the instantiating account, which
+						// owns the resulting code and pays its deposit. It isn't an upload, so
+						// `UploadOrigin` isn't consulted, just as a contract's `CREATE` consults no
+						// origin.
+						let executable =
+							ContractBlob::from_evm_init_code(code, instantiate_account.clone())?;
 						executable
 					} else {
 						return Err(<Error<T>>::CodeRejected.into());
 					}
 				},
 				Code::Existing(code_hash) => {
+					// Quip policy: stored code is instantiated only as PVM
+					// (`EvmConstructedFromHash` below), and instantiating it also requires
+					// `UploadOrigin`. Opening `InstantiateOrigin` for EVM creation therefore
+					// doesn't open PVM.
+					T::UploadOrigin::ensure_origin(origin)?;
 					// A root instantiate has no access list yet, so its blob is billed cold.
 					let executable = ContractBlob::from_storage_with_warmth(
 						code_hash,

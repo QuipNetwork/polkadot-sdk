@@ -3517,6 +3517,106 @@ fn only_instantiation_origin_can_instantiate() {
 	});
 }
 
+/// EVM init code that returns the one-byte runtime `0x00`.
+fn evm_init_code_returning_stop() -> Vec<u8> {
+	vec![0x60, 0x01, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x01, 0x60, 0x00, 0xf3, 0x00]
+}
+
+/// Quip policy: an EVM create is checked by `InstantiateOrigin` alone. An account that may
+/// instantiate but not upload creates EVM code through the extrinsic, the `eth_transact` path and
+/// the dry run, and owns the created code with its deposit.
+#[test]
+fn evm_create_needs_only_the_instantiate_origin() {
+	UploadAccount::set(Some(ALICE));
+	ExtBuilder::default().build().execute_with(|| {
+		let _ = Balances::set_balance(&BOB, 1_000_000_000);
+		let init = evm_init_code_returning_stop();
+		let runtime_hash = H256(sp_io::hashing::keccak_256(&[0x00]));
+
+		// `instantiate_with_code`.
+		assert_ok!(
+			builder::instantiate_with_code(init.clone())
+				.origin(RuntimeOrigin::signed(BOB))
+				.build()
+		);
+		let info = crate::CodeInfoOf::<Test>::get(runtime_hash).expect("the created code");
+		assert_eq!(info.owner(), &BOB, "the instantiating account owns the code");
+		assert!(info.deposit() > 0, "and pays its deposit");
+
+		// `eth_instantiate_with_code`, what an `eth_transact` create becomes.
+		assert_ok!(
+			builder::eth_instantiate_with_code(init.clone())
+				.origin(crate::Origin::<Test>::EthTransaction(BOB).into())
+				.build()
+		);
+
+		// The dry run (`ReviveApi` instantiate and the eth dry run call `bare_instantiate`).
+		let dry_run = builder::bare_instantiate(Code::Upload(init))
+			.origin(RuntimeOrigin::signed(BOB))
+			.salt(Some([7; 32]))
+			.build();
+		assert_ok!(dry_run.result);
+
+		// An account that may do neither is refused before anything else.
+		InstantiateAccount::set(Some(ALICE));
+		assert_err_ignore_postinfo!(
+			builder::instantiate_with_code(evm_init_code_returning_stop())
+				.origin(RuntimeOrigin::signed(BOB))
+				.salt(Some([8; 32]))
+				.build(),
+			DispatchError::BadOrigin
+		);
+		InstantiateAccount::set(None);
+	});
+}
+
+/// Quip policy: PVM code still needs `UploadOrigin`, both as new code (`instantiate_with_code`)
+/// and as stored code (`instantiate` and its dry run), for an account that may instantiate.
+///
+/// Both checks come before the code is read, so no compiled fixture is needed: a non-uploader gets
+/// `BadOrigin` for a blob that merely starts with the PVM magic and for any code hash, and an
+/// uploader gets past the origin to a different error (the blob or the hash is no real code).
+#[test]
+fn pvm_creation_still_needs_the_upload_origin() {
+	UploadAccount::set(Some(ALICE));
+	ExtBuilder::default().build().execute_with(|| {
+		let _ = Balances::set_balance(&ALICE, 1_000_000_000);
+		let _ = Balances::set_balance(&BOB, 1_000_000_000);
+		let mut pvm_blob = polkavm_common::program::BLOB_MAGIC.to_vec();
+		pvm_blob.extend_from_slice(&[0u8; 32]);
+		let stored = H256::repeat_byte(0x42);
+
+		// New PVM code.
+		assert_err_ignore_postinfo!(
+			builder::instantiate_with_code(pvm_blob.clone())
+				.origin(RuntimeOrigin::signed(BOB))
+				.build(),
+			DispatchError::BadOrigin
+		);
+		let uploader = builder::instantiate_with_code(pvm_blob)
+			.origin(RuntimeOrigin::signed(ALICE))
+			.build();
+		assert!(
+			matches!(uploader, Err(e) if e.error != DispatchError::BadOrigin),
+			"the uploader passes the origin check: {uploader:?}"
+		);
+
+		// Stored code, by extrinsic and by dry run.
+		assert_err_ignore_postinfo!(
+			builder::instantiate(stored).origin(RuntimeOrigin::signed(BOB)).build(),
+			DispatchError::BadOrigin
+		);
+		let dry_run = builder::bare_instantiate(Code::Existing(stored))
+			.origin(RuntimeOrigin::signed(BOB))
+			.build();
+		assert_eq!(dry_run.result.map(|_| ()), Err(DispatchError::BadOrigin));
+		assert_err_ignore_postinfo!(
+			builder::instantiate(stored).origin(RuntimeOrigin::signed(ALICE)).build(),
+			<Error<Test>>::CodeNotFound
+		);
+	});
+}
+
 #[test]
 fn balance_of_api() {
 	let (binary, _code_hash) = compile_module("balance_of").unwrap();
