@@ -1589,4 +1589,4 @@ zeroize = { opt-level = 3 }
 # crates' `=0.1.0` requirements match. After the release this becomes the
 # crates.io `=0.1.1`.
 [patch.crates-io]
-pqhybridsign = { git = "https://gitlab.com/quip.network/pqhybridsign.git", rev = "0c8eaa81d439fd7b36c13218241634e79e2c9b9f" }
+pqhybridsign = { git = "https://github.com/QuipNetwork/pqhybridsign.git", rev = "0c8eaa81d439fd7b36c13218241634e79e2c9b9f" }
