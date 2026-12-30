@@ -39,6 +39,7 @@ pallet-balances = { workspace = true, default-features = true }
 pallet-offences = { workspace = true, default-features = true }
 pallet-staking = { workspace = true, default-features = true }
 pallet-staking-reward-curve = { workspace = true, default-features = true }
+quip-crypto-primitives = { workspace = true, default-features = true }
 sp-core = { workspace = true, default-features = true }
 sp-tracing = { workspace = true, default-features = true }
 

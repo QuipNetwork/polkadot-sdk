@@ -162,6 +162,12 @@ macro_rules! app_crypto_pair_common {
 			) -> Result<(Self, Self::Seed), $crate::SecretStringError> {
 				<$pair>::from_phrase(phrase, password).map(|r| (Self(r.0), r.1))
 			}
+			fn from_string_with_seed(
+				s: &str,
+				password_override: Option<&str>,
+			) -> Result<(Self, Option<Self::Seed>), $crate::SecretStringError> {
+				<$pair>::from_string_with_seed(s, password_override).map(|r| (Self(r.0), r.1))
+			}
 			fn derive<Iter: Iterator<Item = $crate::DeriveJunction>>(
 				&self,
 				path: Iter,

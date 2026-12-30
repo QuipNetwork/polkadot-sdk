@@ -334,3 +334,29 @@ pub fn selfdestruct<'ext, E: Ext>(interpreter: &mut Interpreter<'ext, E>) -> Con
 		},
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		exec::{PrecompileExt as _, mock_ext::MockExt},
+		tests::Test,
+		vm::evm::Interpreter,
+	};
+
+	/// The EVM `SELFDESTRUCT` charges `RuntimeCosts::Terminate { code_removed: true }`, which
+	/// includes the beneficiary's `AccountInfoOf` read (step C, L3).
+	#[test]
+	fn selfdestruct_charges_the_terminate_cost() {
+		let mut ext = MockExt::<Test>::new();
+		let mut interpreter = Interpreter::new(Default::default(), vec![], &mut ext);
+		let _ = interpreter.stack.push(sp_core::U256::zero());
+		let before = interpreter.ext.frame_meter().weight_consumed();
+		assert!(matches!(selfdestruct(&mut interpreter), ControlFlow::Break(Halt::Return(_))));
+		let charged = interpreter.ext.frame_meter().weight_consumed() - before;
+		assert_eq!(
+			charged,
+			<RuntimeCosts as Token<Test>>::weight(&RuntimeCosts::Terminate { code_removed: true })
+		);
+	}
+}

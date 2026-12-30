@@ -127,6 +127,14 @@ mod custom {
 			frame_system::Pallet::<T>::update_code_in_storage(b"new_code");
 			Ok(())
 		}
+
+		/// Takes vectors that expand on decode: an empty `Vec<u8>` is 1 byte encoded and a whole
+		/// `Vec` decoded. For the `DecodedLength` tests.
+		pub fn decode_heavy(origin: OriginFor<T>, items: Vec<Vec<u8>>) -> DispatchResult {
+			frame_system::ensure_signed(origin)?;
+			let _ = items;
+			Ok(())
+		}
 	}
 
 	#[pallet::inherent]
@@ -522,6 +530,19 @@ type Executive = super::Executive<
 	CachedCallValidator<Runtime>,
 	AllPalletsWithSystem,
 	CustomOnRuntimeUpgrade,
+>;
+
+/// The test `Executive`, charging each extrinsic at what it decodes to when that is more than its
+/// encoded length.
+#[allow(deprecated)]
+type ExecutiveDecodedLength = super::Executive<
+	Runtime,
+	Block<UncheckedXt>,
+	ChainContext<Runtime>,
+	CachedCallValidator<Runtime>,
+	AllPalletsWithSystem,
+	CustomOnRuntimeUpgrade,
+	super::DecodedLength,
 >;
 
 parameter_types! {
@@ -1759,4 +1780,208 @@ fn pending_code_upgrade_build_execute_consistency() {
 		assert_eq!(exec_pending_code, build_pending_code, ":pending_code must match");
 		assert_eq!(exec_code, build_code, ":code must match");
 	});
+}
+
+/// A signed `decode_heavy` of `n` empty vectors: about `n` bytes encoded, `n` whole `Vec<u8>`s
+/// decoded.
+fn decode_heavy_xt(n: usize) -> UncheckedXt {
+	UncheckedXt::new_signed(
+		RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }).into(),
+		1,
+		1.into(),
+		tx_ext(0, 0),
+	)
+}
+
+#[test]
+fn decoded_length_charges_what_an_extrinsic_decodes_to() {
+	let n = 1_000;
+	let xt = decode_heavy_xt(n);
+	let encoded = xt.encode().len();
+	let decoded = n * core::mem::size_of::<Vec<u8>>();
+	assert!(decoded > encoded);
+	for (charged, apply) in [
+		(Executive::charged_len(&xt), Executive::apply_extrinsic as fn(_) -> _),
+		(ExecutiveDecodedLength::charged_len(&xt), ExecutiveDecodedLength::apply_extrinsic),
+	] {
+		new_test_ext(1).execute_with(|| {
+			Executive::initialize_block(&Header::new_from_number(1));
+			let before = frame_system::Pallet::<Runtime>::block_size();
+			assert_eq!(apply(xt.clone()), Ok(Ok(())));
+			// What `CheckWeight` added to the block's length is the charged length.
+			assert_eq!(frame_system::Pallet::<Runtime>::block_size() - before, charged as u32);
+		});
+	}
+	// The default charges the encoded length; `DecodedLength` what the decode allocates, which
+	// is at least the vectors and more than the encoding.
+	assert_eq!(Executive::charged_len(&xt), encoded);
+	let charged = ExecutiveDecodedLength::charged_len(&xt);
+	assert!(charged >= decoded && charged > encoded, "{charged} for {encoded} B encoded");
+	// A call that does not expand is charged its encoded length either way.
+	let transfer = UncheckedXt::new_signed(call_transfer(2, 69).into(), 1, 1.into(), tx_ext(0, 0));
+	assert_eq!(ExecutiveDecodedLength::charged_len(&transfer), transfer.encode().len());
+}
+
+#[test]
+fn decoded_length_refuses_an_extrinsic_that_decodes_past_the_block_length() {
+	let length: frame_system::limits::BlockLength =
+		<<Runtime as frame_system::Config>::BlockLength as Get<_>>::get();
+	let max = *length.max.get(DispatchClass::Normal) as usize;
+	// Encoded well under the block length, decoded over it (and under the 16 MiB decode limit).
+	let n = max / core::mem::size_of::<Vec<u8>>() + 1;
+	let xt = decode_heavy_xt(n);
+	assert!(xt.encode().len() < max);
+	assert!(n * core::mem::size_of::<Vec<u8>>() > max);
+	new_test_ext(1).execute_with(|| {
+		assert!(Executive::validate_transaction(
+			TransactionSource::External,
+			xt.clone(),
+			Default::default()
+		)
+		.is_ok());
+		assert_eq!(
+			ExecutiveDecodedLength::validate_transaction(
+				TransactionSource::External,
+				xt.clone(),
+				Default::default()
+			),
+			Err(TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources))
+		);
+	});
+	// The block builder refuses it the same way.
+	new_test_ext(1).execute_with(|| {
+		ExecutiveDecodedLength::initialize_block(&Header::new_from_number(1));
+		assert_eq!(
+			ExecutiveDecodedLength::apply_extrinsic(xt),
+			Err(TransactionValidityError::Invalid(InvalidTransaction::ExhaustsResources))
+		);
+	});
+}
+
+/// stable2612's `CachedCall` opt-in (#14309), which this test runtime uses: the executive's count
+/// of an `UncheckedExtrinsic<.., CachedCall<RuntimeCall>, ..>` is the call's own count plus the
+/// call's encoded length, the copy of its bytes the outermost `CachedCall` keeps (real heap, held
+/// with the call), plus the preamble's, the same preamble at every size. This pins stable2612's
+/// memory model, so a change to it shows (step B, C5 decision 2: the count is the true heap).
+#[test]
+fn decoded_count_under_cached_call_adds_the_call_encoding() {
+	let mut preamble_counts = Vec::new();
+	for n in [0usize, 1, 7, 1_000, 10_000] {
+		let xt = decode_heavy_xt(n);
+		let (_, counted) = Executive::decode_counted(&xt.encode()).expect("decodes");
+		let call = xt.function.encode();
+		let mut input = &call[..];
+		let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+		let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
+		let call_count = tracker.used_mem();
+		assert_eq!(call_count, n * core::mem::size_of::<Vec<u8>>(), "the call counts its vectors");
+		assert!(counted >= call_count + call.len(), "{counted} < {call_count} + {}", call.len());
+		preamble_counts.push(counted - call_count - call.len());
+	}
+	assert!(
+		preamble_counts.windows(2).all(|w| w[0] == w[1]),
+		"the executive's count less the call's count and encoded length is the preamble's, the \
+		 same for every n: {preamble_counts:?}"
+	);
+}
+
+/// A second, minimal runtime whose extrinsic holds a plain `RuntimeCall`: the configuration the
+/// QUI-2790 E1 count test was written for, and the one the validator runs (it does not opt into
+/// `CachedCall` extrinsics).
+///
+/// It exists because of a coherence limit (step B, C5 decision 3). The executive needs
+/// `System: IsInherent<Block::Extrinsic>`, which `construct_runtime!` implements only for the
+/// runtime's own block extrinsic. The first runtime's is `CachedCall`, and a second impl for a
+/// plain extrinsic on the same runtime is rejected as conflicting (E0119). The test below is
+/// token-identical to the CUR one; only the names it uses (`RuntimeCall`, `Executive`,
+/// `ExecutiveDecodedLength`, `decode_heavy_xt`) resolve to this runtime.
+mod plain_call {
+	use super::*;
+
+	frame_support::construct_runtime!(
+		pub struct PlainRuntime {
+			System: frame_system,
+			Custom: custom::{Pallet, Call, ValidateUnsigned, Inherent},
+		}
+	);
+
+	type TxExtension = (frame_system::CheckNonce<PlainRuntime>,);
+	type UncheckedXt = sp_runtime::generic::UncheckedExtrinsic<
+		u64,
+		RuntimeCall,
+		sp_runtime::testing::UintAuthorityId,
+		TxExtension,
+	>;
+
+	#[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
+	impl frame_system::Config for PlainRuntime {
+		type Nonce = u64;
+		type Block = Block<UncheckedXt>;
+	}
+
+	impl custom::Config for PlainRuntime {}
+
+	type Executive = super::super::Executive<
+		PlainRuntime,
+		Block<UncheckedXt>,
+		ChainContext<PlainRuntime>,
+		PlainRuntime,
+		AllPalletsWithSystem,
+	>;
+
+	type ExecutiveDecodedLength = super::super::Executive<
+		PlainRuntime,
+		Block<UncheckedXt>,
+		ChainContext<PlainRuntime>,
+		PlainRuntime,
+		AllPalletsWithSystem,
+		(),
+		super::super::DecodedLength,
+	>;
+
+	fn decode_heavy_xt(n: usize) -> UncheckedXt {
+		UncheckedXt::new_signed(
+			RuntimeCall::Custom(custom::Call::decode_heavy { items: vec![Vec::new(); n] }),
+			1,
+			1.into(),
+			(frame_system::CheckNonce::from(0),),
+		)
+	}
+
+	/// The executive's count is exactly the call's own count (what `UncheckedExtrinsic`'s call
+	/// limit counts) plus the preamble's, with no double counting through the nested trackers, at
+	/// every size (claude_reviewer, E1 review): a count off by any factor fails.
+	#[test]
+	fn decoded_count_is_the_call_count_plus_the_preamble() {
+		let mut preamble_counts = Vec::new();
+		for n in [0usize, 1, 7, 1_000, 10_000] {
+			let xt = decode_heavy_xt(n);
+			let (_, counted) = Executive::decode_counted(&xt.encode()).expect("decodes");
+			let call = xt.function.encode();
+			let mut input = &call[..];
+			let mut tracker = codec::MemTrackingInput::new(&mut input, usize::MAX);
+			let _ = <RuntimeCall as codec::Decode>::decode(&mut tracker).expect("call decodes");
+			let call_count = tracker.used_mem();
+			assert_eq!(
+				call_count,
+				n * core::mem::size_of::<Vec<u8>>(),
+				"the call counts its vectors"
+			);
+			assert!(counted >= call_count, "{counted} < {call_count}");
+			preamble_counts.push(counted - call_count);
+		}
+		assert!(
+			preamble_counts.windows(2).all(|w| w[0] == w[1]),
+			"the executive's count less the call's is the preamble's, the same for every n: \
+			 {preamble_counts:?}"
+		);
+		// The same through `charged_len` under `DecodedLength`.
+		let xt = decode_heavy_xt(10_000);
+		assert_eq!(
+			ExecutiveDecodedLength::charged_len(&xt),
+			xt.encode()
+				.len()
+				.max(10_000 * core::mem::size_of::<Vec<u8>>() + preamble_counts[0])
+		);
+	}
 }

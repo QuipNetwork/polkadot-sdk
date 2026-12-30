@@ -1543,6 +1543,7 @@ impl pallet_revive::Config for Runtime {
 	type AllowEVMBytecode = ConstBool<true>;
 	type FeeInfo = pallet_revive::evm::fees::Info<Address, Signature, EthExtraImpl>;
 	type MaxEthExtrinsicWeight = MaxEthExtrinsicWeight;
+	type MaxRuntimePalletsCallSize = ConstU32<{ sp_runtime::generic::DEFAULT_MAX_CALL_SIZE as u32 }>;
 	type DebugEnabled = ConstBool<false>;
 	type AutoMap = ConstBool<false>;
 	type GasScale = ConstU32<1000>;

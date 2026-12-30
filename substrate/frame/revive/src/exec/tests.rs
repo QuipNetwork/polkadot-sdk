@@ -22,7 +22,7 @@
 /// a VM binary code.
 use super::*;
 use crate::{
-	AddressMapper, CallProtections, Error, Pallet, ReentrancyProtection,
+	AddressMapper, CallProtections, Error, HoldReason, Pallet, ReentrancyProtection,
 	access_list::{
 		CallItems, CallWarmth, CodeLoadItems, CodeLoadWarmth, MAX_ACCESS_LIST_ENTRIES,
 		MAX_INLINE_KEY_LEN, StorageOp, Summarized, TransferItems, TransferWarmth, Warmth,
@@ -353,6 +353,262 @@ fn transfer_to_nonexistent_account_works() {
 			StorageDeposit::Charge(ed),
 			"only the successful transfer should charge the ED storage deposit",
 		);
+	});
+}
+
+#[test]
+fn transfer_to_existing_account_below_the_ed_is_topped_up() {
+	// A runtime may keep an emptied account alive with its own provider reference (Quip keeps
+	// every account that has signed). A transfer that would leave such an account's free balance
+	// below the ED is topped up exactly like a transfer to an account that does not exist. Free
+	// balance decides, as in the currency; held funds do not count.
+	use frame_support::traits::fungible::MutateHold;
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let transfer = |to: &AccountIdOf<Test>, value: U256| {
+			let origin = Origin::from_account_id(ALICE);
+			let config = ExecConfig::new_substrate_tx();
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(Default::default(), u128::MAX).unwrap();
+			set_balance(&ALICE, 100 * ed);
+			let result = MockStack::transfer(
+				&origin,
+				&ALICE,
+				to,
+				value,
+				Preservation::Preserve,
+				Some(&mut meter),
+				&config,
+				false,
+			);
+			let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
+			(result, charged, 100 * ed - get_balance(&ALICE))
+		};
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let reason = HoldReason::StorageDepositReserve.into();
+		let empty = |who: &AccountIdOf<Test>| {
+			System::inc_providers(who);
+			assert!(System::account_exists(who));
+			assert_eq!(<Test as Config>::Currency::total_balance(who), 0);
+		};
+
+		// Exists, but holds nothing: kept alive by another provider only.
+		empty(&BOB);
+		let (result, charged, paid) = transfer(&BOB, native(ed - 1));
+		assert_ok!(result);
+		assert_eq!(get_balance(&BOB), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		// Exists with a free balance of the ED: no top-up.
+		set_balance(&CHARLIE, ed);
+		let (result, charged, paid) = transfer(&CHARLIE, native(ed - 1));
+		assert_ok!(result);
+		assert_eq!(get_balance(&CHARLIE), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed - 1));
+
+		// Does not exist: topped up, unchanged.
+		assert!(!System::account_exists(&DJANGO));
+		let (result, charged, paid) = transfer(&DJANGO, native(ed - 1));
+		assert_ok!(result);
+		assert_eq!(get_balance(&DJANGO), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		// Exists with only held funds (free 0): topped up; held funds do not count.
+		set_balance(&EVE, 2 * ed);
+		// Balances keeps the ED free unless another provider holds the account open.
+		System::inc_providers(&EVE);
+		assert_ok!(<Test as Config>::Currency::hold(&reason, &EVE, 2 * ed));
+		assert_eq!(
+			(get_balance(&EVE), <Test as Config>::Currency::total_balance(&EVE)),
+			(0, 2 * ed)
+		);
+		let (result, charged, paid) = transfer(&EVE, native(ed - 1));
+		assert_ok!(result);
+		assert_eq!(get_balance(&EVE), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		// Free between 0 and the ED next to held funds, and free + value still below the ED.
+		let frank = AccountId32::new([6u8; 32]);
+		// Balances drops free dust below the ED unless funds are held, so hold first, then spend.
+		set_balance(&frank, 3 * ed);
+		System::inc_providers(&frank);
+		assert_ok!(<Test as Config>::Currency::hold(&reason, &frank, 2 * ed));
+		assert_ok!(<Test as Config>::Currency::burn_from(
+			&frank,
+			ed - 5,
+			Preservation::Expendable,
+			frame_support::traits::tokens::Precision::Exact,
+			frame_support::traits::tokens::Fortitude::Polite,
+		));
+		assert_eq!(
+			(get_balance(&frank), <Test as Config>::Currency::total_balance(&frank)),
+			(5, 2 * ed + 5)
+		);
+		let (result, charged, paid) = transfer(&frank, native(5));
+		assert_ok!(result);
+		assert_eq!(get_balance(&frank), 5 + ed + 5);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), 5 + ed));
+
+		// Exactly the ED to an existing empty account: free + value reaches the ED, no top-up.
+		let grace = AccountId32::new([7u8; 32]);
+		empty(&grace);
+		let (result, charged, paid) = transfer(&grace, native(ed));
+		assert_ok!(result);
+		assert_eq!(get_balance(&grace), ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed));
+
+		// Dust only (less than one plank) to an existing empty account: no native part, so it
+		// is topped up. The dust goes to revive's dust record; the payer converts one whole plank
+		// to cover it.
+		let heidi = AccountId32::new([8u8; 32]);
+		empty(&heidi);
+		let (result, charged, paid) = transfer(&heidi, U256::from(1));
+		assert_ok!(result);
+		let heidi_total =
+			crate::AccountInfo::<Test>::total_balance(AccountIdOrAddress::AccountId(heidi.clone()));
+		assert_eq!((get_balance(&heidi), heidi_total.deconstruct()), (ed, (ed, 1)));
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + 1));
+	});
+}
+
+/// A transfer from ALICE with a fresh meter: the result, the deposit charged and what ALICE paid.
+fn qui_2810_transfer(
+	to: &AccountIdOf<Test>,
+	value: U256,
+) -> (Result<bool, DispatchError>, StorageDeposit<u128>, u128) {
+	let ed = <Test as Config>::Currency::minimum_balance();
+	let origin = Origin::from_account_id(ALICE);
+	let config = ExecConfig::new_substrate_tx();
+	let mut meter =
+		TransactionMeter::<Test>::new_from_limits(Default::default(), u128::MAX).unwrap();
+	set_balance(&ALICE, 100 * ed);
+	let result = MockStack::transfer(
+		&origin,
+		&ALICE,
+		to,
+		value,
+		Preservation::Preserve,
+		Some(&mut meter),
+		&config,
+		false,
+	);
+	let charged = meter.execute_postponed_deposits(&origin, &config).unwrap();
+	(result, charged, 100 * ed - get_balance(&ALICE))
+}
+
+#[test]
+fn transfer_to_sufficient_only_account_below_the_ed_is_topped_up() {
+	// QUI-2810's rule for an account outside revive's frame lifecycle (step B, C1): an account
+	// that exists on sufficient references alone, with no native balance, gets the ED top-up when
+	// free balance plus the native value stays below the ED (upstream #14151 would send the plain
+	// transfer and let the currency refuse it), and none when it reaches the ED.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let sufficient_only = |who: &AccountIdOf<Test>| {
+			System::inc_sufficients(who);
+			let account = frame_system::Account::<Test>::get(who);
+			assert_eq!((account.providers, account.sufficients), (0, 1));
+			assert_eq!(<Test as Config>::Currency::total_balance(who), 0);
+		};
+
+		sufficient_only(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed - 1, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed - 1));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed - 1);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed - 1 + ed));
+
+		sufficient_only(&CHARLIE);
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&CHARLIE, native(ed));
+		assert_eq!(result, Ok(false));
+		assert_eq!(get_balance(&CHARLIE), ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(0), ed));
+	});
+}
+
+#[test]
+fn accounts_of_the_frame_lifecycle_follow_the_upstream_ed_predicate() {
+	// Step B, C1: an account revive's frame lifecycle gives a provider keeps stable2612's #14151
+	// predicate. It gets the ED from the origin while its free balance is below the ED, even when
+	// the value alone would reach it, where an ordinary account (QUI-2810) would not.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let empty_with_provider = |who: &AccountIdOf<Test>| {
+			set_balance(who, 0);
+			System::inc_providers(who);
+			assert!(System::account_exists(who));
+			assert_eq!(get_balance(who), 0);
+		};
+
+		// An existing contract whose balance is below the ED, sent the ED.
+		place_contract(&BOB, H256::repeat_byte(0xb0));
+		empty_with_provider(&BOB);
+		assert!(MockStack::needs_ed_from_origin(&BOB, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&BOB, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!(get_balance(&BOB), ed + ed);
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A precompile account in the same state.
+		let precompile = <Test as Config>::AddressMapper::to_account_id(&H160::from_low_u64_be(1));
+		empty_with_provider(&precompile);
+		assert!(MockStack::needs_ed_from_origin(&precompile, ed, false));
+		let (result, charged, paid) = qui_2810_transfer(&precompile, native(ed));
+		assert_eq!(result, Ok(true));
+		assert_eq!((charged, paid), (StorageDeposit::Charge(ed), ed + ed));
+
+		// A contract created in this transaction: its constructor frame gave it a provider
+		// before its value arrives.
+		empty_with_provider(&CHARLIE);
+		assert!(MockStack::needs_ed_from_origin(&CHARLIE, ed, true));
+		// The same account outside the frame lifecycle follows QUI-2810: the ED alone suffices.
+		assert!(!MockStack::needs_ed_from_origin(&CHARLIE, ed, false));
+
+		// A contract terminated earlier in this transaction is only deleted when the transaction
+		// ends, so it is still a contract and keeps the upstream predicate.
+		place_contract(&DJANGO, H256::repeat_byte(0xd0));
+		empty_with_provider(&DJANGO);
+		assert!(MockStack::needs_ed_from_origin(&DJANGO, ed, false));
+	});
+}
+
+#[test]
+fn the_ed_decision_matches_the_transfer_in_every_case() {
+	// Weight-path parity (step B, C1): `transfer_needs_ed` and the frame charge decide by
+	// `needs_ed_from_origin`; the transfer pays the ED exactly when it says so.
+	ExtBuilder::default().existential_deposit(15).build().execute_with(|| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let native = |value: u128| Pallet::<Test>::convert_native_to_evm(value);
+		let cases: Vec<(AccountIdOf<Test>, u128, &str)> = {
+			// An empty account kept by a provider (QUI-2810), receiving below and at the ED.
+			System::inc_providers(&BOB);
+			let eve = AccountId32::new([5u8; 32]);
+			System::inc_providers(&eve);
+			// An existing contract below the ED (upstream).
+			place_contract(&CHARLIE, H256::repeat_byte(0xc0));
+			set_balance(&CHARLIE, 0);
+			System::inc_providers(&CHARLIE);
+			let frank = AccountId32::new([6u8; 32]);
+			System::inc_sufficients(&frank);
+			vec![
+				(BOB, ed - 1, "provider-kept, below"),
+				(eve, ed, "provider-kept, at the ED"),
+				(CHARLIE, ed, "contract, at the ED"),
+				(DJANGO, ed, "does not exist"),
+				(frank, ed - 1, "sufficient-only, below"),
+			]
+		};
+		for (who, value, case) in cases {
+			let decided = MockStack::needs_ed_from_origin(&who, value, false);
+			let (result, charged, _) = qui_2810_transfer(&who, native(value));
+			assert_eq!(result, Ok(decided), "{case}");
+			let expected =
+				if decided { StorageDeposit::Charge(ed) } else { StorageDeposit::Charge(0) };
+			assert_eq!(charged, expected, "{case}");
+		}
 	});
 }
 
@@ -1434,6 +1690,241 @@ fn termination_from_instantiate_succeeds() {
 				&[Event::Instantiated { deployer: ALICE_ADDR, contract: result.0 }]
 			);
 		});
+}
+
+/// Step B C1 (codex R8): a termination payout to a contract still in its constructor follows
+/// the upstream ED predicate, like every account revive's frame lifecycle provides for. X is
+/// instantiated without value, so it holds a provider but no ED. X's constructor calls the
+/// existing contract W, which instantiates Y with value. Y terminates in the same transaction,
+/// naming X as the beneficiary: X is not yet a stored contract, but it was created in this
+/// transaction. The origin pays X's ED on top of Y's balance.
+#[test]
+fn a_termination_payout_to_a_contract_under_construction_gets_the_ed() {
+	let sent = Rc::new(RefCell::new(None::<U256>));
+	let y_ch = MockLoader::insert(Constructor, {
+		let sent = Rc::clone(&sent);
+		move |ctx, _| {
+			let x_addr = H160::from_slice(&ctx.input_data[..20]);
+			*sent.borrow_mut() = Some(ctx.ext.balance());
+			let _ = ctx.ext.terminate_if_same_tx(&x_addr)?;
+			exec_success()
+		}
+	});
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		ctx.ext.instantiate(
+			&CallResources::NoLimits,
+			Code::Existing(y_ch),
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			ctx.input_data.clone(),
+			Some(&[1; 32]),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			let sent = sent.borrow().expect("Y ran");
+			let (sent, dust) =
+				BalanceWithDust::<u128>::from_value::<Test>(sent).unwrap().deconstruct();
+			assert_eq!(dust, 0);
+			assert!(sent >= ed, "Y sends at least the ED: {sent}");
+			assert_eq!(get_balance(&x), sent + ed, "the origin pays X's ED on top");
+		});
+}
+
+/// Step B C1 (codex R8): a value call to a contract still in its constructor (not yet a stored
+/// contract, so the call is a plain transfer) follows the upstream ED predicate too. X is
+/// instantiated without value; its constructor calls the existing contract W, which sends value
+/// back to X. The origin pays X's ED on top.
+#[test]
+fn a_value_call_to_a_contract_under_construction_gets_the_ed() {
+	let w_ch = MockLoader::insert(Call, move |ctx, _| {
+		let ed = <Test as Config>::Currency::minimum_balance();
+		let x_addr = H160::from_slice(&ctx.input_data[..20]);
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&x_addr,
+			Pallet::<Test>::convert_native_to_evm(3 * ed),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let x_ch = MockLoader::insert(Constructor, |ctx, _| {
+		let x_addr = ctx.ext.address();
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			x_addr.as_bytes().to_vec(),
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, w_ch);
+			set_balance(&CHARLIE, 100 * ed);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(x_ch, &mut meter).unwrap();
+			let (x_addr, _) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[0; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			let x = <Test as Config>::AddressMapper::to_account_id(&x_addr);
+			assert_eq!(get_balance(&x), 3 * ed + ed, "the origin pays X's ED on top");
+		});
+}
+
+// Step B C1, claude_reviewer R8 C1-a (adopted from its probe).
+// Value that reaches a contract still in its constructor (zero constructor value). Revive's frame
+// lifecycle gave the account its provider before any value arrived, so stable2612's #14151
+// predicate has the origin pay its ED and the contract ends with the value plus the ED. Three
+// routes deliver the same value from the existing contract CHARLIE (free 3 ED, 2 ED spendable):
+//   1. CHARLIE SELFDESTRUCTs to its caller (`terminate_if_same_tx`);
+//   2. CHARLIE calls its caller back with that value (a plain transfer: no stored info yet);
+//   3. CHARLIE calls DJANGO, which terminates its caller CHARLIE to it (`terminate_caller`).
+fn deliver_to_a_contract_under_construction(route: u8) -> (u128, u128) {
+	let killer_ch = MockLoader::insert(Call, move |ctx, _| {
+		let caller = ctx.ext.caller().account_id().unwrap().clone();
+		let caller_addr = <Test as Config>::AddressMapper::to_address(&caller);
+		match route {
+			1 => {
+				let _ = ctx.ext.terminate_if_same_tx(&caller_addr)?;
+			},
+			2 => {
+				let value = Pallet::<Test>::evm_balance(&ctx.ext.address());
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&caller_addr,
+					value,
+					vec![],
+					CallProtections::none(),
+				)?;
+			},
+			_ => {
+				ctx.ext.call(
+					&CallResources::NoLimits,
+					&DJANGO_ADDR,
+					U256::zero(),
+					caller_addr.as_bytes().to_vec(),
+					CallProtections::none(),
+				)?;
+			},
+		}
+		exec_success()
+	});
+	let terminator_ch = MockLoader::insert(Call, |ctx, _| {
+		let beneficiary = H160::from_slice(&ctx.input_data);
+		ctx.ext.terminate_caller(&beneficiary)?;
+		exec_success()
+	});
+	let ctor_ch = MockLoader::insert(Constructor, |ctx, _| {
+		ctx.ext.call(
+			&CallResources::NoLimits,
+			&CHARLIE_ADDR,
+			U256::zero(),
+			vec![],
+			CallProtections::none(),
+		)?;
+		exec_success()
+	});
+	let mut out = (0, 0);
+	ExtBuilder::default()
+		.with_code_hashes(MockLoader::code_hashes())
+		.existential_deposit(15)
+		.build()
+		.execute_with(|| {
+			let ed = <Test as Config>::Currency::minimum_balance();
+			set_balance(&ALICE, 1_000 * ed);
+			place_contract(&CHARLIE, killer_ch);
+			set_balance(&CHARLIE, 3 * ed);
+			place_contract(&DJANGO, terminator_ch);
+			let mut meter =
+				TransactionMeter::<Test>::new_from_limits(WEIGHT_LIMIT, deposit_limit::<Test>())
+					.unwrap();
+			let executable = MockExecutable::from_storage(ctor_ch, &mut meter).unwrap();
+			let (addr, output) = MockStack::run_instantiate(
+				ALICE,
+				executable,
+				&mut meter,
+				U256::zero(),
+				vec![],
+				Some(&[7; 32]),
+				&ExecConfig::new_substrate_tx(),
+			)
+			.unwrap();
+			assert!(!output.did_revert());
+			let b = <Test as Config>::AddressMapper::to_account_id(&addr);
+			out = (get_balance(&b), ed);
+		});
+	out
+}
+
+#[test]
+fn selfdestruct_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(1);
+	assert_eq!(free, 3 * ed, "SELFDESTRUCT route: the constructing contract's ED");
+}
+
+#[test]
+fn value_call_back_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(2);
+	assert_eq!(free, 3 * ed, "value-call route: the constructing contract's ED");
+}
+
+#[test]
+fn terminate_caller_to_a_contract_under_construction_gets_the_ed() {
+	let (free, ed) = deliver_to_a_contract_under_construction(3);
+	assert_eq!(free, 3 * ed, "terminate_caller route: the constructing contract's ED");
 }
 
 #[test]

@@ -24,10 +24,10 @@ use cumulus_primitives_core::{
 use polkadot_primitives::{Header, UpgradeGoAhead};
 use sp_consensus_babe::{
 	digests::{CompatibleDigestItem, PreDigest, PrimaryPreDigest},
-	AuthorityId, AuthorityPair, BabeAuthorityWeight,
+	AuthorityId, AuthorityPair, BabeAuthorityWeight, VrfSignature,
 };
 use sp_core::{
-	sr25519::vrf::{VrfPreOutput, VrfProof, VrfSignature},
+	sr25519::vrf::{VrfPreOutput, VrfProof, VrfSignature as Sr25519VrfSignature},
 	Pair, H256,
 };
 use sp_runtime::{
@@ -260,7 +260,12 @@ impl RelayStateSproofBuilder {
 
 /// Generate a vector of AuthorityPairs
 pub fn generate_authority_pairs(num_authorities: u64) -> Vec<AuthorityPair> {
-	(0..num_authorities).map(|i| AuthorityPair::from_seed(&[i as u8; 32])).collect()
+	(0..num_authorities)
+		.map(|i| {
+			AuthorityPair::from_seed_slice(&[i as u8; 32])
+				.expect("a 32-byte root is a valid hybrid seed; qed")
+		})
+		.collect()
 }
 
 /// Convert AuthorityPair to (AuthorityId, BabeAuthorityWeight)
@@ -282,7 +287,7 @@ fn add_babe_pre_digest(header: &mut Header, authority_index: u32, block_number: 
 		let vrf_pre_out_bytes = [0u8; 32];
 		let pre_output: VrfPreOutput =
 			VrfPreOutput::decode(&mut vrf_pre_out_bytes.as_slice()).unwrap();
-		VrfSignature { pre_output, proof }
+		VrfSignature::from_sr25519_with_zero_pq(Sr25519VrfSignature { pre_output, proof })
 	}
 
 	let pre_digest = PrimaryPreDigest {
@@ -320,7 +325,8 @@ pub fn build_relay_parent_descendants(
 		add_babe_pre_digest(&mut header, authority_index, block_number as u64);
 
 		// Sign and seal the header
-		let signature = authorities[authority_index as usize].sign(header.hash().as_bytes());
+		let signature = authorities[authority_index as usize]
+			.sign(&sp_consensus_babe::seal_payload(header.hash().as_bytes()));
 		header.digest_mut().push(DigestItem::babe_seal(signature.into()));
 
 		previous_hash = Some(header.hash());
@@ -494,7 +500,11 @@ mod tests {
 				let mut header_without_seal = header.clone();
 				header_without_seal.digest_mut().pop(); // Remove the seal
 				let header_hash_for_verification = header_without_seal.hash();
-				prop_assert!(AuthorityPair::verify(&signature, header_hash_for_verification.as_bytes(), &authority_pair.public()));
+				prop_assert!(AuthorityPair::verify(
+					&signature,
+					&sp_consensus_babe::seal_payload(header_hash_for_verification.as_bytes()),
+					&authority_pair.public()
+				));
 
 				let header_hash = header.hash();
 

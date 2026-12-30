@@ -835,7 +835,7 @@ dlmalloc = { version = "0.2.4" }
 docify = { version = "0.2.9" }
 dyn-clone = { version = "1.0.16" }
 ed25519-dalek = { version = "2.1", default-features = false }
-ed25519-zebra = { version = "4.0.3", default-features = false }
+ed25519-zebra = { version = "4.2.0", default-features = false }
 either = { version = "1.8.1", default-features = false }
 emulated-integration-tests-common = { path = "cumulus/parachains/integration-tests/emulated/common", default-features = false }
 enumflags2 = { version = "0.7.11" }
@@ -1334,7 +1334,7 @@ sc-virtualization = { path = "substrate/client/virtualization", default-features
 scale-info = { version = "2.11.6", default-features = false }
 schemars = { version = "1.2.1", default-features = false }
 schnellru = { version = "0.2.3" }
-schnorrkel = { version = "0.11.4", default-features = false }
+schnorrkel = { version = "0.11.5", default-features = false }
 seccompiler = { version = "0.4.0" }
 secp256k1 = { version = "0.28.0", default-features = false }
 secrecy = { version = "0.8.0", default-features = false }
@@ -1498,7 +1498,7 @@ tracing = { version = "0.1.37", default-features = false }
 tracing-core = { version = "0.1.32", default-features = false }
 tracing-futures = { version = "0.2.4" }
 tracing-log = { version = "0.2.0" }
-tracing-subscriber = { version = "=0.3.20" }
+tracing-subscriber = { version = "0.3.24" }
 tracking-allocator = { path = "polkadot/node/tracking-allocator", default-features = false, package = "staging-tracking-allocator" }
 trie-bench = { version = "0.44.0" }
 trie-db = { version = "0.34.0", default-features = false }
@@ -1542,6 +1542,10 @@ zombienet-configuration = { version = "0.7.2" }
 zombienet-orchestrator = { version = "0.7.2" }
 zombienet-sdk = { version = "0.7.2" }
 zstd = { version = "0.12.4", default-features = false }
+
+## quip
+quip-crypto-primitives = { path = "quip/primitives/crypto", default-features = false }
+quip-crypto-primitives-core = { path = "quip/primitives/crypto-core", default-features = false }
 
 [profile.release]
 # Polkadot runtime requires unwinding.
@@ -1603,3 +1607,8 @@ substrate-bip39 = { opt-level = 3 }
 twox-hash = { opt-level = 3 }
 x25519-dalek = { opt-level = 3 }
 zeroize = { opt-level = 3 }
+
+# pqhybridsign: the quip crates (quip/primitives/crypto and crypto-core) use the crates.io
+# release `=0.2.0`. Its source is the audited release candidate `audit-october-2026` at 26f3692
+# (the Aeon, CertiK, Grego and internal-formalization remediations, with their records), released
+# from the v0.2.0 merge f2a1943. There is no `[patch]` override.

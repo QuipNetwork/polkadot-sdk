@@ -948,13 +948,15 @@ pub trait InherentBuilder: ExtrinsicCall {
 	fn new_inherent(call: Self::Call) -> Self;
 }
 
-impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions> InherentBuilder
+impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CALL_SIZE: usize>
+	InherentBuilder
 	for sp_runtime::generic::UncheckedExtrinsic<
 		Address,
 		Call,
 		Signature,
 		ExtensionV0,
 		ExtensionOtherVersions,
+		MAX_CALL_SIZE,
 	>
 {
 	fn new_inherent(call: Self::Call) -> Self {
@@ -978,13 +980,15 @@ pub trait SignedTransactionBuilder: ExtrinsicCall {
 	) -> Self;
 }
 
-impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions> SignedTransactionBuilder
+impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CALL_SIZE: usize>
+	SignedTransactionBuilder
 	for sp_runtime::generic::UncheckedExtrinsic<
 		Address,
 		Call,
 		Signature,
 		ExtensionV0,
 		ExtensionOtherVersions,
+		MAX_CALL_SIZE,
 	>
 {
 	type Address = Address;

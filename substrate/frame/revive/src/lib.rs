@@ -309,10 +309,21 @@ pub mod pallet {
 		///
 		/// By default, it is safe to set this to `EnsureSigned`, allowing anyone to upload contract
 		/// code.
+		///
+		/// Quip policy: it gates every top-level route to PVM code, `upload_code`,
+		/// `instantiate_with_code` with PVM code, and `instantiate` of stored code (which is PVM
+		/// only), and `upload_code` of EVM runtime code. It does not gate EVM init code: an EVM
+		/// create is checked by [`Self::InstantiateOrigin`] alone. A PVM contract can still
+		/// instantiate any stored PVM code for any caller, with no origin check.
 		#[pallet::no_default_bounds]
 		type UploadOrigin: EnsureOrigin<OriginFor<Self>, Success = Self::AccountId>;
 
 		/// Origin allowed to instantiate code.
+		///
+		/// Quip policy: it is the only origin an EVM create checks (`instantiate_with_code` or an
+		/// `eth_transact` create with EVM init code), and its account owns the created code and
+		/// pays its deposit. PVM creation and `instantiate` of stored code also require
+		/// [`Self::UploadOrigin`].
 		///
 		/// # Note
 		///
@@ -377,6 +388,17 @@ pub mod pallet {
 		///  Default: `0.5`.
 		#[pallet::constant]
 		type MaxEthExtrinsicWeight: Get<FixedU128>;
+
+		/// The most an Ethereum transaction's call to [`RUNTIME_PALLETS_ADDR`] may allocate while
+		/// it is decoded, in bytes as codec counts them (each vector or box at its length times
+		/// the size of its element), like the call decode limit of `UncheckedExtrinsic`.
+		///
+		/// The inner call is decoded from the transaction's input after the extrinsic's own
+		/// decode, so neither that decode's limit nor anything that counts it sees the inner
+		/// call; without this limit only the payload's length bounds what it decodes to. A call
+		/// over it is `InvalidTransaction::Call`. The default is upstream's bound at this site,
+		/// `DEFAULT_MAX_CALL_SIZE`.
+		type MaxRuntimePalletsCallSize: Get<u32>;
 
 		/// Allows debug-mode configuration, such as enabling unlimited contract size.
 		#[pallet::constant]
@@ -502,6 +524,8 @@ pub mod pallet {
 			type FeeInfo = ();
 			type Deposit = ();
 			type MaxEthExtrinsicWeight = MaxEthExtrinsicWeight;
+			type MaxRuntimePalletsCallSize =
+				ConstU32<{ sp_runtime::generic::DEFAULT_MAX_CALL_SIZE as u32 }>;
 			type DebugEnabled = ConstBool<false>;
 			type AutoMap = ConstBool<false>;
 			type GasScale = GasScale;
@@ -2421,14 +2445,23 @@ impl<T: Config> Pallet<T> {
 				Code::Upload(code) => {
 					if T::AllowEVMBytecode::get() {
 						ensure!(data.is_empty(), <Error<T>>::EvmConstructorNonEmptyData);
-						let origin = T::UploadOrigin::ensure_origin(origin)?;
-						let executable = ContractBlob::from_evm_init_code(code, origin)?;
+						// Quip policy: EVM init code is created by the instantiating account, which
+						// owns the resulting code and pays its deposit. It isn't an upload, so
+						// `UploadOrigin` isn't consulted, just as a contract's `CREATE` consults no
+						// origin.
+						let executable =
+							ContractBlob::from_evm_init_code(code, instantiate_account.clone())?;
 						executable
 					} else {
 						return Err(<Error<T>>::CodeRejected.into());
 					}
 				},
 				Code::Existing(code_hash) => {
+					// Quip policy: stored code is instantiated only as PVM
+					// (`EvmConstructedFromHash` below), and instantiating it also requires
+					// `UploadOrigin`. Opening `InstantiateOrigin` for EVM creation therefore
+					// doesn't open PVM.
+					T::UploadOrigin::ensure_origin(origin)?;
 					// A root instantiate has no access list yet, so its blob is billed cold.
 					let executable = ContractBlob::from_storage_with_warmth(
 						code_hash,
@@ -2891,6 +2924,21 @@ impl<T: Config> Pallet<T> {
 								"Unexpected call for the runtime pallets address".into(),
 							));
 						};
+
+						// The call's declared weight is all that bounds this dispatch: refuse
+						// one heavier than an Ethereum extrinsic may be before running it,
+						// as a `Revive::call` with a huge `weight_limit` would otherwise run
+						// unbounded on the node serving the dry run (QUI-2541). This is the
+						// call decoded once by `decode_runtime_pallets_call`, the one dispatched
+						// below.
+						let call_weight = dispatch_call.as_ref().get_dispatch_info().total_weight();
+						let max_weight = Self::evm_max_extrinsic_weight();
+						if call_weight.any_gt(max_weight) {
+							return Err(EthTransactError::Message(format!(
+								"pallet-call weight {call_weight:?} exceeds the maximum extrinsic \
+								 weight {max_weight:?}"
+							)));
+						}
 
 						if let Err(result) = dispatch_call
 							.as_ref()
@@ -4662,7 +4710,12 @@ macro_rules! impl_runtime_apis_plus_revive_traits {
 						<Self as $crate::frame_system::Config>::RuntimeOrigin::signed(input.origin),
 						$crate::Pallet::<Self>::convert_native_to_evm(input.value),
 						$crate::TransactionLimits::WeightAndDeposit {
-							weight_limit: input.gas_limit.unwrap_or(blockweights.max_block),
+							// A dry run never runs past one block's weight: a caller's
+							// larger limit is clamped to `max_block` (QUI-2541).
+							weight_limit: input
+								.gas_limit
+								.map(|limit| limit.min(blockweights.max_block))
+								.unwrap_or(blockweights.max_block),
 							deposit_limit: input.storage_deposit_limit.unwrap_or(u128::MAX),
 						},
 						input.code,

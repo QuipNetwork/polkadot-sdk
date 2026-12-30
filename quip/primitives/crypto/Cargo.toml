@@ -1,0 +1,48 @@
+[package]
+name = "quip-crypto-primitives"
+version = "0.1.0"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+quip-crypto-primitives-core = { workspace = true, default-features = false }
+pqhybridsign = { version = "=0.2.0", default-features = false, features = ["vrf", "mnemonic"] }
+codec = { workspace = true, default-features = false }
+scale-info = { workspace = true, default-features = false }
+sp-core = { workspace = true, default-features = false }
+sp-crypto-hashing = { workspace = true, default-features = false }
+sp-application-crypto = { workspace = true, default-features = false }
+sp-io = { workspace = true, default-features = false }
+array-bytes = { workspace = true }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false } # can't be bumped to 0.11 as it breaks other dependencies.
+zeroize = { version = "1", default-features = false, features = ["derive"] }
+
+[features]
+default = ["std"]
+std = [
+    "quip-crypto-primitives-core/std",
+    "pqhybridsign/std",
+    "codec/std",
+    "scale-info/std",
+    "sp-core/std",
+    "sp-crypto-hashing/std",
+    "sp-application-crypto/std",
+    "sp-io/std",
+    "sp-core/full_crypto",
+    "hkdf/std",
+    "sha2/std",
+    "zeroize/std",
+]
+full_crypto = ["sp-core/full_crypto"]
+
+[dev-dependencies]
+curve25519-dalek = { workspace = true }
+rand_core = { workspace = true, features = ["getrandom"] }
+sp-consensus-babe = { workspace = true, default-features = false, features = ["std"] }

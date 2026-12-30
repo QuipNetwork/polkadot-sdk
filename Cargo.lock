@@ -1573,7 +1573,7 @@ dependencies = [
  "ark-std 0.5.0",
  "digest 0.10.7",
  "rand_core 0.6.4",
- "sha3 0.10.8",
+ "sha3 0.10.9",
 ]
 
 [[package]]
@@ -1586,7 +1586,7 @@ dependencies = [
  "ark-serialize 0.6.0",
  "ark-std 0.6.0",
  "digest 0.10.7",
- "sha3 0.10.8",
+ "sha3 0.10.9",
 ]
 
 [[package]]
@@ -2689,6 +2689,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -5689,7 +5690,7 @@ dependencies = [
  "sp-io 51.0.0",
  "sp-maybe-compressed-blob 11.0.0",
  "tracing",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -6966,13 +6967,13 @@ dependencies = [
 
 [[package]]
 name = "ed25519-zebra"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0017d969298eec91e3db7a2985a8cab4df6341d86e6f3a6f5878b13fb7846bc9"
+checksum = "775765289f7c6336c18d3d66127527820dd45ffd9eb3b6b8ee4708590e6c20f5"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519",
- "hashbrown 0.15.5",
+ "hashbrown 0.16.1",
  "pkcs8",
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -7645,6 +7646,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fips204"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "686fa7143ab7926c3e84a2bbe09714e91c21712da1ad03797faf7d5c6ce5e16f"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-cache"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7709,6 +7721,57 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "spin 0.9.8",
+]
+
+[[package]]
+name = "fn-dsa"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13662b90285f1d8d0cf7bc600808b036a52802eeadbd9912992bc9a357fbdfd0"
+dependencies = [
+ "fn-dsa-comm",
+ "fn-dsa-kgen",
+ "fn-dsa-sign",
+ "fn-dsa-vrfy",
+]
+
+[[package]]
+name = "fn-dsa-comm"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1635e68ba9d301da36ab5fb4a78e5dc006c3b0faa8ea07f2acb986d880512579"
+dependencies = [
+ "cpufeatures 0.2.9",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "fn-dsa-kgen"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1dcea5794c0cd70a7b084851a6ab8b070c956b332d8b91760d569e5a6778218"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "fn-dsa-sign"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01a64adea5213c0f5d5f77d862b5d06b56a47dc317f19d7e3b164830c92f4693"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
+name = "fn-dsa-vrfy"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1028459ccd32c695ce0ca44ae5d59ea7046a04bc145004cc1b8aabd91d3457a7"
+dependencies = [
+ "fn-dsa-comm",
 ]
 
 [[package]]
@@ -8091,7 +8154,7 @@ dependencies = [
  "sp-runtime 51.0.0",
  "sp-statement-store",
  "tempfile",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -11758,7 +11821,7 @@ dependencies = [
  "generator",
  "scoped-tls",
  "tracing",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -13479,6 +13542,7 @@ dependencies = [
  "pallet-staking-reward-curve",
  "pallet-timestamp",
  "parity-scale-codec",
+ "quip-crypto-primitives",
  "scale-info",
  "sp-application-crypto 51.0.0",
  "sp-consensus-babe",
@@ -17106,7 +17170,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "sc-keystore",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "sp-application-crypto 51.0.0",
  "sp-authority-discovery",
  "sp-core 45.0.0",
@@ -17473,7 +17537,7 @@ dependencies = [
  "rand_core 0.6.4",
  "sc-keystore",
  "schnellru",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "sp-application-crypto 51.0.0",
  "sp-consensus 0.52.0",
  "sp-consensus-babe",
@@ -17509,7 +17573,7 @@ dependencies = [
  "rand 0.8.8",
  "rand_core 0.6.4",
  "sc-keystore",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "sp-consensus 0.52.0",
  "sp-consensus-babe",
  "sp-core 45.0.0",
@@ -17961,7 +18025,7 @@ dependencies = [
  "polkadot-parachain-primitives",
  "polkadot-primitives",
  "sc-keystore",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "serde",
  "sp-application-crypto 51.0.0",
  "sp-consensus-babe",
@@ -19257,7 +19321,7 @@ dependencies = [
  "sp-core 45.0.0",
  "sp-keyring",
  "sp-runtime 51.0.0",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -19728,6 +19792,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b40af805b3121feab8a3c29f04d8ad262fa8e0561883e7653e024ae4479e6de"
 
 [[package]]
+name = "pqhybridsign"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36d4ebee94622e37d93d18edb0d8eb3c2cc6b1d63e761d41dceed039efdf1769"
+dependencies = [
+ "bip39",
+ "blake2 0.10.6",
+ "curve25519-dalek 4.1.3",
+ "ed25519-zebra",
+ "fips204",
+ "fn-dsa",
+ "hkdf",
+ "hmac 0.12.1",
+ "merlin",
+ "rand_core 0.6.4",
+ "schnorrkel 0.11.5",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "subtle 2.6.1",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "predicates"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20091,7 +20179,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8650aabb6c35b860610e9cff5dc1af886c9e25073b7b1712a68972af4281302"
 dependencies = [
  "bytes",
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.13.0",
  "log",
  "multimap",
@@ -20111,7 +20199,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -20380,7 +20468,46 @@ dependencies = [
  "libc",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quip-crypto-primitives"
+version = "0.1.0"
+dependencies = [
+ "array-bytes 6.2.2",
+ "curve25519-dalek 4.1.3",
+ "hkdf",
+ "parity-scale-codec",
+ "pqhybridsign",
+ "quip-crypto-primitives-core",
+ "rand_core 0.6.4",
+ "scale-info",
+ "sha2 0.10.9",
+ "sp-application-crypto 51.0.0",
+ "sp-consensus-babe",
+ "sp-core 45.0.0",
+ "sp-crypto-hashing 0.1.0",
+ "sp-io 51.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "quip-crypto-primitives-core"
+version = "0.1.0"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "ed25519-zebra",
+ "fips204",
+ "fn-dsa",
+ "hex",
+ "pqhybridsign",
+ "rand_core 0.6.4",
+ "schnorrkel 0.11.5",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.65",
+ "zeroize",
 ]
 
 [[package]]
@@ -21622,7 +21749,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -21746,7 +21873,7 @@ dependencies = [
  "security-framework 3.5.1",
  "security-framework-sys",
  "webpki-root-certs 1.0.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -22060,6 +22187,7 @@ dependencies = [
  "log",
  "names",
  "parity-scale-codec",
+ "quip-crypto-primitives",
  "rand 0.8.8",
  "regex",
  "rpassword",
@@ -22604,7 +22732,7 @@ dependencies = [
  "substrate-test-runtime",
  "tempfile",
  "tracing",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
  "wat",
 ]
 
@@ -22748,11 +22876,17 @@ name = "sc-keystore"
 version = "45.0.0"
 dependencies = [
  "array-bytes 6.2.2",
+ "parity-scale-codec",
  "parking_lot 0.12.5",
+ "quip-crypto-primitives",
+ "serde",
  "serde_json",
  "sp-application-crypto 51.0.0",
  "sp-core 45.0.0",
+ "sp-crypto-hashing 0.1.0",
+ "sp-io 51.0.0",
  "sp-keystore 0.51.0",
+ "sp-wasm-interface 20.0.0",
  "tempfile",
  "thiserror 1.0.65",
 ]
@@ -23563,7 +23697,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-log",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -23666,6 +23800,7 @@ dependencies = [
  "log",
  "parity-scale-codec",
  "parking_lot 0.12.5",
+ "proptest",
  "regex",
  "rustc-hash 1.1.0",
  "sc-client-api 51.0.0",
@@ -23674,13 +23809,14 @@ dependencies = [
  "sp-api 46.0.0",
  "sp-blockchain 49.0.0",
  "sp-core 45.0.0",
+ "sp-panic-handler 13.1.0",
  "sp-rpc",
  "sp-runtime 51.0.0",
  "sp-tracing 16.0.0",
  "thiserror 1.0.65",
  "tracing",
  "tracing-log",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -23736,7 +23872,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
  "zombienet-configuration",
  "zombienet-sdk",
 ]
@@ -24059,9 +24195,9 @@ dependencies = [
 
 [[package]]
 name = "schnorrkel"
-version = "0.11.4"
+version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8de18f6d8ba0aad7045f5feae07ec29899c1112584a38509a84ad7b04451eaa0"
+checksum = "6e9fcb6c2e176e86ec703e22560d99d65a5ee9056ae45a08e13e84ebf796296f"
 dependencies = [
  "aead",
  "arrayref",
@@ -24569,12 +24705,13 @@ checksum = "5f179d4e11094a893b82fff208f74d448a7512f99f5a0acbd5c679b705f83ed9"
 
 [[package]]
 name = "sha3"
-version = "0.10.8"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75872d278a8f37ef87fa0ddbda7802605cb18344497949862c0d4dcb291eba60"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak 0.1.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -24816,11 +24953,11 @@ dependencies = [
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "ruzstd 0.6.0",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "siphasher 1.0.1",
  "slab",
  "smallvec",
@@ -24870,11 +25007,11 @@ dependencies = [
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "ruzstd 0.8.1",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "siphasher 1.0.1",
  "slab",
  "smallvec",
@@ -24931,11 +25068,11 @@ dependencies = [
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "ruzstd 0.8.1",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "siphasher 1.0.1",
  "slab",
  "smallvec",
@@ -26019,6 +26156,7 @@ version = "0.52.0"
 dependencies = [
  "async-trait",
  "parity-scale-codec",
+ "quip-crypto-primitives",
  "scale-info",
  "serde",
  "sp-api 46.0.0",
@@ -26058,6 +26196,7 @@ dependencies = [
  "finality-grandpa",
  "log",
  "parity-scale-codec",
+ "quip-crypto-primitives",
  "scale-info",
  "serde",
  "sp-api 46.0.0",
@@ -26131,7 +26270,7 @@ dependencies = [
  "primitive-types 0.13.1",
  "rand 0.8.8",
  "scale-info",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "secp256k1 0.28.2",
  "secrecy 0.8.0",
  "serde",
@@ -26179,7 +26318,7 @@ dependencies = [
  "primitive-types 0.13.1",
  "rand 0.8.8",
  "scale-info",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "secp256k1 0.28.2",
  "secrecy 0.8.0",
  "serde",
@@ -26227,7 +26366,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "scale-info",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "secrecy 0.8.0",
  "serde",
  "serde_json",
@@ -26302,7 +26441,7 @@ dependencies = [
  "criterion",
  "digest 0.10.7",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "sp-crypto-hashing-proc-macro 0.1.0",
  "twox-hash 1.6.3",
 ]
@@ -26317,7 +26456,7 @@ dependencies = [
  "byteorder",
  "digest 0.10.7",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "twox-hash 1.6.3",
 ]
 
@@ -26679,7 +26818,6 @@ name = "sp-panic-handler"
 version = "13.1.0"
 dependencies = [
  "backtrace",
- "regex",
 ]
 
 [[package]]
@@ -27040,7 +27178,7 @@ dependencies = [
  "regex",
  "tracing",
  "tracing-core",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -27053,7 +27191,7 @@ dependencies = [
  "regex",
  "tracing",
  "tracing-core",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -27887,7 +28025,7 @@ dependencies = [
  "hmac 0.12.1",
  "pbkdf2",
  "rustc-hex",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "sha2 0.10.9",
  "zeroize",
 ]
@@ -27900,7 +28038,7 @@ checksum = "d93affb0135879b1b67cbcf6370a256e1772f9eaaece3899ec20966d67ad0492"
 dependencies = [
  "hmac 0.12.1",
  "pbkdf2",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "sha2 0.10.9",
  "zeroize",
 ]
@@ -28230,7 +28368,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -28757,7 +28895,7 @@ dependencies = [
  "parity-scale-codec",
  "pbkdf2",
  "regex",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "scrypt",
  "secp256k1 0.30.0",
  "secrecy 0.10.3",
@@ -28785,7 +28923,7 @@ dependencies = [
  "parity-scale-codec",
  "pbkdf2",
  "regex",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "scrypt",
  "secp256k1 0.30.0",
  "secrecy 0.10.3",
@@ -28815,7 +28953,7 @@ dependencies = [
  "parity-scale-codec",
  "pbkdf2",
  "regex",
- "schnorrkel 0.11.4",
+ "schnorrkel 0.11.5",
  "scrypt",
  "secp256k1 0.30.0",
  "secrecy 0.10.3",
@@ -29245,7 +29383,7 @@ checksum = "1e33b98a582ea0be1168eba097538ee8dd4bbe0f2b01b22ac92ea30054e5be7b"
 dependencies = [
  "env_logger 0.11.3",
  "test-log-macros",
- "tracing-subscriber 0.3.20",
+ "tracing-subscriber 0.3.24",
 ]
 
 [[package]]
@@ -29997,9 +30135,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.20"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2054a14f5307d601f88daf0553e1cbf472acc4f2c51afab632431cdcd72124d5"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "chrono",
  "matchers",
@@ -30525,7 +30663,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "sha2 0.10.9",
- "sha3 0.10.8",
+ "sha3 0.10.9",
  "zeroize",
 ]
 

@@ -18,14 +18,20 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [dependencies]
 array-bytes = { workspace = true, default-features = true }
+codec = { workspace = true, default-features = true }
 parking_lot = { workspace = true, default-features = true }
+quip-crypto-primitives = { workspace = true, default-features = true }
 serde_json = { workspace = true, default-features = true }
+serde = { workspace = true, features = ["derive"] }
 sp-application-crypto = { workspace = true, default-features = true }
 sp-core = { workspace = true, default-features = true }
+sp-crypto-hashing = { workspace = true, default-features = true }
 sp-keystore = { workspace = true, default-features = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+sp-io = { workspace = true, default-features = true }
+sp-wasm-interface = { workspace = true, default-features = true }
 tempfile = { workspace = true }
 
 [features]

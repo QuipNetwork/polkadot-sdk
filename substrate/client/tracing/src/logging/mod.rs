@@ -25,7 +25,10 @@
 mod directives;
 mod event_format;
 mod fast_local_time;
+mod fields;
 mod layers;
+#[cfg(test)]
+mod sanitization_tests;
 mod stderr_writer;
 
 pub(crate) type DefaultLogger = stderr_writer::MakeStderrWriter;
@@ -49,6 +52,7 @@ use tracing_subscriber::{
 
 pub use event_format::*;
 pub use fast_local_time::FastLocalTime;
+pub use fields::SanitizingFields;
 pub use layers::*;
 
 use stderr_writer::MakeStderrWriter;
@@ -98,7 +102,7 @@ fn prepare_subscriber<N, E, F, W>(
 	force_colors: Option<bool>,
 	detailed_output: bool,
 	builder_hook: impl Fn(
-		SubscriberBuilder<format::DefaultFields, EventFormat, EnvFilter, DefaultLogger>,
+		SubscriberBuilder<SanitizingFields, EventFormat, EnvFilter, DefaultLogger>,
 	) -> SubscriberBuilder<N, E, F, W>,
 ) -> Result<impl Subscriber + for<'a> LookupSpan<'a>>
 where
@@ -198,6 +202,7 @@ where
 		display_level: detailed_output,
 		display_thread_name: detailed_output,
 		dup_to_stdout: !io::stderr().is_terminal() && io::stdout().is_terminal(),
+		enable_color,
 	};
 	let builder = FmtSubscriber::builder().with_env_filter(env_filter);
 
@@ -205,13 +210,36 @@ where
 
 	let builder = builder.with_writer(MakeStderrWriter::default());
 
-	let builder = builder.event_format(event_format);
+	let builder = configure_formatting(builder, event_format);
 
 	let builder = builder_hook(builder);
 
 	let subscriber = builder.finish().with(PrefixLayer);
 
 	Ok(subscriber)
+}
+
+/// Sets the field and event formatters, and the writer flags they rely on.
+///
+/// `EventFormat` and [`SanitizingFields`] escape control characters in everything they print, and
+/// let SGR color sequences through only for `sc-informant` events with colors on. They draw
+/// their own colors with `console`, so the writer's ANSI flag stays off: it would only make the
+/// default field formatter italicise field names, also in colorless sinks. tracing-subscriber's
+/// own sanitization stays on for anything still formatted by its default formatters; ours ignore
+/// it, so nothing is escaped twice. Both flags are set before `event_format`, which keeps them.
+fn configure_formatting<F, W, T>(
+	builder: SubscriberBuilder<format::DefaultFields, format::Format<format::Full>, F, W>,
+	event_format: EventFormat<T>,
+) -> SubscriberBuilder<SanitizingFields, EventFormat<T>, F, W>
+where
+	T: tracing_subscriber::fmt::time::FormatTime + 'static,
+	W: for<'writer> MakeWriter<'writer> + 'static,
+{
+	builder
+		.with_ansi(false)
+		.with_ansi_sanitization(true)
+		.event_format(event_format)
+		.fmt_fields(SanitizingFields)
 }
 
 /// A builder that is used to initialize the global logger.
@@ -523,6 +551,72 @@ mod tests {
 
 		let output = String::from_utf8(output.stderr).unwrap();
 		assert!(re.is_match(output.trim()), "Expected:\n{}\nGot:\n{}", re, output);
+	}
+
+	/// This is not an actual test, it is used by the `keep_colors_when_colors_are_forced` test.
+	/// It forces colors on and prints a log line with some colors in it, as `sc-informant`
+	/// does, and the same line from another module.
+	#[test]
+	fn keep_colors_when_colors_are_forced_entrypoint() {
+		if env::var("ENABLE_LOGGING").is_ok() {
+			let mut builder = LoggerBuilder::new("");
+			builder.with_colors(true);
+			builder.init().unwrap();
+			log::logger().log(
+				&log::Record::builder()
+					.level(log::Level::Info)
+					.target("substrate")
+					.module_path(Some("sc_informant::display"))
+					.args(format_args!("{}", console::style(EXPECTED_LOG_MESSAGE).yellow()))
+					.build(),
+			);
+			log::info!("{}", console::style(EXPECTED_LOG_MESSAGE).yellow());
+		}
+	}
+
+	#[test]
+	fn keep_colors_when_colors_are_forced() {
+		let executable = env::current_exe().unwrap();
+		let output = Command::new(executable)
+			.env("ENABLE_LOGGING", "1")
+			.args(&["--nocapture", "keep_colors_when_colors_are_forced_entrypoint"])
+			.output()
+			.unwrap();
+
+		let output = String::from_utf8(output.stderr).unwrap();
+		// Only `sc-informant` keeps its colors; from any other module they are escaped.
+		let colored = format!("\x1b[33m{}\x1b[0m", EXPECTED_LOG_MESSAGE);
+		assert!(output.contains(&colored), "Expected {:?} in:\n{:?}", colored, output);
+		assert_eq!(output.matches(&colored).count(), 1, "{:?}", output);
+		let escaped = format!("\\x1b[33m{}\\x1b[0m", EXPECTED_LOG_MESSAGE);
+		assert!(output.contains(&escaped), "Expected {:?} in:\n{:?}", escaped, output);
+	}
+
+	/// This is not an actual test, it is used by the `escape_control_characters_without_colors`
+	/// test. It prints a log line that carries a raw escape sequence.
+	#[test]
+	fn escape_control_characters_without_colors_entrypoint() {
+		if env::var("ENABLE_LOGGING").is_ok() {
+			let _guard = init_logger("");
+			log::info!("\x1b[31m{}", EXPECTED_LOG_MESSAGE);
+			// A structured field: its formatting must not add escape codes either.
+			tracing::info!(key = 1u32, "{}", EXPECTED_LOG_MESSAGE);
+		}
+	}
+
+	#[test]
+	fn escape_control_characters_without_colors() {
+		let executable = env::current_exe().unwrap();
+		let output = Command::new(executable)
+			.env("ENABLE_LOGGING", "1")
+			.args(&["--nocapture", "escape_control_characters_without_colors_entrypoint"])
+			.output()
+			.unwrap();
+
+		let output = String::from_utf8(output.stderr).unwrap();
+		let escaped = format!("\\x1b[31m{}", EXPECTED_LOG_MESSAGE);
+		assert!(output.contains(&escaped), "Expected {:?} in:\n{:?}", escaped, output);
+		assert!(!output.contains('\x1b'), "Raw escape character in:\n{:?}", output);
 	}
 
 	#[test]

@@ -395,8 +395,16 @@ where
 }
 
 /// Implementation for unchecked extrinsic.
-impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions> GetDispatchInfo
-	for UncheckedExtrinsic<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions>
+impl<Address, Call, Signature, ExtensionV0, ExtensionOtherVersions, const MAX_CALL_SIZE: usize>
+	GetDispatchInfo
+	for UncheckedExtrinsic<
+		Address,
+		Call,
+		Signature,
+		ExtensionV0,
+		ExtensionOtherVersions,
+		MAX_CALL_SIZE,
+	>
 where
 	Call: GetDispatchInfo + Dispatchable + Encode,
 	ExtensionV0: TransactionExtension<Call>,
@@ -1411,6 +1419,42 @@ mod extension_weight_tests {
 				test();
 			})
 		}
+	}
+
+	/// At a non-default `MAX_CALL_SIZE` the extrinsic has the default's dispatch info and
+	/// encoding, and both builders construct it.
+	#[test]
+	fn non_default_max_call_size_dispatch_info_and_builders() {
+		use crate::traits::{InherentBuilder, SignedTransactionBuilder};
+		use codec::Encode;
+		use sp_runtime::traits::ExtrinsicLike;
+		type SmallUxt = generic::UncheckedExtrinsic<
+			u64,
+			RuntimeCall,
+			(),
+			TxExtension,
+			sp_runtime::traits::InvalidVersion,
+			1024,
+		>;
+
+		ExtBuilder::default().build_and_execute(|| {
+			let call = RuntimeCall::System(frame_system::Call::<ExtRuntime>::f99 {});
+			let ext: TxExtension = (HalfCostIf(false), FreeIfUnder(1500), ActualWeightIs(0));
+			let small = <SmallUxt as SignedTransactionBuilder>::new_signed_transaction(
+				call.clone(),
+				0,
+				(),
+				ext.clone(),
+			);
+			let default = UncheckedExtrinsic::new_signed(call.clone(), 0, (), ext);
+			assert_eq!(small.get_dispatch_info(), default.get_dispatch_info());
+			assert_eq!(small.get_dispatch_info().extension_weight, Weight::from_parts(600, 0));
+			assert_eq!(small.encode(), default.encode());
+
+			let inherent = <SmallUxt as InherentBuilder>::new_inherent(call.clone());
+			assert!(inherent.is_bare());
+			assert_eq!(inherent.encode(), UncheckedExtrinsic::new_bare(call).encode());
+		});
 	}
 
 	#[test]

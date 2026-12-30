@@ -30,7 +30,7 @@ use sp_consensus_babe::{
 		CompatibleDigestItem, PreDigest, PrimaryPreDigest, SecondaryPlainPreDigest,
 		SecondaryVRFPreDigest,
 	},
-	make_vrf_sign_data, AuthorityPair, AuthoritySignature,
+	make_vrf_bytes, make_vrf_sign_data, AuthorityPair, AuthoritySignature,
 };
 use sp_consensus_slots::Slot;
 use sp_core::{
@@ -159,7 +159,8 @@ fn check_primary_header<B: BlockT + Sized>(
 		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash, authority_id) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, authority_id) {
 		return Err(babe_err(Error::BadSignature(pre_hash)));
 	}
 
@@ -172,15 +173,14 @@ fn check_primary_header<B: BlockT + Sized>(
 	let threshold =
 		calculate_primary_threshold(c, &epoch.authorities, pre_digest.authority_index as usize);
 
-	let score = authority_id
-		.as_inner_ref()
-		.make_bytes::<AUTHORING_SCORE_LENGTH>(
-			AUTHORING_SCORE_VRF_CONTEXT,
-			&data.as_ref(),
-			&pre_digest.vrf_signature.pre_output,
-		)
-		.map(u128::from_le_bytes)
-		.map_err(|_| babe_err(Error::VrfVerificationFailed))?;
+	let score = make_vrf_bytes::<AUTHORING_SCORE_LENGTH>(
+		authority_id.as_inner_ref(),
+		AUTHORING_SCORE_VRF_CONTEXT,
+		&data,
+		&pre_digest.vrf_signature,
+	)
+	.map(u128::from_le_bytes)
+	.ok_or_else(|| babe_err(Error::VrfVerificationFailed))?;
 
 	if score >= threshold {
 		return Err(babe_err(Error::VrfThresholdExceeded(threshold)));
@@ -214,7 +214,8 @@ fn check_secondary_plain_header<B: BlockT>(
 		return Err(Error::InvalidAuthor(expected_author.clone(), author.clone()));
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash.as_ref(), author) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, author) {
 		return Err(Error::BadSignature(pre_hash));
 	}
 
@@ -249,7 +250,8 @@ fn check_secondary_vrf_header<B: BlockT>(
 		epoch_index = epoch.clone_for_slot(pre_digest.slot).epoch_index;
 	}
 
-	if !AuthorityPair::verify(&signature, pre_hash.as_ref(), author) {
+	let seal_payload = sp_consensus_babe::seal_payload(pre_hash.as_ref());
+	if !AuthorityPair::verify(&signature, &seal_payload, author) {
 		return Err(Error::BadSignature(pre_hash));
 	}
 

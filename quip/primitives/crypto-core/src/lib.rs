@@ -1,0 +1,211 @@
+//! Hybrid signature primitives for the Quip protocol (`sp`-free core).
+//!
+//! This crate contains pure, `no_std`, fixed-buffer adapters for the four
+//! stateless suites implemented by the pinned `pqhybridsign` library:
+//! - [`Ed25519MlDsa44`]
+//! - [`Sr25519MlDsa44`]
+//! - [`Ed25519FnDsa512`]
+//! - [`Sr25519FnDsa512`]
+//!
+//! It deliberately has no `sp-core`/`sp-io` dependency, so it can be reused by
+//! both the Substrate runtime wrappers (in `quip-crypto-primitives`) and by
+//! `no_std`/wasm signers that cannot link Substrate host functions.
+//!
+//! H1/H3 use `pqhybridsign::composite`; H2/H4 use
+//! `pqhybridsign::composite_delta`. The local code only adapts their wire
+//! encodings to fixed-size Rust types and performs semantic key parsing needed
+//! by the Substrate-facing API. The former in-tree component, seed-expansion,
+//! message-binding, and composition engine has been removed.
+//!
+//! The library-backed H1/H3 derivation is intentionally incompatible with the
+//! former fork engine: `pqhybridsign` includes the null-terminated suite label
+//! in its suite-separated HKDF `info`, while the fork used one fixed `pq` info
+//! value. The same master seed therefore derives different H1/H3 keys.
+//!
+//! The public API is centered around [`HybridSignatureScheme`], which exposes
+//! generation, serialization, signing, and verification for a concrete hybrid
+//! suite.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+mod error;
+pub mod suite;
+
+pub use error::{HybridSignatureError, Result};
+/// Errors from signing, VRF proving, and composite key derivation in the
+/// pinned library.
+pub use pqhybridsign::error::Error as SigningError;
+pub use suite::{
+	ed25519_fndsa512::{
+		Ed25519FnDsa512, PublicKey as Ed25519FnDsa512PublicKey,
+		SecretKey as Ed25519FnDsa512SecretKey, Signature as Ed25519FnDsa512Signature,
+	},
+	ed25519_mldsa44::{
+		Ed25519MlDsa44, PublicKey as Ed25519MlDsa44PublicKey, SecretKey as Ed25519MlDsa44SecretKey,
+		Signature as Ed25519MlDsa44Signature,
+	},
+	sr25519_fndsa512::{
+		PublicKey as Sr25519FnDsa512PublicKey, SecretKey as Sr25519FnDsa512SecretKey,
+		Signature as Sr25519FnDsa512Signature, Sr25519FnDsa512,
+	},
+	sr25519_mldsa44::{
+		PublicKey as Sr25519MlDsa44PublicKey, SecretKey as Sr25519MlDsa44SecretKey,
+		Signature as Sr25519MlDsa44Signature, Sr25519MlDsa44,
+	},
+};
+
+use rand_core::CryptoRngCore;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Length in bytes of a hybrid suite master seed.
+pub const MASTER_SEED_LEN: usize = 32;
+
+/// Common interface for hybrid signature constructions.
+///
+/// Signing has two modes:
+/// - `sign` — hedged: adds fresh randomness where the scheme supports it (default).
+/// - `sign_deterministic` — deterministic from a network-derived nonce (consensus use).
+///
+/// Verification has two modes:
+/// - `verify` — works for signatures produced by either signing function.
+/// - `verify_deterministic` — currently equivalent to `verify`. The external nonce influences
+///   deterministic signing where supported, but no current suite exposes enough information for a
+///   verifier to prove which nonce was used.
+pub trait HybridSignatureScheme {
+	/// Serialized public-key type for the suite.
+	type PublicKey: AsRef<[u8]> + Clone;
+	/// Serialized secret-key type for the suite.
+	type SecretKey: Zeroize;
+	/// Serialized signature type for the suite.
+	type Signature: AsRef<[u8]>;
+
+	/// Returns the serialized public-key length in bytes.
+	fn public_key_len() -> usize;
+	/// Returns the serialized secret-key length in bytes.
+	fn secret_key_len() -> usize;
+	/// Returns the maximum serialized signature length in bytes.
+	fn signature_max_len() -> usize;
+
+	/// Generates a fresh keypair.
+	fn generate(rng: &mut impl CryptoRngCore) -> (Self::SecretKey, Self::PublicKey);
+
+	/// Derives a deterministic keypair from a 32-byte master seed.
+	fn from_seed_slice(seed: &[u8]) -> Result<(Self::SecretKey, Self::PublicKey)>;
+
+	/// Splits a 32-byte root seed into the classical and post-quantum seeds
+	/// that [`from_seed_slice`](Self::from_seed_slice) derives from it, by
+	/// the library's suite-separated HKDF.
+	fn component_seeds_from_root(
+		root: &[u8; MASTER_SEED_LEN],
+	) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>;
+
+	/// Derives a keypair from separate classical and post-quantum seeds, as a
+	/// recovery phrase gives them.
+	fn from_component_seeds(
+		classical: &[u8; 32],
+		pq: &[u8; 32],
+	) -> Result<(Self::SecretKey, Self::PublicKey)>;
+
+	/// Parses and validates a serialized public key.
+	fn public_key_from_bytes(bytes: &[u8]) -> Result<Self::PublicKey>;
+
+	/// Parses and validates a serialized secret key.
+	fn secret_key_from_bytes(bytes: &[u8]) -> Result<Self::SecretKey>;
+
+	/// Parses and validates a serialized signature.
+	fn signature_from_bytes(bytes: &[u8]) -> Result<Self::Signature>;
+
+	/// Derives the public key from a secret key.
+	fn public(sk: &Self::SecretKey) -> Self::PublicKey;
+
+	/// Hedged signing. Safe for all use cases.
+	///
+	/// `ctx` is an optional application-specific context that is folded into
+	/// the domain-separated message before the component signatures are
+	/// produced. The signature binds the complete public key.
+	///
+	/// Returns [`SigningError::EntropyFailure`] if `rng` fails, and
+	/// [`SigningError::TranscriptTooLong`] or [`SigningError::ContextTooLong`]
+	/// for inputs the components cannot sign.
+	fn sign(
+		sk: &Self::SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		rng: &mut impl CryptoRngCore,
+	) -> core::result::Result<Self::Signature, SigningError>;
+
+	/// Deterministic signing with a network-derived nonce.
+	///
+	/// `ctx` is an optional application-specific context that is folded into
+	/// the domain-separated message before signing.
+	///
+	/// `nonce` MUST be unique per `(key, msg)` pair — typically
+	/// `H(state_root || block_number || msg)`.
+	fn sign_deterministic(
+		sk: &Self::SecretKey,
+		msg: &[u8],
+		ctx: &[u8],
+		nonce: &[u8],
+	) -> core::result::Result<Self::Signature, SigningError>;
+
+	/// Standard verification. Works for signatures from both signing functions.
+	///
+	/// `ctx` must exactly match the context used during signing.
+	fn verify(pk: &Self::PublicKey, msg: &[u8], ctx: &[u8], sig: &Self::Signature) -> bool;
+
+	/// Verification with nonce check.
+	///
+	/// `ctx` must exactly match the context used during signing.
+	///
+	/// The current H1-H4 wire encodings do not let a verifier recompute or
+	/// recover the external signing nonce, so this defaults to [`verify`](Self::verify).
+	fn verify_deterministic(
+		pk: &Self::PublicKey,
+		msg: &[u8],
+		ctx: &[u8],
+		sig: &Self::Signature,
+		_expected_nonce: &[u8],
+	) -> bool {
+		Self::verify(pk, msg, ctx, sig)
+	}
+}
+
+/// Common interface for hybrid VRF constructions.
+///
+/// This trait is intentionally smaller than the eventual BABE crypto interface.
+/// It captures the minimum operations needed to build BABE-facing helpers and
+/// proof types around a concrete hybrid VRF implementation:
+/// - derive the consensus-facing hybrid VRF output from an input
+/// - produce a hybrid VRF proof
+/// - derive bytes from the hybrid output
+/// - verify a proof against a public key
+pub trait HybridVrf {
+	/// Public-key type used to verify VRF proofs.
+	type PublicKey;
+	/// VRF input type.
+	type VrfInput;
+	/// VRF signing data type.
+	type VrfSignData;
+	/// Consensus-facing VRF output type.
+	type VrfOutput;
+	/// VRF proof / signature type.
+	type VrfSignature;
+
+	/// Derives the consensus-facing hybrid VRF output for the given input.
+	fn vrf_output(&self, input: &Self::VrfInput) -> Self::VrfOutput;
+
+	/// Produces a hybrid VRF proof for the given sign data.
+	fn vrf_sign(&self, data: &Self::VrfSignData) -> Self::VrfSignature;
+
+	/// Expands the hybrid VRF output into `N` bytes for protocol use.
+	fn make_bytes<const N: usize>(&self, context: &[u8], input: &Self::VrfInput) -> [u8; N]
+	where
+		[u8; N]: Default;
+
+	/// Verifies a hybrid VRF proof.
+	fn vrf_verify(
+		public: &Self::PublicKey,
+		data: &Self::VrfSignData,
+		signature: &Self::VrfSignature,
+	) -> bool;
+}

@@ -212,11 +212,12 @@ impl<T: Config> PrecompileExt for MockExt<T> {
 	}
 
 	fn is_read_only(&self) -> bool {
-		panic!("MockExt::is_read_only")
+		// A writable, unlimited frame: the terminate charge tests drive the call sites.
+		false
 	}
 
 	fn ensure_not_stipend_limited(&self) -> Result<(), DispatchError> {
-		panic!("MockExt::ensure_not_stipend_limited")
+		Ok(())
 	}
 
 	fn is_delegate_call(&self) -> bool {
@@ -236,7 +237,8 @@ impl<T: Config> PrecompileExt for MockExt<T> {
 	}
 
 	fn terminate_caller(&mut self, _beneficiary: &H160) -> Result<(), DispatchError> {
-		panic!("MockExt::terminate_caller")
+		// The terminate charge tests drive the call sites up to here.
+		Ok(())
 	}
 
 	fn burn_from_caller(&mut self, _value: U256) -> Result<(), DispatchError> {
@@ -302,7 +304,8 @@ impl<T: Config> Ext for MockExt<T> {
 	}
 
 	fn terminate_if_same_tx(&mut self, _beneficiary: &H160) -> Result<CodeRemoved, DispatchError> {
-		panic!("MockExt::terminate_if_same_tx")
+		// The terminate charge tests drive the call sites up to here.
+		Ok(CodeRemoved::Yes)
 	}
 
 	fn own_code_hash(&mut self) -> &H256 {
@@ -321,7 +324,7 @@ impl<T: Config> Ext for MockExt<T> {
 		panic!("MockExt::set_immutable_data")
 	}
 
-	fn transfer_needs_ed(&self, _address: &H160) -> bool {
+	fn transfer_needs_ed(&self, _address: &H160, _value: U256) -> bool {
 		panic!("MockExt::transfer_needs_ed")
 	}
 }

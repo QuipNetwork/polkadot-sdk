@@ -31,20 +31,26 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+use sp_core::crypto::Wraps;
 use sp_runtime::{traits::Header, ConsensusEngineId};
 
 use crate::digests::{NextConfigDescriptor, NextEpochDescriptor};
 
-pub use sp_core::sr25519::vrf::{
-	VrfInput, VrfPreOutput, VrfProof, VrfSignData, VrfSignature, VrfTranscript,
+pub use quip_crypto_primitives::substrate::sr25519_fndsa512::{
+	VrfInput, VrfOutput, VrfSignData, VrfSignature,
 };
+/// Backward-compatible alias for BABE's VRF pre-output type.
+pub type VrfPreOutput = VrfOutput;
+/// Backward-compatible alias for BABE's VRF transcript/input type.
+pub type VrfTranscript = VrfInput;
 
 /// Key type for BABE module.
 pub const KEY_TYPE: sp_core::crypto::KeyTypeId = sp_application_crypto::key_types::BABE;
 
 mod app {
-	use sp_application_crypto::{app_crypto, key_types::BABE, sr25519};
-	app_crypto!(sr25519, BABE);
+	use quip_crypto_primitives::substrate::sr25519_fndsa512 as hybrid;
+	use sp_application_crypto::{app_crypto, key_types::BABE};
+	app_crypto!(hybrid, BABE);
 }
 
 /// VRF context used for per-slot randomness generation.
@@ -71,8 +77,8 @@ pub type AuthorityId = app::Public;
 /// The `ConsensusEngineId` of BABE.
 pub const BABE_ENGINE_ID: ConsensusEngineId = *b"BABE";
 
-/// The length of the public key
-pub const PUBLIC_KEY_LENGTH: usize = 32;
+/// The length of the public key.
+pub const PUBLIC_KEY_LENGTH: usize = <AuthorityId as sp_core::crypto::ByteArray>::LEN;
 
 /// How many blocks to wait before running the median algorithm for relative time
 /// This will not vary from chain to chain as it is not dependent on slot duration
@@ -101,19 +107,27 @@ pub type BabeBlockWeight = u32;
 
 /// Make VRF input suitable for BABE's randomness generation.
 pub fn make_vrf_transcript(randomness: &Randomness, slot: Slot, epoch: u64) -> VrfInput {
-	VrfInput::new(
-		&BABE_ENGINE_ID,
-		&[
-			(b"slot number", &slot.to_le_bytes()),
-			(b"current epoch", &epoch.to_le_bytes()),
-			(b"chain randomness", randomness),
-		],
+	quip_crypto_primitives::substrate::sr25519_fndsa512::babe::make_vrf_transcript(
+		randomness, *slot, epoch,
 	)
 }
 
 /// Make VRF signing data suitable for BABE's protocol.
 pub fn make_vrf_sign_data(randomness: &Randomness, slot: Slot, epoch: u64) -> VrfSignData {
 	make_vrf_transcript(randomness, slot, epoch).into()
+}
+
+/// Derive protocol bytes from a verified BABE hybrid VRF proof.
+pub fn make_vrf_bytes<const N: usize>(
+	public: &<AuthorityId as Wraps>::Inner,
+	context: &[u8],
+	data: &VrfSignData,
+	signature: &VrfSignature,
+) -> Option<[u8; N]>
+where
+	[u8; N]: Default,
+{
+	quip_crypto_primitives::substrate::sr25519_fndsa512::make_bytes(public, context, data, signature)
 }
 
 /// An consensus log item for BABE.
@@ -276,6 +290,19 @@ impl Default for BabeEpochConfiguration {
 	}
 }
 
+/// Domain prefix of a BABE seal. A seal signs `SEAL_DOMAIN ‖ pre_hash`, not the bare pre-hash,
+/// so a plain `Pair::sign(pre_hash)` is not a seal and cannot be used to forge an equivocation
+/// (Hacken WP2 F-2026-20525). Consensus-breaking: a fresh genesis is required.
+pub const SEAL_DOMAIN: &[u8] = b"quip/babe-seal/v1";
+
+/// The bytes a BABE seal signs for `pre_hash`: `SEAL_DOMAIN ‖ pre_hash`.
+pub fn seal_payload(pre_hash: &[u8]) -> Vec<u8> {
+	let mut payload = Vec::with_capacity(SEAL_DOMAIN.len() + pre_hash.len());
+	payload.extend_from_slice(SEAL_DOMAIN);
+	payload.extend_from_slice(pre_hash);
+	payload
+}
+
 /// Verifies the equivocation proof by making sure that: both headers have
 /// different hashes, are targeting the same slot, and have valid signatures by
 /// the same authority.
@@ -284,7 +311,7 @@ where
 	H: Header,
 {
 	use digests::*;
-	use sp_application_crypto::RuntimeAppPublic;
+	use sp_application_crypto::Pair;
 
 	let find_pre_digest =
 		|header: &H| header.digest().logs().iter().find_map(|log| log.as_babe_pre_digest());
@@ -293,7 +320,7 @@ where
 		let seal = header.digest_mut().pop()?.as_babe_seal()?;
 		let pre_hash = header.hash();
 
-		if !offender.verify(&pre_hash.as_ref(), &seal) {
+		if !app::Pair::verify(&seal, &seal_payload(pre_hash.as_ref()), offender) {
 			return None;
 		}
 
@@ -443,5 +470,30 @@ sp_api::decl_runtime_apis! {
 			equivocation_proof: EquivocationProof<Block::Header>,
 			key_owner_proof: OpaqueKeyOwnershipProof,
 		) -> Option<()>;
+	}
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+	use super::*;
+	use sp_core::crypto::{ByteArray, Pair as _};
+
+	/// The app key resolves a secret URI as its inner hybrid pair does,
+	/// junctions included (`app_crypto_pair_common!` forwards
+	/// `from_string_with_seed`).
+	#[test]
+	fn authority_pair_from_string_matches_the_inner_pair() {
+		use quip_crypto_primitives::substrate::sr25519_fndsa512 as hybrid;
+		let legal = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+		for suri in [
+			"//Alice".to_owned(),
+			format!("{legal}//1"),
+			format!("{legal}//1//7///pw"),
+			format!("0x{}//1", "2a".repeat(32)),
+		] {
+			let app = AuthorityPair::from_string(&suri, None).expect("app pair");
+			let inner = hybrid::Pair::from_string(&suri, None).expect("inner pair");
+			assert_eq!(app.public().to_raw_vec(), inner.public().to_raw_vec(), "{suri}");
+		}
 	}
 }
